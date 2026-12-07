@@ -25,6 +25,7 @@ console_error_panic_hook = "0.1"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
+serde_json = { workspace = true }
 
 # The wasm-opt bundled with some wasm-pack versions predates bulk-memory being
 # on by default in LLVM output. Enable the features the toolchain now emits.

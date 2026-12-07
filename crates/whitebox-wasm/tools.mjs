@@ -13,6 +13,22 @@
 import { WASI, File, OpenFile, ConsoleStdout, PreopenDirectory } from "@bjorn3/browser_wasi_shim";
 
 let _module = null;
+let _modulePromise = null;
+let _toolList = null;
+
+async function compileResponse(res) {
+  if (!res.ok) {
+    throw new Error(`Failed to fetch whitebox-cli.wasm: HTTP ${res.status} ${res.statusText}`);
+  }
+  if (typeof WebAssembly.compileStreaming === "function") {
+    try {
+      return await WebAssembly.compileStreaming(res.clone());
+    } catch {
+      // Fallback when a static server omits Content-Type: application/wasm.
+    }
+  }
+  return WebAssembly.compile(await res.arrayBuffer());
+}
 
 /**
  * Compile the WASI tool runner once. In browsers/bundlers it loads the bundled
@@ -23,15 +39,24 @@ let _module = null;
  */
 export async function initTools(source) {
   if (_module) return _module;
-  if (!source) source = new URL("./whitebox-cli.wasm", import.meta.url);
-  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
-    _module = await WebAssembly.compile(source);
-  } else if (source instanceof Response) {
-    _module = await WebAssembly.compileStreaming(source);
-  } else {
-    _module = await WebAssembly.compileStreaming(fetch(source));
-  }
-  return _module;
+  if (_modulePromise) return _modulePromise;
+  _modulePromise = (async () => {
+    const src = source ?? new URL("./whitebox-cli.wasm", import.meta.url);
+    let mod;
+    if (ArrayBuffer.isView(src) || src instanceof ArrayBuffer) {
+      mod = await WebAssembly.compile(src);
+    } else if (src instanceof Response) {
+      mod = await compileResponse(src);
+    } else {
+      mod = await compileResponse(await fetch(src));
+    }
+    _module = mod;
+    return mod;
+  })().catch((err) => {
+    _modulePromise = null;
+    throw err;
+  });
+  return _modulePromise;
 }
 
 async function exec(argv, inputFiles) {
@@ -51,7 +76,13 @@ async function exec(argv, inputFiles) {
   const inst = await WebAssembly.instantiate(mod, { wasi_snapshot_preview1: wasi.wasiImport });
   let exitCode = 0;
   try { exitCode = wasi.start(inst); }
-  catch (e) { if (e && e.constructor && e.constructor.name === "WASIProcExit") exitCode = e.code; else throw e; }
+  catch (e) {
+    if (e && typeof e === "object" && typeof e.code === "number" && Number.isInteger(e.code)) {
+      exitCode = e.code;
+    } else {
+      throw e;
+    }
+  }
   const files = {};
   for (const [name, entry] of work.dir.contents) {
     if (entry.data && !inNames.has(name)) files[name] = entry.data;
@@ -64,8 +95,10 @@ async function exec(argv, inputFiles) {
  * @returns {Promise<string[]>}
  */
 export async function listTools() {
+  if (_toolList) return [..._toolList];
   const { stdout } = await exec(["list"], {});
-  return stdout.map((s) => s.trim()).filter((s) => s && !/tools:$/.test(s));
+  _toolList = stdout.map((s) => s.trim()).filter((s) => s && !/tools:$/.test(s));
+  return [..._toolList];
 }
 
 /**

@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wbgeotiff = { path = "../wbgeotiff" }
 wbprojection = { path = "../wbprojection", default-features = false }
-wbvector = { path = "../wbvector", features = ["geoparquet", "kmz", "osmpbf"] }
+wbvector = { path = "../wbvector", features = ["kmz"] }
 wblidar = { path = "../wblidar" }
 wbtopology = { path = "../wbtopology" }
 wbspatialstats = { path = "../wbspatialstats" }

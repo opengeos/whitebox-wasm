@@ -4069,6 +4069,18 @@ fn wkt_authorities_are_read_only_from_the_crs_node() {
 }
 
 #[test]
+fn wkt_with_utf8_bom_preserves_the_direct_epsg() {
+    let horizontal = r#"GEOGCS["WGS 84",AUTHORITY["EPSG","4326"]]"#;
+    let wkt = format!("\u{feff} {horizontal}");
+    assert_eq!(epsg_from_wkt(&wkt), Some(4326));
+    assert_eq!(crate::identify_epsg_from_wkt(&wkt), Some(4326));
+    assert_eq!(from_wkt(&wkt).unwrap().name, from_epsg(4326).unwrap().name);
+
+    let compound = format!(r#"COMPD_CS["compound",{horizontal},AUTHORITY["EPSG","7405"]]"#);
+    assert_eq!(epsg_from_wkt(&format!("\u{feff}{compound}")), Some(4326));
+}
+
+#[test]
 fn wkt2_temporal_extents_preserve_the_direct_epsg() {
     let extent = r#"USAGE[SCOPE["test"],TIMEEXTENT[2013-01-01,2013-12-31T23:59:59.5Z]]"#;
     let unit = r#"ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]"#;

@@ -599,7 +599,8 @@ pub fn from_epsg(code: u32) -> Result<Crs> {
 /// For a compound WKT, inspect the horizontal CRS, as required for placing
 /// a raster or point cloud. This function does not perform candidate matching.
 pub fn epsg_from_wkt(wkt: &str) -> Option<u32> {
-    let wkt = compound_horizontal_component(wkt).unwrap_or(wkt).trim();
+    let wkt = crate::wkt::trim_wkt_input(wkt);
+    let wkt = compound_horizontal_component(wkt).unwrap_or(wkt);
     if wkt.contains(['[', ']', '(']) {
         crate::wkt::embedded_crs_epsg(wkt)
     } else {
@@ -2123,7 +2124,7 @@ fn compound_horizontal_component(wkt: &str) -> Option<&str> {
         "GEODCRS",
         "GEODETICCRS",
     ];
-    let trimmed = wkt.trim_start();
+    let trimmed = crate::wkt::trim_wkt_input(wkt);
     let upper = trimmed.to_ascii_uppercase();
     let root_end = upper.find(['[', '('])?;
     if !matches!(upper[..root_end].trim_end(), "COMPD_CS" | "COMPOUNDCRS") {

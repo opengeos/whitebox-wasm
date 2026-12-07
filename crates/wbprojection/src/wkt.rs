@@ -56,9 +56,13 @@ struct WktParser<'a> {
     pos: usize,
 }
 
+pub(crate) fn trim_wkt_input(input: &str) -> &str {
+    input.trim_start_matches('\u{feff}').trim()
+}
+
 impl<'a> WktParser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self { input: trim_wkt_input(input), pos: 0 }
     }
 
     fn parse(mut self) -> Result<WktNode> {

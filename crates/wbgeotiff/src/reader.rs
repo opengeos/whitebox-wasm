@@ -778,12 +778,11 @@ impl GeoTiff {
 
         match &self.info.layout {
             ImageLayout::Stripped { rows_per_strip, offsets, byte_counts } => {
-                let mut out = Vec::with_capacity(expected_total);
+                // Validate strip ranges before allocating the output buffer so
+                // tiny hostile files claiming huge dimensions fail immediately.
                 let rps = *rows_per_strip as usize;
-
                 for (i, (&off, &bc)) in offsets.iter().zip(byte_counts.iter()).enumerate() {
-                    let row_start = i.saturating_mul(rps);
-                    if row_start >= h {
+                    if i.saturating_mul(rps) >= h {
                         break;
                     }
                     let start = usize::try_from(off).map_err(|_| GeoTiffError::CorruptData {
@@ -804,6 +803,20 @@ impl GeoTiff {
                             message: format!("offset {} + count {} > file size {}", off, bc, self.data.len()),
                         });
                     }
+                }
+                let mut out = Vec::new();
+                out.try_reserve_exact(expected_total).map_err(|e| GeoTiffError::CorruptData {
+                    location: "image".into(),
+                    message: format!("cannot allocate {expected_total} bytes for decoded raster: {e}"),
+                })?;
+
+                for (i, (&off, &bc)) in offsets.iter().zip(byte_counts.iter()).enumerate() {
+                    let row_start = i.saturating_mul(rps);
+                    if row_start >= h {
+                        break;
+                    }
+                    let start = off as usize;
+                    let end = start + bc as usize;
                     let compressed = &self.data[start..end];
                     let strip_rows = rps.min(h - row_start);
                     let expected_strip = strip_rows.checked_mul(row_bytes).ok_or_else(|| GeoTiffError::CorruptData {
@@ -833,7 +846,6 @@ impl GeoTiff {
                 let tiles_x = w.div_ceil(tw);
                 let tiles_y = h.div_ceil(th);
 
-                let mut out = vec![0u8; expected_total];
                 let tile_bytes_raw = tw
                     .checked_mul(th)
                     .and_then(|v| v.checked_mul(spp))
@@ -843,6 +855,7 @@ impl GeoTiff {
                         message: "tile byte size overflow".into(),
                     })?;
 
+                // Validate all tile ranges before allocating the full output buffer.
                 for ty in 0..tiles_y {
                     for tx in 0..tiles_x {
                         let idx = ty * tiles_x + tx;
@@ -872,6 +885,21 @@ impl GeoTiff {
                                 message: "tile data out of range".into(),
                             });
                         }
+                    }
+                }
+
+                let mut out = Vec::new();
+                out.try_reserve_exact(expected_total).map_err(|e| GeoTiffError::CorruptData {
+                    location: "image".into(),
+                    message: format!("cannot allocate {expected_total} bytes for decoded raster: {e}"),
+                })?;
+                out.resize(expected_total, 0u8);
+
+                for ty in 0..tiles_y {
+                    for tx in 0..tiles_x {
+                        let idx = ty * tiles_x + tx;
+                        let off = offsets[idx] as usize;
+                        let end = off + byte_counts[idx] as usize;
                         let compressed = &self.data[off..end];
                         let mut decompressed =
                             compression::decompress(self.info.compression, compressed, tile_bytes_raw)?;

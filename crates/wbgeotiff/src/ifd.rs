@@ -289,7 +289,7 @@ impl<R: Read + Seek> TiffReader<R> {
 
     #[allow(missing_docs)]
     pub fn read_all_ifds(&mut self) -> Result<Vec<Ifd>> {
-        const MAX_IFDS: usize = 64;
+        const MAX_IFDS: usize = 4096;
         let mut ifds = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut offset = self.first_ifd_offset;

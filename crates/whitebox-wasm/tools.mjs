@@ -77,7 +77,8 @@ async function exec(argv, inputFiles) {
   let exitCode = 0;
   try { exitCode = wasi.start(inst); }
   catch (e) {
-    if (e && typeof e === "object" && typeof e.code === "number" && Number.isInteger(e.code)) {
+    const isDomErr = typeof DOMException !== "undefined" && e instanceof DOMException;
+    if (e && typeof e === "object" && !(e instanceof Error) && !isDomErr && Number.isInteger(e.code)) {
       exitCode = e.code;
     } else {
       throw e;

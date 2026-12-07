@@ -330,7 +330,7 @@ impl GeoTiffReader {
     /// Parse a GeoTIFF / BigTIFF / COG from raw bytes.
     #[wasm_bindgen(constructor)]
     pub fn new(data: &[u8]) -> Result<GeoTiffReader, JsValue> {
-        let tiled = GeoTiff::peek_meta(data).map(|m| m.tiled).unwrap_or(false);
+        let tiled = GeoTiff::peek_meta(data).map_err(jerr("decode"))?.tiled;
         let inner = GeoTiff::from_bytes(data).map_err(jerr("decode"))?;
         Ok(GeoTiffReader { inner, tiled })
     }
@@ -900,8 +900,9 @@ mod tests {
 
     #[test]
     fn cog_builder_rejects_overflow_and_zero_params() {
-        let mut cb = CogBuilder::new(65_536, 65_536, 1);
-        assert!(cb.validate_write_params(0, 1).is_err());
+        let cb = CogBuilder::new(65_536, 65_536, 1);
+        let err = cb.validate_write_params(0, 1).unwrap_err();
+        assert!(err.contains("too large"), "expected budget guard error, got: {err}");
 
         let mut zero_tile = CogBuilder::new(8, 8, 1);
         zero_tile.set_tile_size(0);
@@ -918,7 +919,6 @@ mod tests {
         let zero_dim = CogBuilder::new(0, 8, 1);
         assert!(zero_dim.validate_write_params(0, 1).is_err());
 
-        cb.set_tile_size(16);
         assert!(CogBuilder::new(4, 4, 1).validate_write_params(16, 1).is_ok());
     }
 

@@ -2243,3 +2243,153 @@ fn datum_builder_with_ntv2_hierarchy_sets_transform() {
         _ => panic!("expected Ntv2Hierarchy transform"),
     }
 }
+
+#[test]
+fn amersfoort_belge1972_and_nad83_csrs_helmert_match_epsg_reference() {
+    // Reference values computed with coordinate-frame Helmert using official
+    // EPSG:4833 (Amersfoort RD New origin) and EPSG:15929 (Belge 1972 Brussels).
+    let cases = [
+        (Datum::AMERSFOORT, 5.387638889_f64, 52.156160556_f64, 5.3872035_f64, 52.1551723_f64),
+        (Datum::BELGE1972, 4.350435, 50.847245, 4.3517003, 50.8467004),
+    ];
+    for (datum, lon, lat, want_lon, want_lat) in cases {
+        let (lat_w, lon_w, _) = datum
+            .to_wgs84_geodetic(lat.to_radians(), lon.to_radians(), 0.0)
+            .unwrap();
+        // Tolerance 5e-6 deg (~0.5 m); previous unit/sign errors were 112-187 m.
+        assert!(
+            (lon_w.to_degrees() - want_lon).abs() < 5e-6
+                && (lat_w.to_degrees() - want_lat).abs() < 5e-6,
+            "{}: got ({}, {}), want ({want_lon}, {want_lat})",
+            datum.name,
+            lon_w.to_degrees(),
+            lat_w.to_degrees()
+        );
+    }
+
+    // Verify NAD83(CSRS) rotations are stored in arc-seconds (not radians):
+    // EPSG:1946 / HTDP coordinate-frame rotations are ~ -0.02579", -0.00965", -0.01166".
+    match Datum::NAD83_CSRS.transform {
+        DatumTransform::Helmert7(h) => {
+            assert!((h.rx - (-0.02579)).abs() < 1e-5);
+            assert!((h.ry - (-0.00965)).abs() < 1e-5);
+            assert!((h.rz - (-0.01166)).abs() < 1e-5);
+        }
+        other => panic!("expected Helmert7 for NAD83_CSRS, got {other:?}"),
+    }
+}
+
+#[test]
+fn ecef_to_geodetic_south_pole_height_is_zero() {
+    let e = Ellipsoid::WGS84;
+    let (x, y, z) = crate::datum::geodetic_to_ecef(-std::f64::consts::FRAC_PI_2, 0.0, 0.0, &e);
+    let (lat, _lon, h) = crate::datum::ecef_to_geodetic(x, y, z, &e);
+    assert!((lat + std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    assert!(h.abs() < 1e-6, "South Pole height was {h} (expected 0)");
+}
+
+#[test]
+fn southern_hemisphere_lcc_inverse_roundtrip() {
+    // EPSG:3112 GDA94 / Geoscience Australia Lambert (n < 0)
+    let crs = Crs::from_epsg(3112).unwrap();
+    let (e, n) = crs.forward(134.0, -27.0).unwrap();
+    let (lon, lat) = crs.inverse(e, n).unwrap();
+    assert!((lon - 134.0).abs() < 1e-6, "lon={lon}");
+    assert!((lat - (-27.0)).abs() < 1e-6, "lat={lat}");
+}
+
+#[test]
+fn albers_sphere_and_single_parallel_roundtrip() {
+    let mut sp_params = ProjectionParams::new(ProjectionKind::AlbersEqualAreaConic {
+        lat1: 20.0,
+        lat2: 50.0,
+    });
+    sp_params.ellipsoid = Ellipsoid::SPHERE;
+    sp_params.lon0 = -96.0;
+    sp_params.lat0 = 35.0;
+    let sphere = Crs::new(
+        "Albers Sphere",
+        Datum {
+            name: "Sphere",
+            ellipsoid: Ellipsoid::SPHERE,
+            transform: DatumTransform::None,
+        },
+        sp_params,
+    )
+    .unwrap();
+    let (x, y) = sphere.forward(-90.0, 40.0).unwrap();
+    let (lon, lat) = sphere.inverse(x, y).unwrap();
+    assert!((lon - (-90.0)).abs() < 1e-6, "lon={lon}");
+    assert!((lat - 40.0).abs() < 1e-6, "lat={lat}");
+
+    let mut single_params = ProjectionParams::new(ProjectionKind::AlbersEqualAreaConic {
+        lat1: 35.0,
+        lat2: 35.0,
+    });
+    single_params.lon0 = -96.0;
+    single_params.lat0 = 35.0;
+    let single = Crs::new("Albers Single Parallel", Datum::WGS84, single_params).unwrap();
+    let (x2, y2) = single.forward(-90.0, 40.0).unwrap();
+    let (lon2, lat2) = single.inverse(x2, y2).unwrap();
+    assert!((lon2 - (-90.0)).abs() < 1e-6, "lon2={lon2}");
+    assert!((lat2 - 40.0).abs() < 1e-6, "lat2={lat2}");
+}
+
+#[test]
+fn polar_stereographic_at_pole_standard_parallel_does_not_collapse() {
+    let crs_pole = Crs::new(
+        "Polar Stereo 90",
+        Datum::WGS84,
+        ProjectionParams::new(ProjectionKind::PolarStereographic {
+            north: true,
+            lat_ts: Some(90.0),
+        })
+        .with_scale(0.994),
+    )
+    .unwrap();
+    let crs_near = Crs::new(
+        "Polar Stereo 89.9999",
+        Datum::WGS84,
+        ProjectionParams::new(ProjectionKind::PolarStereographic {
+            north: true,
+            lat_ts: Some(89.9999),
+        })
+        .with_scale(0.994),
+    )
+    .unwrap();
+    let (x, y) = crs_pole.forward(15.0, 80.0).unwrap();
+    let (xn, yn) = crs_near.forward(15.0, 80.0).unwrap();
+    assert!(x.hypot(y) > 100_000.0, "expected non-collapsed coordinates, got ({x}, {y})");
+    // Variant B limit at lat_ts = 90 must be continuous with lat_ts -> 90 (independent of scale).
+    assert!((x - xn).abs() < 1.0 && (y - yn).abs() < 1.0, "pole=({x},{y}) near=({xn},{yn})");
+    let (lon, lat) = crs_pole.inverse(x, y).unwrap();
+    assert!((lon - 15.0).abs() < 1e-6, "lon={lon}");
+    assert!((lat - 80.0).abs() < 1e-6, "lat={lat}");
+}
+
+#[test]
+fn wkt2_natural_origin_angular_params_stay_in_degrees() {
+    let wkt2 = concat!(
+        "PROJCRS[\"Test TM\",",
+        "BASEGEOGCRS[\"WGS 84\",DATUM[\"World Geodetic System 1984\",",
+        "ELLIPSOID[\"WGS 84\",6378137,298.257223563,LENGTHUNIT[\"metre\",1]]],",
+        "CS[ellipsoidal,2],AXIS[\"lat\",north],AXIS[\"lon\",east],ANGLEUNIT[\"degree\",0.0174532925199433]],",
+        "CONVERSION[\"TM\",METHOD[\"Transverse Mercator\"],",
+        "PARAMETER[\"Latitude of natural origin\",45,ANGLEUNIT[\"degree\",0.0174532925199433]],",
+        "PARAMETER[\"Longitude of natural origin\",-123,ANGLEUNIT[\"degree\",0.0174532925199433]],",
+        "PARAMETER[\"Scale factor at natural origin\",0.9996,SCALEUNIT[\"unity\",1]],",
+        "PARAMETER[\"False easting\",500000,LENGTHUNIT[\"metre\",1]],",
+        "PARAMETER[\"False northing\",0,LENGTHUNIT[\"metre\",1]]],",
+        "CS[Cartesian,2],AXIS[\"E\",east],AXIS[\"N\",north],LENGTHUNIT[\"metre\",1]]"
+    );
+    let crs = crate::from_wkt(wkt2).unwrap();
+    let (x, y) = crs.forward(-123.0, 45.0).unwrap();
+    assert!((x - 500_000.0).abs() < 1e-3, "x={x}");
+    assert!(y.abs() < 1e-3, "y={y}");
+}
+
+#[test]
+fn from_proj_string_non_ascii_does_not_panic() {
+    // Previously panicked inside strip_prefix_ci because byte index 11 splits a 3-byte UTF-8 char.
+    let _ = crate::from_proj_string("€€€€€");
+}

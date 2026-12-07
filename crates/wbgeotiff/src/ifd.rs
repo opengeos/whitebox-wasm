@@ -289,9 +289,23 @@ impl<R: Read + Seek> TiffReader<R> {
 
     #[allow(missing_docs)]
     pub fn read_all_ifds(&mut self) -> Result<Vec<Ifd>> {
+        const MAX_IFDS: usize = 4096;
         let mut ifds = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut offset = self.first_ifd_offset;
         while offset != 0 {
+            if !seen.insert(offset) {
+                return Err(GeoTiffError::CorruptData {
+                    location: "ifd".into(),
+                    message: format!("cyclic IFD chain at offset {offset}"),
+                });
+            }
+            if ifds.len() >= MAX_IFDS {
+                return Err(GeoTiffError::CorruptData {
+                    location: "ifd".into(),
+                    message: format!("IFD chain exceeds maximum depth ({MAX_IFDS})"),
+                });
+            }
             let ifd = self.read_ifd(offset)?;
             offset = ifd.next_ifd_offset;
             ifds.push(ifd);
@@ -301,15 +315,23 @@ impl<R: Read + Seek> TiffReader<R> {
 
     #[allow(missing_docs)]
     pub fn read_ifd(&mut self, offset: u64) -> Result<Ifd> {
+        const MAX_IFD_ENTRIES: u64 = 65_536;
         self.reader.seek(SeekFrom::Start(offset)).map_err(GeoTiffError::Io)?;
 
         let num_entries: u64 = match self.variant {
             TiffVariant::Classic => self.read_u16().map_err(GeoTiffError::Io)? as u64,
             TiffVariant::BigTiff => self.read_u64().map_err(GeoTiffError::Io)?,
         };
+        if num_entries > MAX_IFD_ENTRIES {
+            return Err(GeoTiffError::CorruptData {
+                location: "ifd".into(),
+                message: format!("IFD entry count {num_entries} exceeds limit ({MAX_IFD_ENTRIES})"),
+            });
+        }
 
         let inline = self.variant.inline_size();
-        let mut raw: Vec<(u16, u16, u64, Vec<u8>)> = Vec::with_capacity(num_entries as usize);
+        let cap = (num_entries as usize).min(256);
+        let mut raw: Vec<(u16, u16, u64, Vec<u8>)> = Vec::with_capacity(cap);
 
         for _ in 0..num_entries {
             let tag_code  = self.read_u16().map_err(GeoTiffError::Io)?;
@@ -326,17 +348,51 @@ impl<R: Read + Seek> TiffReader<R> {
         let next_ifd_offset = self.read_offset().map_err(GeoTiffError::Io)?;
 
         let mut entries = Vec::with_capacity(raw.len());
+        let mut ifd_total_bytes: u64 = 0;
         for (tag_code, type_code, count, vbuf) in raw {
             let Some(data_type) = DataType::from_u16(type_code) else { continue };
-            let value = self.decode_value(data_type, count, &vbuf)?;
+            let value = self.decode_value(data_type, count, &vbuf, &mut ifd_total_bytes)?;
             entries.push(IfdEntry { tag: tag_code, data_type, count, value });
         }
 
         Ok(Ifd { entries, next_ifd_offset })
     }
 
-    fn decode_value(&mut self, data_type: DataType, count: u64, inline_buf: &[u8]) -> Result<IfdValue> {
-        let total_bytes = data_type.byte_size().saturating_mul(count as usize);
+    fn decode_value(
+        &mut self,
+        data_type: DataType,
+        count: u64,
+        inline_buf: &[u8],
+        ifd_total_bytes: &mut u64,
+    ) -> Result<IfdValue> {
+        const MAX_TAG_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_IFD_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+        let total_bytes_u64 = (data_type.byte_size() as u64)
+            .checked_mul(count)
+            .ok_or_else(|| GeoTiffError::CorruptData {
+                location: "ifd".into(),
+                message: format!("tag value size overflow (count={count})"),
+            })?;
+        if total_bytes_u64 > MAX_TAG_BYTES {
+            return Err(GeoTiffError::CorruptData {
+                location: "ifd".into(),
+                message: format!("tag value size {total_bytes_u64} exceeds limit ({MAX_TAG_BYTES})"),
+            });
+        }
+        let next_ifd_total = ifd_total_bytes.saturating_add(total_bytes_u64);
+        if next_ifd_total > MAX_IFD_TOTAL_BYTES {
+            return Err(GeoTiffError::CorruptData {
+                location: "ifd".into(),
+                message: format!(
+                    "cumulative IFD tag data size {next_ifd_total} exceeds limit ({MAX_IFD_TOTAL_BYTES})"
+                ),
+            });
+        }
+        *ifd_total_bytes = next_ifd_total;
+        let total_bytes = usize::try_from(total_bytes_u64).map_err(|_| GeoTiffError::CorruptData {
+            location: "ifd".into(),
+            message: format!("tag value size {total_bytes_u64} exceeds addressable memory"),
+        })?;
         let inline_size = self.variant.inline_size();
 
         let data: Vec<u8> = if total_bytes <= inline_size {
@@ -348,8 +404,17 @@ impl<R: Read + Seek> TiffReader<R> {
             };
             let pos = self.reader.stream_position().map_err(GeoTiffError::Io)?;
             self.reader.seek(SeekFrom::Start(offset)).map_err(GeoTiffError::Io)?;
-            let mut buf = vec![0u8; total_bytes];
-            self.reader.read_exact(&mut buf).map_err(GeoTiffError::Io)?;
+            // Read incrementally with a bounded initial capacity so a truncated
+            // or hostile tag count fails with UnexpectedEof before allocating gigabytes.
+            let mut buf = Vec::with_capacity(total_bytes.min(65_536));
+            let mut remaining = total_bytes;
+            let mut chunk = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(chunk.len());
+                self.reader.read_exact(&mut chunk[..want]).map_err(GeoTiffError::Io)?;
+                buf.extend_from_slice(&chunk[..want]);
+                remaining -= want;
+            }
             self.reader.seek(SeekFrom::Start(pos)).map_err(GeoTiffError::Io)?;
             buf
         };

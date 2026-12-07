@@ -770,6 +770,12 @@ impl<R: Read + Seek> PointReader for LazReader<R> {
                 return Ok(false);
             }
 
+            if self.chunk_size == 0 {
+                return Err(crate::Error::InvalidValue {
+                    field: "laszip.chunk_size",
+                    detail: "LASzip chunk_size must be > 0".into(),
+                });
+            }
             let chunk_idx = (self.total_read / u64::from(self.chunk_size)) as usize;
 
             // Determine byte position of the compressed chunk to read.

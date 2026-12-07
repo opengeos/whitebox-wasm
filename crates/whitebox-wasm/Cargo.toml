@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wbgeotiff = { path = "../wbgeotiff" }
 wbprojection = { path = "../wbprojection", default-features = false }
-wbvector = { path = "../wbvector", features = ["geoparquet", "kmz", "osmpbf"] }
+wbvector = { path = "../wbvector", features = ["kmz"] }
 wblidar = { path = "../wblidar" }
 wbtopology = { path = "../wbtopology" }
 wbspatialstats = { path = "../wbspatialstats" }
@@ -25,6 +25,7 @@ console_error_panic_hook = "0.1"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
+serde_json = { workspace = true }
 
 # The wasm-opt bundled with some wasm-pack versions predates bulk-memory being
 # on by default in LLVM output. Enable the features the toolchain now emits.

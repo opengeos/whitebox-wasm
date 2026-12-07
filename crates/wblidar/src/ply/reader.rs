@@ -98,9 +98,23 @@ fn parse_header<R: Read>(r: &mut BufReader<R>) -> Result<(PlyEncoding, Vec<Prop>
     let mut point_count = 0u64;
     let mut in_vertex = false;
 
+    const MAX_HEADER_LINES: usize = 10_000;
+    let mut header_lines = 0usize;
     loop {
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(Error::InvalidValue {
+                field: "ply_header",
+                detail: "PLY header exceeds maximum line count".into(),
+            });
+        }
         line.clear();
-        r.read_line(&mut line)?;
+        if r.read_line(&mut line)? == 0 {
+            return Err(Error::InvalidValue {
+                field: "ply_header",
+                detail: "unexpected EOF before end_header".into(),
+            });
+        }
         let trimmed = line.trim();
         if trimmed == "end_header" { break; }
 
@@ -139,7 +153,12 @@ fn read_ascii_point<R: Read>(
     r: &mut BufReader<R>, props: &[Prop], out: &mut PointRecord,
 ) -> Result<()> {
     let mut line = String::new();
-    r.read_line(&mut line)?;
+    if r.read_line(&mut line)? == 0 {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected EOF while reading ASCII PLY vertex",
+        )));
+    }
     let tokens: Vec<&str> = line.split_whitespace().collect();
     for (i, prop) in props.iter().enumerate() {
         if i >= tokens.len() { break; }
@@ -207,5 +226,26 @@ fn apply_prop(prop: &Prop, val: f64, out: &mut PointRecord) {
         "nz" | "normal_z" => out.normal_z = Some(val as f32),
         "classification"  => out.classification = val as u8,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn truncated_ply_header_errors_instead_of_infinite_loop() {
+        let data = b"ply\nformat ascii 1.0\nelement vertex 1\n";
+        assert!(PlyReader::new(Cursor::new(data.as_slice())).is_err());
+    }
+
+    #[test]
+    fn truncated_ascii_ply_body_returns_eof_error() {
+        let data = b"ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nend_header\n1.0\n";
+        let mut r = PlyReader::new(Cursor::new(data.as_slice())).unwrap();
+        let mut p = PointRecord::default();
+        assert!(r.read_point(&mut p).unwrap());
+        assert!(r.read_point(&mut p).is_err());
     }
 }

@@ -242,7 +242,15 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
         }
         SHP_MULTIPOINT | SHP_MULTIPOINT_M | SHP_MULTIPOINT_Z => {
             if data.len() < 40 { return Err(GeoError::NotShapefile("MultiPoint too short".into())); }
-            let n   = ri(36) as usize;
+            let n = usize::try_from(ri(36))
+                .map_err(|_| GeoError::NotShapefile("negative MultiPoint count".into()))?;
+            let required = n
+                .checked_mul(16)
+                .and_then(|b| b.checked_add(40))
+                .ok_or_else(|| GeoError::NotShapefile("MultiPoint size overflow".into()))?;
+            if data.len() < required {
+                return Err(GeoError::NotShapefile("MultiPoint record truncated".into()));
+            }
             let pts = (0..n)
                 .map(|i| { let off = 40 + i * 16; Coord::xy(rd(off), rd(off + 8)) })
                 .collect();
@@ -253,17 +261,33 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
 }
 
 fn read_parts_points(data: &[u8], np_off: usize, npt_off: usize, arr_off: usize) -> Result<(Vec<usize>, Vec<Coord>)> {
-    let num_parts  = i32_le(data, np_off)  as usize;
-    let num_points = i32_le(data, npt_off) as usize;
-    let pts_off    = arr_off + num_parts * 4;
+    let num_parts = usize::try_from(i32_le(data, np_off))
+        .map_err(|_| GeoError::NotShapefile("negative num_parts".into()))?;
+    let num_points = usize::try_from(i32_le(data, npt_off))
+        .map_err(|_| GeoError::NotShapefile("negative num_points".into()))?;
+    let parts_bytes = num_parts
+        .checked_mul(4)
+        .ok_or_else(|| GeoError::NotShapefile("parts size overflow".into()))?;
+    let pts_off = arr_off
+        .checked_add(parts_bytes)
+        .ok_or_else(|| GeoError::NotShapefile("parts offset overflow".into()))?;
+    let pts_bytes = num_points
+        .checked_mul(16)
+        .ok_or_else(|| GeoError::NotShapefile("points size overflow".into()))?;
+    let total_required = pts_off
+        .checked_add(pts_bytes)
+        .ok_or_else(|| GeoError::NotShapefile("record size overflow".into()))?;
 
-    if data.len() < pts_off + num_points * 16 {
+    if data.len() < total_required {
         return Err(GeoError::NotShapefile("record truncated".into()));
     }
 
-    let parts: Vec<usize> = (0..num_parts)
-        .map(|i| i32_le(data, arr_off + i * 4) as usize)
-        .collect();
+    let mut parts = Vec::with_capacity(num_parts);
+    for i in 0..num_parts {
+        let idx = usize::try_from(i32_le(data, arr_off + i * 4))
+            .map_err(|_| GeoError::NotShapefile("negative part index".into()))?;
+        parts.push(idx);
+    }
 
     let points: Vec<Coord> = (0..num_points)
         .map(|i| { let off = pts_off + i * 16; Coord::xy(f64_le(data, off), f64_le(data, off + 8)) })
@@ -275,8 +299,13 @@ fn read_parts_points(data: &[u8], np_off: usize, npt_off: usize, arr_off: usize)
 fn split_parts(points: &[Coord], parts: &[usize]) -> Vec<Vec<Coord>> {
     let n = points.len();
     parts.iter().enumerate().map(|(p, &start)| {
-        let end = if p + 1 < parts.len() { parts[p + 1] } else { n };
-        points[start..end.min(n)].to_vec()
+        let start = start.min(n);
+        let end = if p + 1 < parts.len() { parts[p + 1].min(n) } else { n };
+        if start <= end {
+            points[start..end].to_vec()
+        } else {
+            Vec::new()
+        }
     }).collect()
 }
 
@@ -489,9 +518,14 @@ fn read_dbf(data: &[u8]) -> Result<(crate::feature::Schema, Vec<Vec<FieldValue>>
 
     // Parse records
     let data_start = header_bytes;
-    let mut rows: Vec<Vec<FieldValue>> = Vec::with_capacity(num_records);
+    if record_len == 0 || data_start > data.len() {
+        return Ok((schema, Vec::new()));
+    }
+    let max_possible = (data.len() - data_start) / record_len;
+    let actual_records = num_records.min(max_possible);
+    let mut rows: Vec<Vec<FieldValue>> = Vec::with_capacity(actual_records.min(65_536));
 
-    for r in 0..num_records {
+    for r in 0..actual_records {
         let rec_off = data_start + r * record_len;
         if rec_off + record_len > data.len() { break; }
         let rec = &data[rec_off..rec_off + record_len];
@@ -606,12 +640,12 @@ fn build_dbf(layer: &Layer) -> Result<Vec<u8>> {
                     format!("{v:>width$.prec$}", width = flen, prec = dec)
                 }
                 FieldValue::Text(s)    => {
-                    let s = if s.len() > flen { &s[..flen] } else { s.as_str() };
+                    let s = truncate_utf8_bytes(s, flen);
                     format!("{s:<width$}", width = flen)
                 }
                 FieldValue::Boolean(b) => if *b { "T".into() } else { "F".into() },
-                FieldValue::Date(s)    => format!("{:>8}", &s[..s.len().min(8)]),
-                FieldValue::DateTime(s) => format!("{:<14}", &s[..s.len().min(14)]),
+                FieldValue::Date(s)    => format!("{:>8}", truncate_utf8_bytes(s, 8)),
+                FieldValue::DateTime(s) => format!("{:<14}", truncate_utf8_bytes(s, 14)),
                 FieldValue::Null       => " ".repeat(flen),
                 _                      => " ".repeat(flen),
             };
@@ -623,6 +657,18 @@ fn build_dbf(layer: &Layer) -> Result<Vec<u8>> {
     }
     buf.push(0x1A); // EOF
     Ok(buf)
+}
+
+/// Truncate `s` to at most `max_bytes` bytes without splitting a UTF-8 char.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

@@ -1002,12 +1002,15 @@ fn is_angular_parameter(name: &str) -> bool {
             | "initiallongitude"
             | "longitudeofcenter"
             | "longitudeoforigin"
+            | "longitudeofnaturalorigin"
             | "longitudeof1stpoint"
             | "longitudeof2ndpoint"
             | "latitudeoforigin"
+            | "latitudeofnaturalorigin"
             | "latitudeofcenter"
             | "latitudeof1stpoint"
             | "latitudeof2ndpoint"
+            | "latitudeofstandardparallel"
             | "standardparallel1"
             | "standardparallel2"
             | "azimuth"
@@ -1019,7 +1022,6 @@ fn is_angular_parameter(name: &str) -> bool {
             | "longitudeofprojectioncenter"
             | "azimuthofinitialline"
             | "anglefromrectifiedtoskewgrid"
-            | "w"
     )
 }
 
@@ -1028,6 +1030,10 @@ fn is_linear_parameter(name: &str) -> bool {
         name,
         "falseeasting"
             | "falsenorthing"
+            | "eastingatfalseorigin"
+            | "northingatfalseorigin"
+            | "eastingatnaturalorigin"
+            | "northingatnaturalorigin"
             | "satelliteheight"
             | "eastingatprojectioncentre"
             | "eastingatprojectioncenter"

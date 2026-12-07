@@ -334,7 +334,7 @@ pub fn ecef_to_geodetic(x: f64, y: f64, z: f64, ellipsoid: &Ellipsoid) -> (f64, 
     let h = if lat.cos().abs() > 1e-10 {
         p / lat.cos() - n
     } else {
-        z.abs() / lat.sin() - n * (1.0 - e2)
+        z / lat.sin() - n * (1.0 - e2)
     };
 
     (lat, lon, h)
@@ -1020,7 +1020,8 @@ impl Datum {
         }),
     };
 
-    /// NAD83 (CSRS) – Canadian Spatial Reference System.
+    /// NAD83 (CSRS) – Canadian Spatial Reference System (coordinate frame
+    /// convention, rotations in arc-seconds).
     pub const NAD83_CSRS: Datum = Datum {
         name: "NAD83 (CSRS)",
         ellipsoid: Ellipsoid::GRS80,
@@ -1028,9 +1029,9 @@ impl Datum {
             tx: -0.991,
             ty: 1.9072,
             tz: 0.5129,
-            rx: -1.25033e-07,
-            ry: -4.6785e-08,
-            rz: -5.6529e-08,
+            rx: -0.02579,
+            ry: -0.00965,
+            rz: -0.01166,
             ds: 0.0,
         }),
     };
@@ -1348,24 +1349,25 @@ impl Datum {
 
     /// Belge 1972 – Belgian national datum.
     ///
-    /// Uses a commonly cited 7-parameter Helmert approximation to WGS84.
+    /// EPSG:15929 (BD72 to WGS 84 (3)) in coordinate frame form.
     pub const BELGE1972: Datum = Datum {
         name: "Belge 1972",
         ellipsoid: Ellipsoid::INTERNATIONAL,
         transform: DatumTransform::Helmert7(HelmertParams {
-            tx: 106.868628,
-            ty: -52.297783,
-            tz: 103.723893,
-            rx: 0.33657,
-            ry: -0.456955,
-            rz: 1.842183,
+            tx: -106.868628,
+            ty: 52.297783,
+            tz: -103.723893,
+            rx: -0.336570,
+            ry: 0.456955,
+            rz: -1.842183,
             ds: -1.2747,
         }),
     };
 
     /// Amersfoort – Dutch national datum.
     ///
-    /// Uses a commonly cited 7-parameter Helmert approximation to WGS84.
+    /// EPSG:4833 (Amersfoort to WGS 84 (4)) in coordinate frame form
+    /// (rotations converted from microradians to arc-seconds).
     pub const AMERSFOORT: Datum = Datum {
         name: "Amersfoort",
         ellipsoid: Ellipsoid::BESSEL,
@@ -1373,9 +1375,9 @@ impl Datum {
             tx: 565.4171,
             ty: 50.3319,
             tz: 465.5524,
-            rx: 1.9342,
-            ry: -1.6677,
-            rz: 9.1019,
+            rx: 0.398957388,
+            ry: -0.343987817,
+            rz: 1.877401640,
             ds: 4.0725,
         }),
     };

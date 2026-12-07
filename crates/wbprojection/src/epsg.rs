@@ -12694,14 +12694,12 @@ fn pulkovo_adj1958_poland_stereographic(
     })
 }
 
-fn wrap_longitude_180(mut lon: f64) -> f64 {
-    while lon > 180.0 {
-        lon -= 360.0;
+fn wrap_longitude_180(lon: f64) -> f64 {
+    if !lon.is_finite() {
+        return lon;
     }
-    while lon < -180.0 {
-        lon += 360.0;
-    }
-    lon
+    let wrapped = (lon + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 && lon > 0.0 { 180.0 } else { wrapped }
 }
 
 fn pulkovo_gk_cm(code: u32, datum_name: &'static str, lon0: f64) -> Result<Crs> {

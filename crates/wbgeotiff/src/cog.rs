@@ -293,31 +293,85 @@ impl CogWriter {
     // ── Core COG writer ───────────────────────────────────────────────────────
 
     fn write_cog<W: Write + Seek>(&self, w: &mut W, pixel_bytes: Vec<u8>) -> Result<()> {
-        let bps_b = (self.bits_per_sample as usize + 7) / 8;
+        if self.width == 0 || self.height == 0 || self.bands == 0 {
+            return Err(GeoTiffError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+                bands: self.bands,
+            });
+        }
+        if self.tile_size == 0 {
+            return Err(GeoTiffError::CorruptData {
+                location: "cog".into(),
+                message: "tile_size must be > 0".into(),
+            });
+        }
+        let bps_b = (self.bits_per_sample as usize).div_ceil(8);
         let spp   = self.bands as usize;
         let ts    = self.tile_size as usize;
+        let expected_bytes = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|v| v.checked_mul(spp))
+            .and_then(|v| v.checked_mul(bps_b))
+            .ok_or_else(|| GeoTiffError::CorruptData {
+                location: "cog".into(),
+                message: "image byte size overflow".into(),
+            })?;
+        if pixel_bytes.len() != expected_bytes {
+            return Err(GeoTiffError::CorruptData {
+                location: "cog".into(),
+                message: format!(
+                    "pixel buffer length {} != expected {} bytes",
+                    pixel_bytes.len(),
+                    expected_bytes
+                ),
+            });
+        }
 
         self.validate_compression_settings(spp)?;
 
         // ── 1. Generate overview pixel data ───────────────────────────────────
+        // Each factor in `levels` is relative to the full-resolution dimensions
+        // (e.g. [2, 4, 8] yields W/2, W/4, W/8), not cumulative against the
+        // previous overview. When a level is an exact multiple of the previous
+        // factor we pyramid from the previous overview; otherwise we resample
+        // from full resolution.
         let levels = self.compute_overview_levels();
-        let mut overview_pixels: Vec<(u32, u32, Vec<u8>)> = Vec::new(); // (w, h, bytes)
-        let mut prev_w = self.width;
-        let mut prev_h = self.height;
-        let mut prev_bytes: &[u8] = &pixel_bytes;
-        let mut storage: Vec<Vec<u8>> = Vec::new();
+        let mut overview_pixels: Vec<(u32, u32, u32, Vec<u8>)> = Vec::with_capacity(levels.len());
 
+        let mut prev_factor: Option<u32> = None;
         for &factor in &levels {
-            let ov_w = (prev_w + factor - 1) / factor;
-            let ov_h = (prev_h + factor - 1) / factor;
+            if factor < 2 {
+                return Err(GeoTiffError::CorruptData {
+                    location: "cog".into(),
+                    message: format!("overview factor must be >= 2, got {factor}"),
+                });
+            }
+            if let Some(prev) = prev_factor {
+                if factor <= prev {
+                    return Err(GeoTiffError::CorruptData {
+                        location: "cog".into(),
+                        message: format!(
+                            "overview factors must be strictly ascending, got {factor} after {prev}"
+                        ),
+                    });
+                }
+            }
+            prev_factor = Some(factor);
+            let ov_w = self.width.div_ceil(factor);
+            let ov_h = self.height.div_ceil(factor);
+            let (src_bytes, src_w, src_h, step_factor) = match overview_pixels.last() {
+                Some(&(pf, pw, ph, ref pbytes))
+                    if factor > pf && factor.is_multiple_of(pf) && pw >= ov_w && ph >= ov_h =>
+                {
+                    (pbytes.as_slice(), pw, ph, factor / pf)
+                }
+                _ => (pixel_bytes.as_slice(), self.width, self.height, factor),
+            };
             let resampled = self.resample_overview(
-                prev_bytes, prev_w, prev_h, spp, bps_b, ov_w, ov_h, factor,
+                src_bytes, src_w, src_h, spp, bps_b, ov_w, ov_h, step_factor,
             )?;
-            overview_pixels.push((ov_w, ov_h, resampled.clone()));
-            storage.push(resampled);
-            prev_w = ov_w;
-            prev_h = ov_h;
-            prev_bytes = &storage[storage.len() - 1];
+            overview_pixels.push((factor, ov_w, ov_h, resampled));
         }
 
         // ── 2. Encode tiles for each level ────────────────────────────────────
@@ -330,8 +384,8 @@ impl CogWriter {
             width: self.width, height: self.height, tiles: full_tiles, is_overview: false,
         });
 
-        // Overviews (lowest-res → highest-res)
-        for (ov_w, ov_h, ov_bytes) in overview_pixels.iter().rev() {
+        // Overviews (lowest-res -> highest-res)
+        for (_, ov_w, ov_h, ov_bytes) in overview_pixels.iter().rev() {
             let tiles = self.encode_tile_set(ov_bytes, *ov_w, *ov_h, spp, bps_b, ts)?;
             encoded_levels.push(EncodedLevel { width: *ov_w, height: *ov_h, tiles, is_overview: true });
         }
@@ -382,7 +436,7 @@ impl CogWriter {
                 0, // tile offsets placeholder
                 0, // next IFD placeholder
                 0,
-            );
+            )?;
             ifd_blobs.push(blob);
         }
 
@@ -419,7 +473,7 @@ impl CogWriter {
                 next_ifd,
                 self.bigtiff,
                 ifd_offsets[i],
-            );
+            )?;
             ifd_blobs.push(blob);
         }
 
@@ -503,7 +557,7 @@ impl CogWriter {
         _placeholder_tile_offset: u64,
         _next_ifd: u64,
         ifd_base_offset: u64,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>> {
         // Minimal blob for sizing — real one built by build_ifd_blob_full
         self.build_ifd_blob_full(
             level, bps, spp, geo_keys_enc, include_geo, is_overview,
@@ -523,7 +577,7 @@ impl CogWriter {
         next_ifd_offset: u64,
         bigtiff: bool,
         ifd_base_offset: u64,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>> {
         let mut tags: Vec<TiffTag> = Vec::new();
         let ts = self.tile_size;
         let tile_bc_u32: Vec<u32> = level.tiles.iter().map(|t| t.len() as u32).collect();
@@ -555,7 +609,15 @@ impl CogWriter {
             let bc_bytes: Vec<u8> = level.tiles.iter().flat_map(|t| BO.u64_bytes(t.len() as u64)).collect();
             tags.push(TiffTag { code: tag::TileByteCounts, data_type: 16, count: level.tiles.len() as u32, extra_data: bc_bytes, extra_offset64: 0 });
         } else {
-            let longs: Vec<u32> = tile_offsets.iter().map(|&v| v as u32).collect();
+            let longs: Vec<u32> = tile_offsets
+                .iter()
+                .map(|&v| {
+                    u32::try_from(v).map_err(|_| GeoTiffError::CorruptData {
+                        location: "cog".into(),
+                        message: format!("tile offset {v} exceeds classic TIFF 4 GiB limit; enable BigTIFF"),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             push_longs(&mut tags, tag::TileOffsets, &longs);
             push_longs(&mut tags, tag::TileByteCounts, &tile_bc_u32);
         }
@@ -638,7 +700,11 @@ impl CogWriter {
                     b[..t.extra_data.len()].copy_from_slice(&t.extra_data);
                     blob.extend_from_slice(&b);
                 } else {
-                    blob.extend_from_slice(&BO.u32_bytes(ex_off as u32));
+                    let ex_u32 = u32::try_from(ex_off).map_err(|_| GeoTiffError::CorruptData {
+                        location: "cog".into(),
+                        message: format!("tag data offset {ex_off} exceeds classic TIFF 4 GiB limit; enable BigTIFF"),
+                    })?;
+                    blob.extend_from_slice(&BO.u32_bytes(ex_u32));
                 }
             }
         }
@@ -647,7 +713,11 @@ impl CogWriter {
         if bigtiff {
             blob.extend_from_slice(&BO.u64_bytes(next_ifd_offset));
         } else {
-            blob.extend_from_slice(&BO.u32_bytes(next_ifd_offset as u32));
+            let next_u32 = u32::try_from(next_ifd_offset).map_err(|_| GeoTiffError::CorruptData {
+                location: "cog".into(),
+                message: format!("next IFD offset {next_ifd_offset} exceeds classic TIFF 4 GiB limit; enable BigTIFF"),
+            })?;
+            blob.extend_from_slice(&BO.u32_bytes(next_u32));
         }
 
         // Extra data
@@ -658,7 +728,7 @@ impl CogWriter {
             }
         }
 
-        blob
+        Ok(blob)
     }
 
     // ── Tile encoder ──────────────────────────────────────────────────────────
@@ -1297,5 +1367,31 @@ mod tests {
         let tiff = GeoTiff::from_bytes(&writer().write_i8_to_vec(&i8s).unwrap()).unwrap();
         assert_eq!((tiff.sample_format(), tiff.bits_per_sample()), (SampleFormat::Int, 8));
         assert_eq!(tiff.read_band_i8(0).unwrap(), i8s);
+    }
+
+    #[test]
+    fn cog_overview_levels_use_full_resolution_factors_not_cumulative() {
+        let (w, h) = (128u32, 128u32);
+        let data = vec![42u8; (w * h) as usize];
+        let bytes = CogWriter::new(w, h, 1)
+            .tile_size(16)
+            .overview_levels(vec![2, 4, 8])
+            .write_u8_to_vec(&data)
+            .unwrap();
+        let layout = GeoTiff::parse_cog_layout(&bytes).unwrap();
+        let dims: Vec<(u32, u32)> = layout.levels.iter().map(|lv| (lv.width, lv.height)).collect();
+        // Level 0 = 128x128; overviews written lowest-res -> highest-res: 16x16, 32x32, 64x64.
+        assert_eq!(dims, vec![(128, 128), (16, 16), (32, 32), (64, 64)]);
+    }
+
+    #[test]
+    fn cog_writer_rejects_invalid_tile_size_factor_and_length() {
+        let data = vec![0u8; 64];
+        assert!(CogWriter::new(8, 8, 1).tile_size(0).write_u8_to_vec(&data).is_err());
+        assert!(CogWriter::new(8, 8, 1).overview_levels(vec![0]).write_u8_to_vec(&data).is_err());
+        assert!(CogWriter::new(8, 8, 1).overview_levels(vec![1]).write_u8_to_vec(&data).is_err());
+        assert!(CogWriter::new(8, 8, 1).overview_levels(vec![4, 2]).write_u8_to_vec(&data).is_err());
+        assert!(CogWriter::new(8, 8, 1).overview_levels(vec![2, 2]).write_u8_to_vec(&data).is_err());
+        assert!(CogWriter::new(8, 8, 1).write_u8_to_vec(&[0u8; 10]).is_err());
     }
 }

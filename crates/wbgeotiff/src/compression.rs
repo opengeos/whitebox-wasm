@@ -282,19 +282,20 @@ pub fn decompress_jpegxl(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut rgba = Vec::with_capacity(pixel_count * 4);
     for i in 0..pixel_count {
         let base = i * channels;
-        let c0 = src[base].round().clamp(0.0, 255.0) as u8;
+        // jxl-oxide renders integer samples normalized into [0.0, 1.0].
+        let c0 = (src[base].clamp(0.0, 1.0) * 255.0).round() as u8;
         let c1 = if channels > 1 {
-            src[base + 1].round().clamp(0.0, 255.0) as u8
+            (src[base + 1].clamp(0.0, 1.0) * 255.0).round() as u8
         } else {
             c0
         };
         let c2 = if channels > 2 {
-            src[base + 2].round().clamp(0.0, 255.0) as u8
+            (src[base + 2].clamp(0.0, 1.0) * 255.0).round() as u8
         } else {
             c0
         };
         let a = if channels > 3 {
-            src[base + 3].round().clamp(0.0, 255.0) as u8
+            (src[base + 3].clamp(0.0, 1.0) * 255.0).round() as u8
         } else {
             255
         };
@@ -430,11 +431,6 @@ pub fn undo_predictor(
     }
 }
 
-/// Iterate the byte ranges of each complete row present in `buf`.
-fn rows_present(buf_len: usize, rows: usize, row_bytes: usize) -> impl Iterator<Item = (usize, usize)> {
-    (0..rows).map(move |r| (r * row_bytes, r * row_bytes + row_bytes)).take_while(move |&(_, end)| end <= buf_len)
-}
-
 /// Reverse horizontal differencing (Predictor 2) for 1-, 2-, 4-, or 8-byte
 /// integer samples.
 fn undo_horizontal(
@@ -445,13 +441,18 @@ fn undo_horizontal(
     bps: usize,
     byte_order: ByteOrder,
 ) -> Result<()> {
-    let row_bytes = cols * spp * bps;
-    if cols <= 1 || row_bytes == 0 {
+    let samples = cols.checked_mul(spp).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "horizontal predictor row sample count overflow".into(),
+    })?;
+    let row_bytes = samples.checked_mul(bps).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "horizontal predictor row byte count overflow".into(),
+    })?;
+    if cols <= 1 || row_bytes == 0 || buf.len() < row_bytes {
         return Ok(());
     }
-    let samples = cols * spp; // samples per row
-    for (start, end) in rows_present(buf.len(), rows, row_bytes).collect::<Vec<_>>() {
-        let row = &mut buf[start..end];
+    for row in buf.chunks_exact_mut(row_bytes).take(rows) {
         match bps {
             1 => {
                 for i in spp..row.len() {
@@ -519,15 +520,20 @@ fn undo_floating_point(
             message: format!("floating-point predictor requires 4- or 8-byte samples, got {bps}"),
         });
     }
-    let samples = cols * spp; // samples per row
-    let row_bytes = samples * bps;
-    if cols == 0 || row_bytes == 0 {
+    let samples = cols.checked_mul(spp).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "floating-point predictor row sample count overflow".into(),
+    })?;
+    let row_bytes = samples.checked_mul(bps).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "floating-point predictor row byte count overflow".into(),
+    })?;
+    if cols == 0 || row_bytes == 0 || buf.len() < row_bytes {
         return Ok(());
     }
     let stride = spp;
     let mut plane = vec![0u8; row_bytes];
-    for (start, end) in rows_present(buf.len(), rows, row_bytes).collect::<Vec<_>>() {
-        let row = &mut buf[start..end];
+    for row in buf.chunks_exact_mut(row_bytes).take(rows) {
         // 1) Undo byte-wise horizontal differencing across the row (stride = spp).
         for i in stride..row.len() {
             row[i] = row[i].wrapping_add(row[i - stride]);

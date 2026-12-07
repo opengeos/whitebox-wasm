@@ -264,26 +264,6 @@ impl GeoTiff {
 
         let no_data = Self::parse_no_data(ifd);
 
-        // Determine layout: tiled or stripped
-        let layout = if let (Some(tw_entry), Some(th_entry)) = (
-            ifd.get(tag::TileWidth),
-            ifd.get(tag::TileLength),
-        ) {
-            let tile_width = tw_entry.value.as_u64().unwrap_or(256) as u32;
-            let tile_height = th_entry.value.as_u64().unwrap_or(256) as u32;
-            let offsets = ifd.require_u64_vec(tag::TileOffsets, "TileOffsets")?;
-            let byte_counts = ifd.require_u64_vec(tag::TileByteCounts, "TileByteCounts")?;
-            ImageLayout::Tiled { tile_width, tile_height, offsets, byte_counts }
-        } else {
-            let rows_per_strip = ifd
-                .get(tag::RowsPerStrip)
-                .and_then(|e| e.value.as_u64())
-                .unwrap_or(height as u64) as u32;
-            let offsets = ifd.require_u64_vec(tag::StripOffsets, "StripOffsets")?;
-            let byte_counts = ifd.require_u64_vec(tag::StripByteCounts, "StripByteCounts")?;
-            ImageLayout::Stripped { rows_per_strip, offsets, byte_counts }
-        };
-
         if width == 0 || height == 0 || samples_per_pixel == 0 {
             return Err(GeoTiffError::InvalidDimensions {
                 width,
@@ -291,6 +271,80 @@ impl GeoTiff {
                 bands: samples_per_pixel,
             });
         }
+        if bits_per_sample == 0 {
+            return Err(GeoTiffError::UnsupportedSampleFormat {
+                bits_per_sample,
+                sample_format: sample_format.tag_value(),
+            });
+        }
+
+        // Determine layout: tiled or stripped
+        let layout = if let (Some(tw_entry), Some(th_entry)) = (
+            ifd.get(tag::TileWidth),
+            ifd.get(tag::TileLength),
+        ) {
+            let tile_width = tw_entry.value.as_u64().unwrap_or(256) as u32;
+            let tile_height = th_entry.value.as_u64().unwrap_or(256) as u32;
+            if tile_width == 0 || tile_height == 0 {
+                return Err(GeoTiffError::CorruptData {
+                    location: "tile_size".into(),
+                    message: format!("invalid tile dimensions {tile_width}x{tile_height}"),
+                });
+            }
+            let offsets = ifd.require_u64_vec(tag::TileOffsets, "TileOffsets")?;
+            let byte_counts = ifd.require_u64_vec(tag::TileByteCounts, "TileByteCounts")?;
+            if offsets.len() != byte_counts.len() {
+                return Err(GeoTiffError::CorruptData {
+                    location: "tiles".into(),
+                    message: format!(
+                        "TileOffsets length {} != TileByteCounts length {}",
+                        offsets.len(),
+                        byte_counts.len()
+                    ),
+                });
+            }
+            let tiles_x = width.div_ceil(tile_width) as u64;
+            let tiles_y = height.div_ceil(tile_height) as u64;
+            let expected_tiles = tiles_x.checked_mul(tiles_y).ok_or_else(|| GeoTiffError::CorruptData {
+                location: "tiles".into(),
+                message: "tile grid count overflow".into(),
+            })?;
+            if (offsets.len() as u64) < expected_tiles {
+                return Err(GeoTiffError::CorruptData {
+                    location: "tiles".into(),
+                    message: format!(
+                        "TileOffsets length {} < expected tiles {}",
+                        offsets.len(),
+                        expected_tiles
+                    ),
+                });
+            }
+            ImageLayout::Tiled { tile_width, tile_height, offsets, byte_counts }
+        } else {
+            let rows_per_strip = ifd
+                .get(tag::RowsPerStrip)
+                .and_then(|e| e.value.as_u64())
+                .unwrap_or(height as u64) as u32;
+            if rows_per_strip == 0 {
+                return Err(GeoTiffError::CorruptData {
+                    location: "rows_per_strip".into(),
+                    message: "RowsPerStrip must be > 0".into(),
+                });
+            }
+            let offsets = ifd.require_u64_vec(tag::StripOffsets, "StripOffsets")?;
+            let byte_counts = ifd.require_u64_vec(tag::StripByteCounts, "StripByteCounts")?;
+            if offsets.len() != byte_counts.len() {
+                return Err(GeoTiffError::CorruptData {
+                    location: "strips".into(),
+                    message: format!(
+                        "StripOffsets length {} != StripByteCounts length {}",
+                        offsets.len(),
+                        byte_counts.len()
+                    ),
+                });
+            }
+            ImageLayout::Stripped { rows_per_strip, offsets, byte_counts }
+        };
 
         Ok(ImageInfo {
             width,
@@ -351,7 +405,7 @@ impl GeoTiff {
         }
 
         if let Some(meta) = ifd.get(tag::GdalMetadata).and_then(|e| e.value.as_str()) {
-            if let Some(v) = Self::parse_no_data_text(meta) {
+            if let Some(v) = Self::parse_named_numeric(meta, &["nodata", "nodata_value"]) {
                 return Some(v);
             }
         }
@@ -699,42 +753,92 @@ impl GeoTiff {
     /// Decode all strips or tiles into one contiguous byte buffer
     /// (full-image, row-major, all bands interleaved).
     fn decode_all_pixels(&self) -> Result<Vec<u8>> {
-        let expected_total = self.info.row_bytes() * self.info.height as usize;
+        let w = self.info.width as usize;
+        let h = self.info.height as usize;
+        let spp = self.info.samples_per_pixel as usize;
+        let bps = self.info.bytes_per_sample();
+        let row_bytes = w
+            .checked_mul(spp)
+            .and_then(|v| v.checked_mul(bps))
+            .ok_or_else(|| GeoTiffError::CorruptData {
+                location: "image".into(),
+                message: "image row byte size overflow".into(),
+            })?;
+        let expected_total = row_bytes.checked_mul(h).ok_or_else(|| GeoTiffError::CorruptData {
+            location: "image".into(),
+            message: "image total byte size overflow".into(),
+        })?;
 
         // Predictor stride: chunky rows interleave all bands (stride = spp),
         // while each planar strip/tile holds a single band (stride = 1).
         let pred_spp = match self.info.planar_config {
-            PlanarConfig::Chunky => self.info.samples_per_pixel as usize,
+            PlanarConfig::Chunky => spp,
             PlanarConfig::Planar => 1,
         };
 
         match &self.info.layout {
             ImageLayout::Stripped { rows_per_strip, offsets, byte_counts } => {
-                let mut out = Vec::with_capacity(expected_total);
+                // Validate strip count and ranges before allocating the output buffer so
+                // tiny hostile files claiming huge dimensions fail immediately.
                 let rps = *rows_per_strip as usize;
-                let row_bytes = self.info.row_bytes();
-
-                for (i, (&off, &bc)) in offsets.iter().zip(byte_counts.iter()).enumerate() {
-                    let start = off as usize;
-                    let end = start + bc as usize;
+                let expected_strips = h.div_ceil(rps);
+                if offsets.len() < expected_strips || byte_counts.len() < expected_strips {
+                    return Err(GeoTiffError::CorruptData {
+                        location: "strips".into(),
+                        message: format!(
+                            "strip table has {} offsets / {} byte counts, need at least {} for height {}",
+                            offsets.len(),
+                            byte_counts.len(),
+                            expected_strips,
+                            h
+                        ),
+                    });
+                }
+                let mut strip_ranges = Vec::with_capacity(expected_strips);
+                for (i, (&off, &bc)) in offsets.iter().zip(byte_counts.iter()).take(expected_strips).enumerate() {
+                    let start = usize::try_from(off).map_err(|_| GeoTiffError::CorruptData {
+                        location: format!("strip {}", i),
+                        message: format!("offset {} exceeds addressable memory", off),
+                    })?;
+                    let len = usize::try_from(bc).map_err(|_| GeoTiffError::CorruptData {
+                        location: format!("strip {}", i),
+                        message: format!("byte count {} exceeds addressable memory", bc),
+                    })?;
+                    let end = start.checked_add(len).ok_or_else(|| GeoTiffError::CorruptData {
+                        location: format!("strip {}", i),
+                        message: format!("offset {} + count {} overflow", off, bc),
+                    })?;
                     if end > self.data.len() {
                         return Err(GeoTiffError::CorruptData {
                             location: format!("strip {}", i),
                             message: format!("offset {} + count {} > file size {}", off, bc, self.data.len()),
                         });
                     }
+                    strip_ranges.push((start, end));
+                }
+                let mut out = Vec::new();
+                out.try_reserve_exact(expected_total).map_err(|e| GeoTiffError::CorruptData {
+                    location: "image".into(),
+                    message: format!("cannot allocate {expected_total} bytes for decoded raster: {e}"),
+                })?;
+
+                for (i, (start, end)) in strip_ranges.into_iter().enumerate() {
+                    let row_start = i.saturating_mul(rps);
                     let compressed = &self.data[start..end];
-                    let strip_rows = rps.min(self.info.height as usize - i * rps);
-                    let expected_strip = strip_rows * row_bytes;
+                    let strip_rows = rps.min(h - row_start);
+                    let expected_strip = strip_rows.checked_mul(row_bytes).ok_or_else(|| GeoTiffError::CorruptData {
+                        location: format!("strip {}", i),
+                        message: "strip byte size overflow".into(),
+                    })?;
                     let mut decompressed =
                         compression::decompress(self.info.compression, compressed, expected_strip)?;
                     compression::undo_predictor(
                         &mut decompressed,
                         self.info.predictor,
-                        self.info.width as usize,
+                        w,
                         strip_rows,
                         pred_spp,
-                        self.info.bytes_per_sample(),
+                        bps,
                         self.byte_order,
                     )?;
                     out.extend_from_slice(&decompressed[..decompressed.len().min(expected_strip)]);
@@ -745,29 +849,76 @@ impl GeoTiff {
             ImageLayout::Tiled { tile_width, tile_height, offsets, byte_counts } => {
                 let tw = *tile_width as usize;
                 let th = *tile_height as usize;
-                let w = self.info.width as usize;
-                let h = self.info.height as usize;
-                let spp = self.info.samples_per_pixel as usize;
-                let bps = self.info.bytes_per_sample();
 
-                let tiles_x = (w + tw - 1) / tw;
-                let tiles_y = (h + th - 1) / th;
+                let tiles_x = w.div_ceil(tw);
+                let tiles_y = h.div_ceil(th);
 
-                let mut out = vec![0u8; expected_total];
-                let tile_bytes_raw = tw * th * spp * bps;
+                let tile_bytes_raw = tw
+                    .checked_mul(th)
+                    .and_then(|v| v.checked_mul(spp))
+                    .and_then(|v| v.checked_mul(bps))
+                    .ok_or_else(|| GeoTiffError::CorruptData {
+                        location: "tile".into(),
+                        message: "tile byte size overflow".into(),
+                    })?;
 
+                let total_tiles = tiles_x.checked_mul(tiles_y).ok_or_else(|| GeoTiffError::CorruptData {
+                    location: "tile".into(),
+                    message: "tile grid count overflow".into(),
+                })?;
+                if offsets.len() < total_tiles || byte_counts.len() < total_tiles {
+                    return Err(GeoTiffError::CorruptData {
+                        location: "tile".into(),
+                        message: format!(
+                            "tile table has {} offsets / {} byte counts, need at least {}",
+                            offsets.len(),
+                            byte_counts.len(),
+                            total_tiles
+                        ),
+                    });
+                }
+
+                // Validate all tile ranges before allocating the full output buffer.
+                let mut tile_ranges = Vec::with_capacity(total_tiles);
                 for ty in 0..tiles_y {
                     for tx in 0..tiles_x {
                         let idx = ty * tiles_x + tx;
-                        let off = offsets[idx] as usize;
-                        let bc = byte_counts[idx] as usize;
-                        if off + bc > self.data.len() {
+                        let off_u64 = offsets[idx];
+                        let bc_u64 = byte_counts[idx];
+                        let off = usize::try_from(off_u64).map_err(|_| GeoTiffError::CorruptData {
+                            location: format!("tile ({}, {})", tx, ty),
+                            message: "tile offset exceeds addressable memory".into(),
+                        })?;
+                        let bc = usize::try_from(bc_u64).map_err(|_| GeoTiffError::CorruptData {
+                            location: format!("tile ({}, {})", tx, ty),
+                            message: "tile byte count exceeds addressable memory".into(),
+                        })?;
+                        let end = off.checked_add(bc).ok_or_else(|| GeoTiffError::CorruptData {
+                            location: format!("tile ({}, {})", tx, ty),
+                            message: "tile offset + byte count overflow".into(),
+                        })?;
+                        if end > self.data.len() {
                             return Err(GeoTiffError::CorruptData {
                                 location: format!("tile ({}, {})", tx, ty),
                                 message: "tile data out of range".into(),
                             });
                         }
-                        let compressed = &self.data[off..off + bc];
+                        tile_ranges.push((off, end));
+                    }
+                }
+
+                let mut out = Vec::new();
+                out.try_reserve_exact(expected_total).map_err(|e| GeoTiffError::CorruptData {
+                    location: "image".into(),
+                    message: format!("cannot allocate {expected_total} bytes for decoded raster: {e}"),
+                })?;
+                out.resize(expected_total, 0u8);
+
+                for ty in 0..tiles_y {
+                    for tx in 0..tiles_x {
+                        let idx = ty * tiles_x + tx;
+                        let (off, end) = tile_ranges[idx];
+                        let compressed = &self.data[off..end];
                         let mut decompressed =
                             compression::decompress(self.info.compression, compressed, tile_bytes_raw)?;
                         compression::undo_predictor(
@@ -876,16 +1027,29 @@ impl CogLevel {
     /// `(byte_offset, byte_length)` of the tile at `(col, row)`.
     pub fn tile_range(&self, col: u32, row: u32) -> Option<(u64, u64)> {
         let i = self.tile_index(col, row)?;
-        Some((self.tile_offsets[i], self.tile_byte_counts[i]))
+        Some((*self.tile_offsets.get(i)?, *self.tile_byte_counts.get(i)?))
     }
 
     /// Decode one tile's compressed bytes into `f64` samples, pixel-interleaved,
     /// length `tile_width * tile_height * samples_per_pixel`. Edge tiles are
     /// returned at full tile size; the caller clips to the image/window.
     pub fn decode_tile_f64(&self, tile_bytes: &[u8]) -> Result<Vec<f64>> {
-        let bps = (self.bits_per_sample as usize + 7) / 8;
+        if self.bits_per_sample == 0 || self.tile_width == 0 || self.tile_height == 0 || self.samples_per_pixel == 0 {
+            return Err(GeoTiffError::CorruptData {
+                location: "tile".into(),
+                message: "invalid zero tile dimension or bits_per_sample".into(),
+            });
+        }
+        let bps = (self.bits_per_sample as usize).div_ceil(8);
         let spp = self.samples_per_pixel as usize;
-        let raw = self.tile_width as usize * self.tile_height as usize * spp * bps;
+        let raw = (self.tile_width as usize)
+            .checked_mul(self.tile_height as usize)
+            .and_then(|v| v.checked_mul(spp))
+            .and_then(|v| v.checked_mul(bps))
+            .ok_or_else(|| GeoTiffError::CorruptData {
+                location: "tile".into(),
+                message: "tile byte size overflow".into(),
+            })?;
         let mut decompressed = compression::decompress(self.compression, tile_bytes, raw)?;
         // Undo any TIFF predictor across each full tile row before reading samples.
         compression::undo_predictor(
@@ -897,8 +1061,8 @@ impl CogLevel {
             bps,
             self.byte_order,
         )?;
-        let mut out = Vec::with_capacity(raw / bps.max(1));
-        for chunk in decompressed.chunks_exact(bps.max(1)) {
+        let mut out = Vec::with_capacity(raw / bps);
+        for chunk in decompressed.chunks_exact(bps) {
             out.push(sample_to_f64(chunk, self.sample_format, self.byte_order).unwrap_or(f64::NAN));
         }
         Ok(out)
@@ -1372,6 +1536,16 @@ mod tests {
         assert_eq!(read_r.len(), (w * h) as usize);
         assert_eq!(read_g.len(), (w * h) as usize);
         assert_eq!(read_b.len(), (w * h) as usize);
+        // Verify decoded samples span the full 0..=255 range (not collapsed to 0/1).
+        let max_r = *read_r.iter().max().unwrap();
+        assert!(max_r > 200, "JPEG-XL decoded max red channel too low: {max_r}");
+        let mean_abs_err: f64 = read_r
+            .iter()
+            .enumerate()
+            .map(|(i, &got)| (got as f64 - (i % 251) as f64).abs())
+            .sum::<f64>()
+            / read_r.len() as f64;
+        assert!(mean_abs_err < 15.0, "JPEG-XL decoded error too large: {mean_abs_err}");
     }
 
     #[test]
@@ -1402,6 +1576,7 @@ mod tests {
         assert_eq!(tiff.band_count(), 4);
         let read_back = tiff.read_band_u8(3).unwrap();
         assert_eq!(read_back.len(), (w * h) as usize);
+        assert!(read_back.iter().all(|&v| v > 180), "JPEG-XL alpha channel collapsed: {:?}", &read_back[..8]);
     }
 
     #[test]
@@ -1697,5 +1872,116 @@ mod tests {
             reader.read_all_f64().unwrap(),
             values.iter().map(|v| *v as f64).collect::<Vec<f64>>()
         );
+    }
+
+    #[test]
+    fn hostile_tiff_cyclic_ifd_and_huge_counts_error_cleanly() {
+        // 1) Classic TIFF whose first IFD points back to itself (cycle at offset 8).
+        let mut cyclic = Vec::new();
+        cyclic.extend_from_slice(b"II");
+        cyclic.extend_from_slice(&42u16.to_le_bytes());
+        cyclic.extend_from_slice(&8u32.to_le_bytes());
+        cyclic.extend_from_slice(&0u16.to_le_bytes()); // 0 entries
+        cyclic.extend_from_slice(&8u32.to_le_bytes()); // next_ifd_offset == 8 (cycle)
+        let err = GeoTiff::parse_cog_layout(&cyclic).unwrap_err().to_string();
+        assert!(err.contains("cyclic"), "expected cycle error, got: {err}");
+
+        // 2) Classic TIFF with a single ASCII tag claiming 0x7fff_ffff bytes.
+        let mut oom_tag = Vec::new();
+        oom_tag.extend_from_slice(b"II");
+        oom_tag.extend_from_slice(&42u16.to_le_bytes());
+        oom_tag.extend_from_slice(&8u32.to_le_bytes());
+        oom_tag.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        oom_tag.extend_from_slice(&270u16.to_le_bytes()); // ImageDescription
+        oom_tag.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        oom_tag.extend_from_slice(&0x7fff_ffffu32.to_le_bytes()); // huge count
+        oom_tag.extend_from_slice(&26u32.to_le_bytes()); // offset
+        oom_tag.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        assert!(GeoTiff::from_bytes(&oom_tag).is_err());
+    }
+
+    #[test]
+    fn zero_tile_width_and_zero_bps_return_errors_instead_of_panicking() {
+        // Minimal classic TIFF with TileWidth = 0.
+        let build = |tw: u32, bps: u16| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"II");
+            out.extend_from_slice(&42u16.to_le_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            let entries: [(u16, u16, u32, u32); 6] = [
+                (256, 4, 1, 16),      // ImageWidth
+                (257, 4, 1, 16),      // ImageLength
+                (258, 3, 1, bps as u32), // BitsPerSample
+                (322, 4, 1, tw),      // TileWidth
+                (323, 4, 1, 16),      // TileLength
+                (324, 4, 1, 0),       // TileOffsets
+            ];
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, ty, cnt, val) in entries {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&cnt.to_le_bytes());
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out
+        };
+        assert!(GeoTiff::from_bytes(&build(0, 8)).is_err());
+        assert!(GeoTiff::from_bytes(&build(16, 0)).is_err());
+    }
+
+    #[test]
+    fn gdal_metadata_non_nodata_numbers_are_not_misread_as_nodata() {
+        let build_with_meta = |meta: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"II");
+            out.extend_from_slice(&42u16.to_le_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            let mut meta_bytes = meta.as_bytes().to_vec();
+            meta_bytes.push(0);
+            let entries_count: u16 = 7;
+            let data_start: u32 = 8 + 2 + (entries_count as u32) * 12 + 4;
+            let pixel_offset = data_start;
+            let meta_offset = data_start + 4;
+            let entries: [(u16, u16, u32, u32); 7] = [
+                (256, 4, 1, 2),                            // ImageWidth
+                (257, 4, 1, 2),                            // ImageLength
+                (258, 3, 1, 8),                            // BitsPerSample
+                (273, 4, 1, pixel_offset),                 // StripOffsets
+                (278, 4, 1, 2),                            // RowsPerStrip
+                (279, 4, 1, 4),                            // StripByteCounts
+                (42112, 2, meta_bytes.len() as u32, meta_offset), // GdalMetadata
+            ];
+            out.extend_from_slice(&entries_count.to_le_bytes());
+            for (tag, ty, cnt, val) in entries {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&cnt.to_le_bytes());
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&[1u8, 2, 3, 4]);
+            out.extend_from_slice(&meta_bytes);
+            out
+        };
+
+        let date_tif = build_with_meta(
+            "<GDALMetadata><Item name=\"DATE\">2024 01 15</Item></GDALMetadata>",
+        );
+        assert_eq!(GeoTiff::from_bytes(&date_tif).unwrap().no_data(), None);
+
+        let nd_tif = build_with_meta(
+            "<GDALMetadata><Item name=\"NODATA\">-9999</Item></GDALMetadata>",
+        );
+        assert_eq!(GeoTiff::from_bytes(&nd_tif).unwrap().no_data(), Some(-9999.0));
+    }
+
+    #[test]
+    fn geo_ascii_params_non_ascii_bytes_do_not_panic() {
+        // Multi-byte UTF-8 sequence where byte index 1 lands mid-character.
+        let dir = [1u16, 1, 0, 1, 1026, 34737, 2, 1];
+        let ascii = "\u{00e9}abc|"; // "é" is 2 UTF-8 bytes; offset=1 is mid-char
+        let gk = GeoKeyDirectory::parse(&dir, &[], ascii).unwrap();
+        assert_eq!(gk.entries.len(), 1);
     }
 }

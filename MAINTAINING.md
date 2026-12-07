@@ -62,9 +62,11 @@ must be re-applied. All are small, additive, and backward-compatible.
 
 | Crate / file | Change | Why |
 |---|---|---|
-| `wbgeotiff/src/reader.rs` | `from_bytes` parses from a borrowed cursor (one copy, not three); add `peek_meta()` + `GeoTiffMeta`; add `CogLevel`/`CogLayout` + `parse_cog_layout()` + `decode_tile_f64()`; add `GeoTiff::proj_string()` | header-only metadata for huge files; COG range-request streaming |
-| `wbgeotiff/src/geo_keys.rs` | add `GeoKeyDirectory::to_proj_string()` | lon/lat for user-defined projections (e.g. NLCD Albers) |
-| `wbgeotiff/src/cog.rs` | add `write_u8_to_vec` / `write_f32_to_vec` / `write_f64_to_vec` (+ `encode_to_vec`) | write COGs to bytes (no filesystem) |
+| `wbgeotiff/src/reader.rs` | `from_bytes` parses from a borrowed cursor (one copy, not three); add `peek_meta()` + `GeoTiffMeta`; add `CogLevel`/`CogLayout` + `parse_cog_layout()` + `decode_tile_f64()`; add `GeoTiff::proj_string()`; validate zero tile/strip/bps dimensions and checked 32-bit offsets; restrict `GdalMetadata` NoData fallback to named `NODATA` items | header-only metadata for huge files; COG range-request streaming; prevent panics/OOM on hostile TIFF headers and false NoData from metadata dates |
+| `wbgeotiff/src/ifd.rs` | detect cyclic IFD chains and cap untrusted IFD entry/tag allocations | hostile TIFF headers must return errors rather than loop or OOM-abort WASM |
+| `wbgeotiff/src/compression.rs` | scale `jxl-oxide` `[0.0, 1.0]` samples by `255.0`; checked predictor row sizing | JPEG-XL 8-bit decodes were collapsed to `{0, 1}`; prevent predictor OOM on short buffers |
+| `wbgeotiff/src/geo_keys.rs` | add `GeoKeyDirectory::to_proj_string()`; byte-safe `GeoAsciiParamsTag` slicing | lon/lat for user-defined projections (e.g. NLCD Albers); prevent UTF-8 char-boundary panic on non-ASCII tags |
+| `wbgeotiff/src/cog.rs` | add `write_u8_to_vec` / `write_f32_to_vec` / `write_f64_to_vec` (+ `encode_to_vec`); compute overview dims from full-res factors and check classic TIFF 32-bit offsets | write COGs to bytes (no filesystem); fix cumulative 2x/8x/64x overview bug and 4 GiB offset truncation |
 | `wbgeotiff/src/lib.rs` | re-export `CogLayout, CogLevel, GeoTiffMeta` | expose the above |
 | `wbvector/src/geopackage/mod.rs` | add `from_bytes(Vec<u8>) -> Layer` | read GeoPackage from memory |
 | `wblidar/src/laz/reader.rs` | add `LazReader::header()` passthrough | LAZ metadata without decoding all points |

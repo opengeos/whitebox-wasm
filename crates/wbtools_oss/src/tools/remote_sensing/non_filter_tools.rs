@@ -8549,7 +8549,7 @@ impl Tool for ParallelepipedClassificationTool {
             let vol = (0..num_bands).map(|b| (class_max[c][b] - class_min[c][b]).max(0.0)).product::<f64>();
             (c, vol)
         }).collect();
-        class_index.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        class_index.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         coalescer.emit_unit_fraction(ctx.progress, 0.15);
 

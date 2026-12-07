@@ -304,13 +304,20 @@ pub fn kriging_prediction_interval_bootstrap(
     use std::hash::{Hash, Hasher};
 
     let seed_val = seed.unwrap_or_else(|| {
-        let mut hasher = DefaultHasher::new();
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            .hash(&mut hasher);
-        hasher.finish()
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            rand::Rng::gen(&mut rand::thread_rng())
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let mut hasher = DefaultHasher::new();
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                .hash(&mut hasher);
+            hasher.finish()
+        }
     });
 
     // Simple LCG pseudo-random generator for consistency across platforms
@@ -335,7 +342,7 @@ pub fn kriging_prediction_interval_bootstrap(
     }
 
     // Sort for quantile computation
-    bootstrap_predictions.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    bootstrap_predictions.sort_by(|a, b| a.total_cmp(b));
 
     // Compute empirical quantiles
     let lower_idx = (((1.0 - confidence) / 2.0) * n_bootstrap as f64).floor() as usize;

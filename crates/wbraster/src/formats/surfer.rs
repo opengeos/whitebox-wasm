@@ -12,7 +12,7 @@ use crate::io_utils::{format_float, with_extension};
 use crate::raster::{DataType, Raster, RasterConfig};
 use crate::crs_info::CrsInfo;
 
-const SURFER_NODATA_ASCII: f64 = 1.71041e38;
+const SURFER_NODATA_ASCII: f64 = 1.70141e38;
 const SURFER_NODATA_BINARY: f64 = 1.70141e38;
 
 /// Read a Surfer GRD raster from `path`.
@@ -314,7 +314,7 @@ fn write_dsaa<W: Write>(w: &mut W, raster: &Raster) -> Result<()> {
             }
             first = false;
             if raster.is_nodata(v) {
-                write!(w, "1.71041e38")?;
+                write!(w, "1.70141e38")?;
             } else {
                 write!(w, "{}", format_float(v, 6))?;
             }
@@ -441,7 +441,7 @@ DSAA
 0 3
 1 12
 9 10 11 12
-5 6 1.71041e38 8
+5 6 1.70141e38 8
 1 2 3 4
 ";
 

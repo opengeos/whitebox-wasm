@@ -131,10 +131,13 @@ fn from_wb_coord(c: &wbvector::Coord) -> Coord {
     }
 }
 
+const MAX_WKT_DEPTH: usize = 64;
+
 struct WktParser<'a> {
     s: &'a [u8],
     i: usize,
     has_z: bool,
+    depth: usize,
 }
 
 impl<'a> WktParser<'a> {
@@ -143,6 +146,7 @@ impl<'a> WktParser<'a> {
             s: s.as_bytes(),
             i: 0,
             has_z: false,
+            depth: 0,
         }
     }
 
@@ -425,6 +429,12 @@ impl<'a> WktParser<'a> {
     }
 
     fn parse_geometry(&mut self) -> Result<Geometry> {
+        if self.depth >= MAX_WKT_DEPTH {
+            return Err(TopologyError::Conversion(
+                "WKT geometry nesting depth exceeds limit".to_string(),
+            ));
+        }
+        self.depth += 1;
         let t = self.parse_ident()?;
         let prev_has_z = self.has_z;
         self.has_z = self.try_parse_z_tag();
@@ -439,6 +449,7 @@ impl<'a> WktParser<'a> {
             other => Err(TopologyError::Conversion(format!("unsupported WKT geometry type '{other}'"))),
         };
         self.has_z = prev_has_z;
+        self.depth -= 1;
         result
     }
 
@@ -457,5 +468,20 @@ impl<'a> WktParser<'a> {
     fn peek_coord_has_extra_ordinate(&mut self) -> bool {
         self.skip_ws();
         matches!(self.peek(), Some(b'+') | Some(b'-') | Some(b'.') | Some(b'0'..=b'9'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_geometrycollection_errors_instead_of_stack_overflow() {
+        let deep = format!(
+            "{}POINT(0 0){}",
+            "GEOMETRYCOLLECTION(".repeat(200),
+            ")".repeat(200)
+        );
+        assert!(from_wkt(&deep).is_err());
     }
 }

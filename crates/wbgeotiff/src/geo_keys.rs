@@ -184,7 +184,13 @@ impl GeoKeyDirectory {
                 0 => GeoKeyValue::Short(value_offset as u16),
                 34736 => {
                     // Doubles
-                    if value_offset + count > doubles.len() {
+                    let end = value_offset.checked_add(count).ok_or_else(|| {
+                        GeoTiffError::InvalidGeoKey(format!(
+                            "GeoKey {}: double offset {} + count {} overflow",
+                            key_id, value_offset, count
+                        ))
+                    })?;
+                    if end > doubles.len() {
                         return Err(GeoTiffError::InvalidGeoKey(format!(
                             "GeoKey {}: double offset {} + count {} out of range ({})",
                             key_id,
@@ -193,21 +199,28 @@ impl GeoKeyDirectory {
                             doubles.len()
                         )));
                     }
-                    GeoKeyValue::Doubles(doubles[value_offset..value_offset + count].to_vec())
+                    GeoKeyValue::Doubles(doubles[value_offset..end].to_vec())
                 }
                 34737 => {
-                    // ASCII
+                    // ASCII: slice on raw bytes so non-ASCII bytes decoded via lossy
+                    // UTF-8 never trigger a char-boundary panic.
+                    let ascii_bytes = ascii.as_bytes();
                     let start = value_offset;
-                    let end = value_offset + count;
-                    if end > ascii.len() {
+                    let end = value_offset.checked_add(count).ok_or_else(|| {
+                        GeoTiffError::InvalidGeoKey(format!(
+                            "GeoKey {}: ASCII offset {} + count {} overflow",
+                            key_id, value_offset, count
+                        ))
+                    })?;
+                    if end > ascii_bytes.len() {
                         return Err(GeoTiffError::InvalidGeoKey(format!(
                             "GeoKey {}: ASCII offset {} + count {} out of range ({})",
-                            key_id, value_offset, count, ascii.len()
+                            key_id, value_offset, count, ascii_bytes.len()
                         )));
                     }
-                    let s = &ascii[start..end];
+                    let owned = String::from_utf8_lossy(&ascii_bytes[start..end]);
                     // GeoAscii strings use '|' as separator and may be NUL-terminated
-                    let s = s.trim_end_matches('|').trim_end_matches('\0');
+                    let s = owned.trim_end_matches('|').trim_end_matches('\0');
                     GeoKeyValue::Ascii(s.to_owned())
                 }
                 other => {

@@ -339,6 +339,7 @@ impl CogWriter {
         let levels = self.compute_overview_levels();
         let mut overview_pixels: Vec<(u32, u32, u32, Vec<u8>)> = Vec::with_capacity(levels.len());
 
+        let mut prev_factor: Option<u32> = None;
         for &factor in &levels {
             if factor < 2 {
                 return Err(GeoTiffError::CorruptData {
@@ -346,6 +347,17 @@ impl CogWriter {
                     message: format!("overview factor must be >= 2, got {factor}"),
                 });
             }
+            if let Some(prev) = prev_factor {
+                if factor <= prev {
+                    return Err(GeoTiffError::CorruptData {
+                        location: "cog".into(),
+                        message: format!(
+                            "overview factors must be strictly ascending, got {factor} after {prev}"
+                        ),
+                    });
+                }
+            }
+            prev_factor = Some(factor);
             let ov_w = self.width.div_ceil(factor);
             let ov_h = self.height.div_ceil(factor);
             let (src_bytes, src_w, src_h, step_factor) = match overview_pixels.last() {
@@ -1378,6 +1390,8 @@ mod tests {
         assert!(CogWriter::new(8, 8, 1).tile_size(0).write_u8_to_vec(&data).is_err());
         assert!(CogWriter::new(8, 8, 1).overview_levels(vec![0]).write_u8_to_vec(&data).is_err());
         assert!(CogWriter::new(8, 8, 1).overview_levels(vec![1]).write_u8_to_vec(&data).is_err());
+        assert!(CogWriter::new(8, 8, 1).overview_levels(vec![4, 2]).write_u8_to_vec(&data).is_err());
+        assert!(CogWriter::new(8, 8, 1).overview_levels(vec![2, 2]).write_u8_to_vec(&data).is_err());
         assert!(CogWriter::new(8, 8, 1).write_u8_to_vec(&[0u8; 10]).is_err());
     }
 }

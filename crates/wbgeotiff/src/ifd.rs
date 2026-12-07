@@ -348,17 +348,25 @@ impl<R: Read + Seek> TiffReader<R> {
         let next_ifd_offset = self.read_offset().map_err(GeoTiffError::Io)?;
 
         let mut entries = Vec::with_capacity(raw.len());
+        let mut ifd_total_bytes: u64 = 0;
         for (tag_code, type_code, count, vbuf) in raw {
             let Some(data_type) = DataType::from_u16(type_code) else { continue };
-            let value = self.decode_value(data_type, count, &vbuf)?;
+            let value = self.decode_value(data_type, count, &vbuf, &mut ifd_total_bytes)?;
             entries.push(IfdEntry { tag: tag_code, data_type, count, value });
         }
 
         Ok(Ifd { entries, next_ifd_offset })
     }
 
-    fn decode_value(&mut self, data_type: DataType, count: u64, inline_buf: &[u8]) -> Result<IfdValue> {
+    fn decode_value(
+        &mut self,
+        data_type: DataType,
+        count: u64,
+        inline_buf: &[u8],
+        ifd_total_bytes: &mut u64,
+    ) -> Result<IfdValue> {
         const MAX_TAG_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_IFD_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
         let total_bytes_u64 = (data_type.byte_size() as u64)
             .checked_mul(count)
             .ok_or_else(|| GeoTiffError::CorruptData {
@@ -371,6 +379,16 @@ impl<R: Read + Seek> TiffReader<R> {
                 message: format!("tag value size {total_bytes_u64} exceeds limit ({MAX_TAG_BYTES})"),
             });
         }
+        let next_ifd_total = ifd_total_bytes.saturating_add(total_bytes_u64);
+        if next_ifd_total > MAX_IFD_TOTAL_BYTES {
+            return Err(GeoTiffError::CorruptData {
+                location: "ifd".into(),
+                message: format!(
+                    "cumulative IFD tag data size {next_ifd_total} exceeds limit ({MAX_IFD_TOTAL_BYTES})"
+                ),
+            });
+        }
+        *ifd_total_bytes = next_ifd_total;
         let total_bytes = usize::try_from(total_bytes_u64).map_err(|_| GeoTiffError::CorruptData {
             location: "ifd".into(),
             message: format!("tag value size {total_bytes_u64} exceeds addressable memory"),

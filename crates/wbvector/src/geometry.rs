@@ -246,10 +246,34 @@ impl Geometry {
             return Err(GeoError::InvalidWkb { offset: 0, msg: "missing GP magic".into() });
         }
         let flags   = data[3];
-        let srs_id  = i32::from_le_bytes(data[4..8].try_into().unwrap());
+        let srs_id  = if flags & 0x01 != 0 {
+            i32::from_le_bytes(data[4..8].try_into().unwrap())
+        } else {
+            i32::from_be_bytes(data[4..8].try_into().unwrap())
+        };
         let env_type = (flags >> 1) & 0x07; // 0=none 1=XY 2=XYZ 3=XYM 4=XYZM
-        let env_bytes: usize = match env_type { 0 => 0, 1 => 32, 2 | 3 => 48, _ => 64 };
+        let env_bytes: usize = match env_type {
+            0 => 0,
+            1 => 32,
+            2 | 3 => 48,
+            4 => 64,
+            _ => {
+                return Err(GeoError::InvalidWkb {
+                    offset: 3,
+                    msg: format!("invalid GeoPackage envelope indicator {env_type}"),
+                });
+            }
+        };
         let wkb_start = 8 + env_bytes;
+        if wkb_start > data.len() {
+            return Err(GeoError::InvalidWkb {
+                offset: wkb_start,
+                msg: format!(
+                    "truncated GeoPackage WKB header: need {wkb_start} bytes, got {}",
+                    data.len()
+                ),
+            });
+        }
         let geom = Self::from_wkb(&data[wkb_start..])?;
         Ok((geom, srs_id))
     }
@@ -451,21 +475,38 @@ fn read_ring(r: &mut Cursor<&[u8]>, le: bool, z: bool, m: bool) -> Result<Ring> 
     Ok(Ring::new(cs))
 }
 
+const MAX_WKB_DEPTH: usize = 64;
+
 fn wkb_read(r: &mut Cursor<&[u8]>) -> Result<Geometry> {
+    wkb_read_depth(r, 0)
+}
+
+fn wkb_read_depth(r: &mut Cursor<&[u8]>, depth: usize) -> Result<Geometry> {
+    if depth >= MAX_WKB_DEPTH {
+        return Err(GeoError::InvalidWkb {
+            offset: r.position() as usize,
+            msg: "WKB nesting depth exceeds limit".into(),
+        });
+    }
     let mut bo = [0u8]; read_exact(r, &mut bo)?;
     let le = bo[0] == 1;
     let raw_type = read_u32(r, le)?;
 
     // Decode ISO + EWKB type variants
-    let (base, z, m) = if raw_type & 0xFFFF_0000 != 0 {
+    let (base, z, m, has_srid) = if raw_type & 0xFFFF_0000 != 0 {
         // EWKB-style flags
         let z = raw_type & 0x8000_0000 != 0;
         let m = raw_type & 0x4000_0000 != 0;
-        (raw_type & 0x0000_FFFF, z, m)
-    } else if raw_type > 3000 { (raw_type - 3000, true, true)
-    } else if raw_type > 2000 { (raw_type - 2000, false, true)
-    } else if raw_type > 1000 { (raw_type - 1000, true, false)
-    } else { (raw_type, false, false) };
+        let s = raw_type & 0x2000_0000 != 0;
+        (raw_type & 0x0000_FFFF, z, m, s)
+    } else if raw_type > 3000 { (raw_type - 3000, true, true, false)
+    } else if raw_type > 2000 { (raw_type - 2000, false, true, false)
+    } else if raw_type > 1000 { (raw_type - 1000, true, false, false)
+    } else { (raw_type, false, false, false) };
+
+    if has_srid {
+        let _srid = read_u32(r, le)?;
+    }
 
     match base {
         1 => Ok(Geometry::Point(read_coord(r, le, z, m)?)),
@@ -480,7 +521,7 @@ fn wkb_read(r: &mut Cursor<&[u8]>) -> Result<Geometry> {
         4 => {
             let n = read_u32(r, le)? as usize;
             let pts: Result<Vec<Coord>> = (0..n).map(|_| {
-                let g = wkb_read(r)?;
+                let g = wkb_read_depth(r, depth + 1)?;
                 if let Geometry::Point(c) = g { Ok(c) }
                 else { Err(GeoError::InvalidWkb { offset: 0, msg: "MultiPoint child not Point".into() }) }
             }).collect();
@@ -489,7 +530,7 @@ fn wkb_read(r: &mut Cursor<&[u8]>) -> Result<Geometry> {
         5 => {
             let n = read_u32(r, le)? as usize;
             let lines: Result<Vec<Vec<Coord>>> = (0..n).map(|_| {
-                let g = wkb_read(r)?;
+                let g = wkb_read_depth(r, depth + 1)?;
                 if let Geometry::LineString(cs) = g { Ok(cs) }
                 else { Err(GeoError::InvalidWkb { offset: 0, msg: "MultiLineString child not LineString".into() }) }
             }).collect();
@@ -498,7 +539,7 @@ fn wkb_read(r: &mut Cursor<&[u8]>) -> Result<Geometry> {
         6 => {
             let n = read_u32(r, le)? as usize;
             let polys: Result<Vec<(Ring, Vec<Ring>)>> = (0..n).map(|_| {
-                let g = wkb_read(r)?;
+                let g = wkb_read_depth(r, depth + 1)?;
                 if let Geometry::Polygon { exterior, interiors } = g { Ok((exterior, interiors)) }
                 else { Err(GeoError::InvalidWkb { offset: 0, msg: "MultiPolygon child not Polygon".into() }) }
             }).collect();
@@ -506,7 +547,7 @@ fn wkb_read(r: &mut Cursor<&[u8]>) -> Result<Geometry> {
         }
         7 => {
             let n = read_u32(r, le)? as usize;
-            let gs: Result<Vec<Geometry>> = (0..n).map(|_| wkb_read(r)).collect();
+            let gs: Result<Vec<Geometry>> = (0..n).map(|_| wkb_read_depth(r, depth + 1)).collect();
             Ok(Geometry::GeometryCollection(gs?))
         }
         other => Err(GeoError::UnsupportedWkbType(other)),
@@ -603,4 +644,39 @@ mod tests {
         assert_eq!((b.min_x, b.max_y), (1.0, 4.0));
     }
     #[test] fn wkt_point() { assert_eq!(Geometry::point(10.0, 20.0).to_wkt(), "POINT(10 20)"); }
+
+    #[test]
+    fn truncated_gpkg_wkb_errors_instead_of_panicking() {
+        // Magic "GP", version 0, flags=0x03 (LE + XY envelope => needs 40 bytes), srs_id=4326
+        let mut blob = vec![b'G', b'P', 0, 0x03];
+        blob.extend_from_slice(&4326i32.to_le_bytes());
+        assert!(Geometry::from_gpkg_wkb(&blob).is_err());
+    }
+
+    #[test]
+    fn ewkb_with_srid_flag_decodes_coordinates() {
+        let mut ewkb = Vec::new();
+        ewkb.push(1u8); // LE
+        ewkb.extend_from_slice(&(1u32 | 0x2000_0000).to_le_bytes()); // Point + SRID flag
+        ewkb.extend_from_slice(&4326u32.to_le_bytes()); // SRID
+        ewkb.extend_from_slice(&12.5f64.to_le_bytes()); // x
+        ewkb.extend_from_slice(&34.5f64.to_le_bytes()); // y
+        let g = Geometry::from_wkb(&ewkb).unwrap();
+        assert_eq!(g, Geometry::point(12.5, 34.5));
+    }
+
+    #[test]
+    fn deeply_nested_wkb_errors_instead_of_stack_overflow() {
+        let mut wkb = Vec::new();
+        for _ in 0..100 {
+            wkb.push(1u8); // LE
+            wkb.extend_from_slice(&7u32.to_le_bytes()); // GeometryCollection
+            wkb.extend_from_slice(&1u32.to_le_bytes()); // 1 child
+        }
+        wkb.push(1u8);
+        wkb.extend_from_slice(&1u32.to_le_bytes());
+        wkb.extend_from_slice(&0.0f64.to_le_bytes());
+        wkb.extend_from_slice(&0.0f64.to_le_bytes());
+        assert!(Geometry::from_wkb(&wkb).is_err());
+    }
 }

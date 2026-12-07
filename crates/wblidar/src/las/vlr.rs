@@ -197,6 +197,8 @@ pub fn find_epsg(vlrs: &[Vlr]) -> Option<u32> {
 
     let key_count = vals[3] as usize;
     let mut pos = 4usize;
+    let mut projected_epsg: Option<u32> = None;
+    let mut geographic_epsg: Option<u32> = None;
     for _ in 0..key_count {
         if pos + 3 >= vals.len() {
             break;
@@ -205,14 +207,20 @@ pub fn find_epsg(vlrs: &[Vlr]) -> Option<u32> {
         let tiff_tag_location = vals[pos + 1];
         let value_offset = vals[pos + 3];
 
-        if (key_id == 2048 || key_id == 3072) && tiff_tag_location == 0 {
-            return Some(u32::from(value_offset));
+        // Ignore 0 (undefined) and 32767 (KvUserDefined); prefer ProjectedCSTypeGeoKey
+        // (3072) over GeographicTypeGeoKey (2048), which appears earlier in key-ID order.
+        if tiff_tag_location == 0 && value_offset != 0 && value_offset != 32767 {
+            if key_id == 3072 {
+                projected_epsg = Some(u32::from(value_offset));
+            } else if key_id == 2048 {
+                geographic_epsg = Some(u32::from(value_offset));
+            }
         }
 
         pos += 4;
     }
 
-    None
+    projected_epsg.or(geographic_epsg)
 }
 
 fn null_terminated_string(bytes: &[u8]) -> String {
@@ -235,5 +243,37 @@ mod tests {
     fn epsg_roundtrip() {
         let v = Vlr::geokey_directory_for_epsg(3857).unwrap();
         assert_eq!(find_epsg(&[v]), Some(3857));
+    }
+
+    #[test]
+    fn find_epsg_prefers_projected_over_geographic_and_ignores_user_defined() {
+        // Key 2048 (GeographicTypeGeoKey = 4326) precedes Key 3072 (ProjectedCSTypeGeoKey = 32610)
+        // in ascending key-ID order per GeoTIFF spec.
+        let shorts: [u16; 12] = [
+            1, 1, 0, 2, // header: 2 keys
+            2048, 0, 1, 4326,
+            3072, 0, 1, 32610,
+        ];
+        let mut data = Vec::new();
+        for s in shorts { data.extend_from_slice(&s.to_le_bytes()); }
+        let v = Vlr {
+            key: VlrKey { user_id: "LASF_Projection".into(), record_id: 34735 },
+            description: String::new(),
+            data,
+            extended: false,
+        };
+        assert_eq!(find_epsg(&[v]), Some(32610));
+
+        // User-defined sentinel 32767 must not be returned as an EPSG code.
+        let ud_shorts: [u16; 8] = [1, 1, 0, 1, 3072, 0, 1, 32767];
+        let mut ud_data = Vec::new();
+        for s in ud_shorts { ud_data.extend_from_slice(&s.to_le_bytes()); }
+        let v_ud = Vlr {
+            key: VlrKey { user_id: "LASF_Projection".into(), record_id: 34735 },
+            description: String::new(),
+            data: ud_data,
+            extended: false,
+        };
+        assert_eq!(find_epsg(&[v_ud]), None);
     }
 }

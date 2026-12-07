@@ -91,13 +91,16 @@ impl Jv {
 // Minimal JSON parser
 // ══════════════════════════════════════════════════════════════════════════════
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn new(s: &'a str) -> Self { Self { src: s.as_bytes(), pos: 0 } }
+    fn new(s: &'a str) -> Self { Self { src: s.as_bytes(), pos: 0, depth: 0 } }
 
     fn err(&self, msg: &str) -> GeoError {
         GeoError::GeoJsonParse { offset: self.pos, msg: msg.to_owned() }
@@ -119,11 +122,36 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         match self.peek() {
             Some(b'"')                   => self.parse_string().map(Jv::Str),
-            Some(b'{')                   => self.parse_object(),
-            Some(b'[')                   => self.parse_array(),
-            Some(b't')                   => { self.pos += 4; Ok(Jv::Bool(true))  }
-            Some(b'f')                   => { self.pos += 5; Ok(Jv::Bool(false)) }
-            Some(b'n')                   => { self.pos += 4; Ok(Jv::Null)        }
+            Some(b'{')                   => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(self.err("JSON nesting depth exceeds limit"));
+                }
+                self.depth += 1;
+                let res = self.parse_object();
+                self.depth -= 1;
+                res
+            }
+            Some(b'[')                   => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(self.err("JSON nesting depth exceeds limit"));
+                }
+                self.depth += 1;
+                let res = self.parse_array();
+                self.depth -= 1;
+                res
+            }
+            Some(b't') if self.src.get(self.pos..self.pos + 4) == Some(b"true") => {
+                self.pos += 4;
+                Ok(Jv::Bool(true))
+            }
+            Some(b'f') if self.src.get(self.pos..self.pos + 5) == Some(b"false") => {
+                self.pos += 5;
+                Ok(Jv::Bool(false))
+            }
+            Some(b'n') if self.src.get(self.pos..self.pos + 4) == Some(b"null") => {
+                self.pos += 4;
+                Ok(Jv::Null)
+            }
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
             Some(b)                      => Err(self.err(&format!("unexpected byte 0x{b:02X}"))),
             None                         => Err(self.err("unexpected end of input")),
@@ -276,6 +304,12 @@ fn layer_from_value(val: Jv, name: &str) -> Result<Layer> {
         "FeatureCollection" => parse_feature_collection(val, name)?,
         "Feature" => {
             let mut layer = Layer::new(name);
+            if let Some(Jv::Obj(props)) = val.get("properties") {
+                for (k, v) in props {
+                    let ft = if matches!(v, Jv::Null) { FieldType::Text } else { infer_type(v) };
+                    layer.add_field(FieldDef::new(k, ft));
+                }
+            }
             if let Some(f) = build_feature(&val, &layer.schema, 0)? {
                 if let Some(geom) = &f.geometry {
                     layer.geom_type = Some(geom.geom_type());
@@ -465,11 +499,13 @@ fn parse_geometry(val: &Jv) -> Result<Geometry> {
         "Polygon" => {
             let rings = coords.and_then(|v| v.as_arr())
                 .ok_or_else(|| GeoError::GeoJsonMissing("polygon coordinates".into()))?;
-            let mut parsed: Vec<Vec<Coord>> = rings.iter()
+            let parsed: Vec<Vec<Coord>> = rings.iter()
                 .map(|r| parse_coord_ring(r).map(strip_closed_ring))
                 .collect::<Result<_>>()?;
-            let exterior = parsed.drain(..1).next().unwrap_or_default();
-            Ok(Geometry::polygon(exterior, parsed))
+            let mut it = parsed.into_iter();
+            let exterior = it.next().unwrap_or_default();
+            let interiors: Vec<Vec<Coord>> = it.collect();
+            Ok(Geometry::polygon(exterior, interiors))
         }
         "MultiPoint" => {
             let cs = parse_coord_ring(coords.ok_or_else(|| GeoError::GeoJsonMissing("coordinates".into()))?)?;
@@ -486,11 +522,13 @@ fn parse_geometry(val: &Jv) -> Result<Geometry> {
                 .ok_or_else(|| GeoError::GeoJsonMissing("MultiPolygon coordinates".into()))?;
             let ps: Vec<(Vec<Coord>, Vec<Vec<Coord>>)> = polys.iter().map(|poly| {
                 let rings = poly.as_arr().ok_or_else(|| GeoError::GeoJsonMissing("polygon rings".into()))?;
-                let mut parsed: Vec<Vec<Coord>> = rings.iter()
+                let parsed: Vec<Vec<Coord>> = rings.iter()
                     .map(|r| parse_coord_ring(r).map(strip_closed_ring))
                     .collect::<Result<_>>()?;
-                let ext = parsed.drain(..1).next().unwrap_or_default();
-                Ok((ext, parsed))
+                let mut it = parsed.into_iter();
+                let ext = it.next().unwrap_or_default();
+                let holes: Vec<Vec<Coord>> = it.collect();
+                Ok((ext, holes))
             }).collect::<Result<_>>()?;
             Ok(Geometry::multi_polygon(ps))
         }
@@ -823,5 +861,31 @@ mod tests {
         let l = parse_str(SAMPLE).unwrap();
         let out = reproject::layer_to_epsg(&l, 3857).unwrap();
         assert_eq!(out.crs_epsg(), Some(3857));
+    }
+
+    #[test]
+    fn empty_polygon_and_multipolygon_do_not_panic() {
+        let poly = parse_str(r#"{"type":"Polygon","coordinates":[]}"#).unwrap();
+        assert_eq!(poly.features.len(), 1);
+        let mpoly = parse_str(r#"{"type":"MultiPolygon","coordinates":[[]]}"#).unwrap();
+        assert_eq!(mpoly.features.len(), 1);
+    }
+
+    #[test]
+    fn top_level_feature_preserves_properties() {
+        let l = parse_str(
+            r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"name":"Alpha","val":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(l.schema.len(), 2);
+        assert_eq!(l.features[0].attributes.len(), 2);
+        assert_eq!(l.features[0].attributes[0], FieldValue::Text("Alpha".into()));
+        assert_eq!(l.features[0].attributes[1], FieldValue::Integer(7));
+    }
+
+    #[test]
+    fn deeply_nested_json_errors_instead_of_stack_overflow() {
+        let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        assert!(parse_str(&deep).is_err());
     }
 }

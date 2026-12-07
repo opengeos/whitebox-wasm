@@ -130,9 +130,12 @@ impl Jv {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -140,6 +143,7 @@ impl<'a> Parser<'a> {
         Self {
             src: s.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -177,18 +181,34 @@ impl<'a> Parser<'a> {
     fn parse_value(&mut self) -> Result<Jv> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(self.err("JSON nesting depth exceeds limit"));
+                }
+                self.depth += 1;
+                let res = self.parse_object();
+                self.depth -= 1;
+                res
+            }
+            Some(b'[') => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(self.err("JSON nesting depth exceeds limit"));
+                }
+                self.depth += 1;
+                let res = self.parse_array();
+                self.depth -= 1;
+                res
+            }
             Some(b'"') => self.parse_string().map(Jv::Str),
-            Some(b't') => {
+            Some(b't') if self.src.get(self.pos..self.pos + 4) == Some(b"true") => {
                 self.pos += 4;
                 Ok(Jv::Bool(true))
             }
-            Some(b'f') => {
+            Some(b'f') if self.src.get(self.pos..self.pos + 5) == Some(b"false") => {
                 self.pos += 5;
                 Ok(Jv::Bool(false))
             }
-            Some(b'n') => {
+            Some(b'n') if self.src.get(self.pos..self.pos + 4) == Some(b"null") => {
                 self.pos += 4;
                 Ok(Jv::Null)
             }
@@ -422,7 +442,7 @@ fn layer_from_topology(root: &Jv, layer_name: &str) -> Result<Layer> {
     match objects_obj {
         Jv::Obj(pairs) => {
             for (_, obj) in pairs {
-                extract_entries(obj, &arcs, &mut entries)?;
+                extract_entries(obj, &arcs, transform.as_ref(), &mut entries)?;
             }
         }
         _ => return Err(GeoError::TopoJsonTopology("objects must be an object".into())),
@@ -607,7 +627,12 @@ fn decode_arc(v: &Jv, transform: Option<&Transform>) -> Result<Vec<Coord>> {
     Ok(out)
 }
 
-fn extract_entries(obj: &Jv, arcs: &[Vec<Coord>], out: &mut Vec<TopoEntry>) -> Result<()> {
+fn extract_entries(
+    obj: &Jv,
+    arcs: &[Vec<Coord>],
+    transform: Option<&Transform>,
+    out: &mut Vec<TopoEntry>,
+) -> Result<()> {
     let t = obj
         .get("type")
         .and_then(|v| v.as_str())
@@ -624,7 +649,7 @@ fn extract_entries(obj: &Jv, arcs: &[Vec<Coord>], out: &mut Vec<TopoEntry>) -> R
                 let geom = if matches!(g, Jv::Null) {
                     None
                 } else {
-                    Some(parse_topo_geometry(g, arcs)?)
+                    Some(parse_topo_geometry(g, arcs, transform)?)
                 };
                 let props = match f.get("properties") {
                     Some(Jv::Obj(p)) => Some(p.clone()),
@@ -643,7 +668,7 @@ fn extract_entries(obj: &Jv, arcs: &[Vec<Coord>], out: &mut Vec<TopoEntry>) -> R
             let geom = if matches!(g, Jv::Null) {
                 None
             } else {
-                Some(parse_topo_geometry(g, arcs)?)
+                Some(parse_topo_geometry(g, arcs, transform)?)
             };
             let props = match obj.get("properties") {
                 Some(Jv::Obj(p)) => Some(p.clone()),
@@ -657,7 +682,7 @@ fn extract_entries(obj: &Jv, arcs: &[Vec<Coord>], out: &mut Vec<TopoEntry>) -> R
             });
         }
         _ => {
-            let geom = Some(parse_topo_geometry(obj, arcs)?);
+            let geom = Some(parse_topo_geometry(obj, arcs, transform)?);
             let props = match obj.get("properties") {
                 Some(Jv::Obj(p)) => Some(p.clone()),
                 _ => None,
@@ -674,7 +699,20 @@ fn extract_entries(obj: &Jv, arcs: &[Vec<Coord>], out: &mut Vec<TopoEntry>) -> R
     Ok(())
 }
 
-fn parse_topo_geometry(v: &Jv, arcs: &[Vec<Coord>]) -> Result<Geometry> {
+fn apply_topo_transform(c: Coord, transform: Option<&Transform>) -> Coord {
+    if let Some(t) = transform {
+        Coord {
+            x: c.x * t.scale[0] + t.translate[0],
+            y: c.y * t.scale[1] + t.translate[1],
+            z: c.z,
+            m: c.m,
+        }
+    } else {
+        c
+    }
+}
+
+fn parse_topo_geometry(v: &Jv, arcs: &[Vec<Coord>], transform: Option<&Transform>) -> Result<Geometry> {
     let t = v
         .get("type")
         .and_then(|x| x.as_str())
@@ -686,7 +724,7 @@ fn parse_topo_geometry(v: &Jv, arcs: &[Vec<Coord>]) -> Result<Geometry> {
                 v.get("coordinates")
                     .ok_or_else(|| GeoError::TopoJsonMissing("coordinates".into()))?,
             )?;
-            Ok(Geometry::Point(c))
+            Ok(Geometry::Point(apply_topo_transform(c, transform)))
         }
         "MultiPoint" => {
             let arr = v
@@ -695,7 +733,7 @@ fn parse_topo_geometry(v: &Jv, arcs: &[Vec<Coord>]) -> Result<Geometry> {
                 .ok_or_else(|| GeoError::TopoJsonMissing("coordinates".into()))?;
             let mut pts = Vec::with_capacity(arr.len());
             for p in arr {
-                pts.push(parse_one_coord(p)?);
+                pts.push(apply_topo_transform(parse_one_coord(p)?, transform));
             }
             Ok(Geometry::MultiPoint(pts))
         }
@@ -774,7 +812,7 @@ fn parse_topo_geometry(v: &Jv, arcs: &[Vec<Coord>]) -> Result<Geometry> {
                 .ok_or_else(|| GeoError::TopoJsonMissing("GeometryCollection.geometries".into()))?;
             let mut out = Vec::with_capacity(geoms.len());
             for g in geoms {
-                out.push(parse_topo_geometry(g, arcs)?);
+                out.push(parse_topo_geometry(g, arcs, transform)?);
             }
             Ok(Geometry::GeometryCollection(out))
         }
@@ -1670,5 +1708,34 @@ mod tests {
         }
 
         assert_eq!(listed, discovered);
+    }
+
+    #[test]
+    fn quantized_topojson_points_apply_transform() {
+        let tj = r#"{
+            "type": "Topology",
+            "transform": { "scale": [0.01, 0.02], "translate": [-100.0, 40.0] },
+            "arcs": [],
+            "objects": {
+                "pts": {
+                    "type": "GeometryCollection",
+                    "geometries": [
+                        { "type": "Point", "coordinates": [500, 250] }
+                    ]
+                }
+            }
+        }"#;
+        let layer = parse_str(tj).unwrap();
+        assert_eq!(layer.features.len(), 1);
+        match layer.features[0].geometry.as_ref().unwrap() {
+            Geometry::GeometryCollection(gs) => match &gs[0] {
+                Geometry::Point(c) => {
+                    assert!((c.x - (-95.0)).abs() < 1e-9, "x={}", c.x);
+                    assert!((c.y - 45.0).abs() < 1e-9, "y={}", c.y);
+                }
+                other => panic!("expected Point inside collection, got {other:?}"),
+            },
+            other => panic!("expected GeometryCollection, got {other:?}"),
+        }
     }
 }

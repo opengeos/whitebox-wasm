@@ -355,25 +355,28 @@ impl<W: Write + Seek> PointWriter for LasWriter<W> {
 
 // ── Calendar helpers (no chrono dependency) ──────────────────────────────────
 
+fn unix_secs_now() -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        0
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
+
 fn day_of_year() -> u16 {
-    // Approximate; good enough for file metadata.
-    // A full implementation would use std::time.
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let day_of_year_approx = ((secs / 86400) % 365) as u16 + 1;
-    day_of_year_approx
+    let secs = unix_secs_now();
+    ((secs / 86400) % 365) as u16 + 1
 }
 
 fn current_year() -> u16 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Approximate year from Unix timestamp
+    let secs = unix_secs_now();
     let days = secs / 86400;
     let years_since_1970 = days / 365;
     (1970 + years_since_1970) as u16

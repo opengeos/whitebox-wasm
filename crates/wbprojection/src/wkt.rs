@@ -56,14 +56,18 @@ struct WktParser<'a> {
     pos: usize,
 }
 
+pub(crate) fn trim_wkt_input(input: &str) -> &str {
+    input.trim_start_matches('\u{feff}').trim()
+}
+
 impl<'a> WktParser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self { input: trim_wkt_input(input), pos: 0 }
     }
 
     fn parse(mut self) -> Result<WktNode> {
         self.skip_ws();
-        let node = self.parse_node()?;
+        let node = self.parse_node(0)?;
         self.skip_ws();
         while self.pos != self.input.len() {
             if self.peek_char() != Some(',') {
@@ -73,7 +77,7 @@ impl<'a> WktParser<'a> {
             }
             self.bump_char();
             self.skip_ws();
-            let trailing = self.parse_node()?;
+            let trailing = self.parse_node(0)?;
             let key = normalized(&trailing.keyword);
             if key != "vertcs" {
                 return Err(ProjectionError::UnsupportedProjection(format!(
@@ -86,7 +90,12 @@ impl<'a> WktParser<'a> {
         Ok(node)
     }
 
-    fn parse_node(&mut self) -> Result<WktNode> {
+    fn parse_node(&mut self, depth: usize) -> Result<WktNode> {
+        if depth >= 64 {
+            return Err(ProjectionError::UnsupportedProjection(
+                "WKT nesting is too deep".to_string(),
+            ));
+        }
         let keyword = self.parse_identifier()?;
         self.skip_ws();
         let open = self.peek_char().ok_or_else(|| {
@@ -103,6 +112,8 @@ impl<'a> WktParser<'a> {
         };
         self.bump_char();
 
+        let temporal = keyword.eq_ignore_ascii_case("TIMEEXTENT")
+            || keyword.eq_ignore_ascii_case("TIMEORIGIN");
         let mut values = Vec::new();
         loop {
             self.skip_ws();
@@ -110,7 +121,7 @@ impl<'a> WktParser<'a> {
                 self.bump_char();
                 break;
             }
-            values.push(self.parse_value()?);
+            values.push(self.parse_value(depth, temporal)?);
             self.skip_ws();
             match self.peek_char() {
                 Some(',') => {
@@ -136,7 +147,7 @@ impl<'a> WktParser<'a> {
         Ok(WktNode { keyword, values })
     }
 
-    fn parse_value(&mut self) -> Result<WktValue> {
+    fn parse_value(&mut self, depth: usize, temporal: bool) -> Result<WktValue> {
         self.skip_ws();
         let Some(ch) = self.peek_char() else {
             return Err(ProjectionError::UnsupportedProjection(
@@ -146,6 +157,26 @@ impl<'a> WktParser<'a> {
 
         if ch == '"' {
             return Ok(WktValue::Text(self.parse_string()?));
+        }
+
+        if temporal && (ch.is_ascii_digit() || matches!(ch, '+' | '-')) {
+            let rest = &self.input[self.pos..];
+            let end = rest
+                .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ',' | ']' | ')'))
+                .unwrap_or(rest.len());
+            let token = &rest[..end];
+            let date = token.strip_prefix(['+', '-']).unwrap_or(token);
+            // Keep temporal metadata opaque, including signed years accepted
+            // for compatibility with nonstandard WKT producers.
+            if matches!(date.as_bytes(), [a, b, c, d, b'-', digit, ..]
+                if [a, b, c, d, digit].iter().all(|byte| byte.is_ascii_digit()))
+                && token.bytes().all(|byte| {
+                    byte.is_ascii_digit() || matches!(byte, b'-' | b'T' | b':' | b'.' | b'+' | b'Z')
+                })
+            {
+                self.pos += end;
+                return Ok(WktValue::Text(token.to_string()));
+            }
         }
 
         if ch == '+' || ch == '-' || ch == '.' || ch.is_ascii_digit() {
@@ -158,7 +189,7 @@ impl<'a> WktParser<'a> {
         match self.peek_char() {
             Some('[') | Some('(') => {
                 self.pos = start;
-                Ok(WktValue::Node(self.parse_node()?))
+                Ok(WktValue::Node(self.parse_node(depth + 1)?))
             }
             _ => Ok(WktValue::Text(ident)),
         }
@@ -239,6 +270,54 @@ impl<'a> WktParser<'a> {
     }
 }
 
+/// Read an explicitly declared EPSG ID, not an ID on a datum, unit or base CRS.
+pub(crate) fn embedded_crs_epsg(wkt: &str) -> Option<u32> {
+    let root = WktParser::new(wkt).parse().ok()?;
+    match crs_node_kind(&root.keyword)? {
+        CrsNodeKind::Compound => None, // The caller selects the horizontal component.
+        _ => direct_epsg(&root),
+    }
+}
+
+fn direct_epsg(crs: &WktNode) -> Option<u32> {
+    let mut code = None;
+    for child in &crs.values {
+        let WktValue::Node(node) = child else {
+            continue;
+        };
+        if !node.keyword.eq_ignore_ascii_case("AUTHORITY")
+            && !node.keyword.eq_ignore_ascii_case("ID")
+        {
+            continue;
+        }
+        let [WktValue::Text(authority), value, ..] = node.values.as_slice() else {
+            continue;
+        };
+        if !authority.eq_ignore_ascii_case("EPSG") {
+            continue;
+        }
+        let value = match value {
+            WktValue::Text(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                value.parse::<u32>().ok()
+            }
+            WktValue::Number(value)
+                if (1.0..=f64::from(u32::MAX)).contains(value) && value.fract() == 0.0 =>
+            {
+                Some(*value as u32)
+            }
+            _ => None,
+        }
+        .filter(|&value| value != 0)?;
+        if code
+            .replace(value)
+            .is_some_and(|previous| previous != value)
+        {
+            return None;
+        }
+    }
+    code
+}
+
 pub(crate) fn parse_crs_from_wkt(wkt: &str) -> Result<Crs> {
     let root = WktParser::new(wkt).parse()?;
     build_crs_from_node(&root)
@@ -246,27 +325,56 @@ pub(crate) fn parse_crs_from_wkt(wkt: &str) -> Result<Crs> {
 
 pub(crate) fn parse_compound_crs_from_wkt(wkt: &str) -> Result<CompoundCrs> {
     let root = WktParser::new(wkt).parse()?;
+    if crs_node_kind(&root.keyword) == Some(CrsNodeKind::Compound) {
+        if let Some(compound) = direct_epsg(&root).and_then(|code| CompoundCrs::from_epsg(code).ok()) {
+            return Ok(compound);
+        }
+    }
     build_compound_crs_from_node(&root)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrsNodeKind {
+    Geographic,
+    Projected,
+    Geocentric,
+    Vertical,
+    Compound,
+    // These roots can declare an ID, but are not built from parameters here.
+    IdentifierOnly,
+}
+
+fn crs_node_kind(keyword: &str) -> Option<CrsNodeKind> {
+    use CrsNodeKind::*;
+    Some(match normalized(keyword).as_str() {
+        "geogcs" | "geogcrs" | "geographiccrs" | "geodcrs" | "geodeticcrs" => Geographic,
+        "projcs" | "projcrs" | "projectedcrs" => Projected,
+        "geoccs" | "geocrs" | "geocentriccrs" => Geocentric,
+        "vertcs" | "vertcrs" | "verticalcrs" => Vertical,
+        "compdcs" | "compoundcrs" => Compound,
+        "localcs" | "engcrs" | "engineeringcrs" | "parametriccrs" | "timecrs"
+        | "temporalcrs" | "derivedprojcrs" | "derivedprojectedcrs" => IdentifierOnly,
+        _ => return None,
+    })
+}
+
 fn build_crs_from_node(root: &WktNode) -> Result<Crs> {
-    match normalized(&root.keyword).as_str() {
-        "geogcs" | "geogcrs" | "geodcrs" | "geodeticcrs" => build_geographic_crs(root),
-        "projcs" | "projcrs" | "projectedcrs" => build_projected_crs(root),
-        "geoccs" | "geocrs" | "geocentriccrs" => build_geocentric_crs(root),
-        "vertcs" | "vertcrs" | "verticalcrs" => build_vertical_crs(root),
-        "compdcs" | "compoundcrs" => Err(ProjectionError::UnsupportedProjection(
+    match crs_node_kind(&root.keyword) {
+        Some(CrsNodeKind::Geographic) => build_geographic_crs(root),
+        Some(CrsNodeKind::Projected) => build_projected_crs(root),
+        Some(CrsNodeKind::Geocentric) => build_geocentric_crs(root),
+        Some(CrsNodeKind::Vertical) => build_vertical_crs(root),
+        Some(CrsNodeKind::Compound) => Err(ProjectionError::UnsupportedProjection(
             "compound WKT requires compound_from_wkt()".to_string(),
         )),
-        other => Err(ProjectionError::UnsupportedProjection(format!(
-            "unsupported WKT root '{other}'"
+        _ => Err(ProjectionError::UnsupportedProjection(format!(
+            "unsupported WKT root '{}'", normalized(&root.keyword)
         ))),
     }
 }
 
 fn build_compound_crs_from_node(root: &WktNode) -> Result<CompoundCrs> {
-    let root_key = normalized(&root.keyword);
-    if root_key != "compdcs" && root_key != "compoundcrs" {
+    if crs_node_kind(&root.keyword) != Some(CrsNodeKind::Compound) {
         return Err(ProjectionError::UnsupportedProjection(
             "WKT root is not COMPD_CS/COMPOUNDCRS".to_string(),
         ));
@@ -313,10 +421,8 @@ fn flatten_compound_components(root: &WktNode) -> Result<(Vec<Crs>, Vec<Crs>)> {
             continue;
         };
 
-        let key = normalized(&child.keyword);
-        match key.as_str() {
-            "projcs" | "projcrs" | "projectedcrs" | "geogcs" | "geogcrs" | "geodcrs"
-            | "geodeticcrs" | "geoccs" | "geocrs" | "geocentriccrs" => {
+        match crs_node_kind(&child.keyword) {
+            Some(CrsNodeKind::Projected | CrsNodeKind::Geographic | CrsNodeKind::Geocentric) => {
                 let crs = build_crs_from_node(child)?;
                 if matches!(crs.projection.params().kind, ProjectionKind::Vertical) {
                     vertical_components.push(crs);
@@ -324,10 +430,10 @@ fn flatten_compound_components(root: &WktNode) -> Result<(Vec<Crs>, Vec<Crs>)> {
                     horizontal_components.push(crs);
                 }
             }
-            "vertcs" | "vertcrs" | "verticalcrs" => {
+            Some(CrsNodeKind::Vertical) => {
                 vertical_components.push(build_vertical_crs(child)?);
             }
-            "compdcs" | "compoundcrs" => {
+            Some(CrsNodeKind::Compound) => {
                 let (nested_h, nested_v) = flatten_compound_components(child)?;
                 horizontal_components.extend(nested_h);
                 vertical_components.extend(nested_v);

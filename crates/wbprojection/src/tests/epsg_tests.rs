@@ -4025,6 +4025,106 @@ fn wkt_import_extracts_epsg_from_wkt2_and_srs_references() {
     );
 }
 
+#[test]
+fn nested_wkt_ids_do_not_preempt_adaptive_epsg_matching() {
+    let wkt = to_ogc_wkt(4490).expect("CGCS2000 is in the EPSG registry");
+    let geogcs = wkt.strip_suffix("]]").expect("WKT ends with its unit");
+    let with_unit_id = format!(r#"{geogcs},AUTHORITY["EPSG","9122"]]]"#);
+    assert_eq!(epsg_from_wkt(&with_unit_id), None);
+
+    for policy in [EpsgIdentifyPolicy::Lenient, EpsgIdentifyPolicy::Strict] {
+        let report = identify_epsg_from_wkt_report(&with_unit_id, policy)
+            .expect("the WKT can be evaluated by the adaptive matcher");
+        assert!(!report.used_embedded_epsg);
+        assert_eq!(report.resolved_code, Some(4490));
+        assert_eq!(
+            report.top_candidates.first().map(|candidate| candidate.code),
+            Some(4490)
+        );
+    }
+}
+
+#[test]
+fn wkt_authorities_are_read_only_from_the_crs_node() {
+    let with_explicit_id =
+        r#"GEOGCRS["example", ID ["EPSG",4490], ANGLEUNIT["degree",0.01745,ID["EPSG",9122]]]"#;
+    let report = identify_epsg_from_wkt_report(with_explicit_id, EpsgIdentifyPolicy::Strict)
+        .expect("the direct CRS identifier is recognized");
+    assert!(report.used_embedded_epsg);
+    assert_eq!(report.resolved_code, Some(4490));
+    assert_eq!(
+        epsg_from_wkt(r#"GEOGCS("a ""quoted, [name]""", AUTHORITY ("epsg", "4326"), UNIT("degree",1,AUTHORITY("EPSG","9122")))"#),
+        Some(4326)
+    );
+    for wkt in [
+        r#"GEOGCRS["custom",ANGLEUNIT["degree",0.01745,ID["EPSG",9122]]]"#,
+        r#"PROJCS["custom",GEOGCS["base",AUTHORITY["EPSG","4326"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]]]"#,
+        r#"GEOGCRS["custom",ID["EPSG","wrong"],AXIS["axis 4490",east]]"#,
+        r#"GEOGCRS["custom EPSG:4490",ID["OTHER",4490]]"#,
+        r#"GEOGCRS["conflicting codes",ID["EPSG",4490],ID["EPSG",4326]]"#,
+        r#"ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]"#,
+    ] {
+        assert_eq!(epsg_from_wkt(wkt), None, "{wkt}");
+    }
+}
+
+#[test]
+fn wkt_with_utf8_bom_preserves_the_direct_epsg() {
+    let horizontal = r#"GEOGCS["WGS 84",AUTHORITY["EPSG","4326"]]"#;
+    let wkt = format!("\u{feff} {horizontal}");
+    assert_eq!(epsg_from_wkt(&wkt), Some(4326));
+    assert_eq!(crate::identify_epsg_from_wkt(&wkt), Some(4326));
+    assert_eq!(from_wkt(&wkt).unwrap().name, from_epsg(4326).unwrap().name);
+
+    let compound = format!(r#"COMPD_CS["compound",{horizontal},AUTHORITY["EPSG","7405"]]"#);
+    assert_eq!(epsg_from_wkt(&format!("\u{feff}{compound}")), Some(4326));
+}
+
+#[test]
+fn wkt2_temporal_extents_preserve_the_direct_epsg() {
+    let extent = r#"USAGE[SCOPE["test"],TIMEEXTENT[2013-01-01,2013-12-31T23:59:59.5Z]]"#;
+    let unit = r#"ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]"#;
+    let wkt = format!(r#"GEOGCRS["test",{unit},{extent}]"#);
+    assert_eq!(epsg_from_wkt(&wkt), None);
+    let identified = format!(r#"{},ID["EPSG",4490]]"#, &wkt[..wkt.len() - 1]);
+    assert_eq!(epsg_from_wkt(&identified), Some(4490));
+    assert_eq!(from_wkt(&identified).unwrap().name, from_epsg(4490).unwrap().name);
+
+    let origin = r#"TIMECRS["time",TDATUM["datum",TIMEORIGIN[2013-01-01T12:00:00+01:00]],ID["EPSG",1040]]"#;
+    assert_eq!(epsg_from_wkt(origin), Some(1040));
+    assert_eq!(
+        epsg_from_wkt(r#"GEOGCRS["test",PRIMEM["Greenwich",2013-01-01],ID["EPSG",4490]]"#),
+        None
+    );
+}
+
+#[test]
+fn wkt2_signed_temporal_years_preserve_the_direct_epsg() {
+    let wkt = r#"GEOGCRS["WGS 84",USAGE[SCOPE["test"],TIMEEXTENT[-4713-11-24T12:00:00Z,+2024-01-01]],ID["EPSG",4326]]"#;
+    assert_eq!(epsg_from_wkt(wkt), Some(4326));
+    assert_eq!(crate::identify_epsg_from_wkt(wkt), Some(4326));
+    assert_eq!(from_wkt(wkt).unwrap().name, from_epsg(4326).unwrap().name);
+}
+
+#[test]
+fn wkt2_temporal_crs_alias_preserves_only_the_direct_epsg() {
+    let datum = r#"TDATUM["datum",TIMEORIGIN[2013-01-01],ID["EPSG",1041]]"#;
+    let wkt = format!(r#"TEMPORALCRS["time",{datum},ID["EPSG",1040]]"#);
+    assert_eq!(epsg_from_wkt(&wkt), Some(1040));
+
+    let wkt = format!(r#"TEMPORALCRS["time",{datum}]"#);
+    assert_eq!(epsg_from_wkt(&wkt), None);
+}
+
+#[test]
+fn wkt_authority_scan_rejects_excessive_nesting() {
+    let mut wkt = String::from(r#"GEOGCRS["custom",ID["EPSG",4490],"#);
+    wkt.push_str(&"NODE[".repeat(64));
+    wkt.push('1');
+    wkt.push_str(&"]".repeat(65));
+    assert_eq!(epsg_from_wkt(&wkt), None);
+}
+
 /// The CRS VLR of a USGS 3DEP COPC tile (CA_NoCAL_Wildfires_B5b_2018): UTM 10N
 /// with a NAVD88 vertical component and no authority on the compound itself.
 const USGS_3DEP_COMPD_CS: &str = concat!(
@@ -4062,6 +4162,33 @@ fn compound_wkt2_resolves_to_its_horizontal_epsg() {
         "VERTCRS[\"EGM96 height\",VDATUM[\"EGM96 geoid\"],ID[\"EPSG\",5773]]]"
     );
     assert_eq!(epsg_from_wkt(wkt), Some(32633));
+    let no_horizontal_id = wkt.replace(r#",ID["EPSG",32633]"#, "");
+    assert_eq!(epsg_from_wkt(&no_horizontal_id), None);
+    let with_space = wkt.replacen("COMPOUNDCRS[", "COMPOUNDCRS [", 1);
+    assert_eq!(epsg_from_wkt(&with_space), Some(32633));
+}
+
+#[test]
+fn compound_wkt2_import_uses_the_compound_id_not_the_horizontal_id() {
+    for delim in ["[", " ["] {
+        let wkt = format!(
+            r#"COMPOUNDCRS{delim}"British National Grid + ODN height",PROJCRS["British National Grid",ID["EPSG",27700]],VERTCRS["ODN height",ID["EPSG",5701]],ID["EPSG",7405]]"#
+        );
+        assert_eq!(epsg_from_wkt(&wkt), Some(27700));
+        assert_eq!(compound_from_wkt(&wkt).unwrap().epsg_code, Some(7405));
+    }
+    assert_eq!(compound_from_wkt("EPSG:7405").unwrap().epsg_code, Some(7405));
+}
+
+#[test]
+fn compound_wkt_with_no_known_root_id_falls_back_to_components() {
+    let bare = USGS_3DEP_COMPD_CS;
+    let unknown = format!(r#"{},AUTHORITY["EPSG","999999"]]"#, &bare[..bare.len() - 1]);
+    for wkt in [bare, unknown.as_str()] {
+        let compound = compound_from_wkt(wkt).unwrap();
+        assert_eq!(compound.epsg_code, None);
+        assert_eq!(epsg_from_wkt(wkt), Some(26910));
+    }
 }
 
 #[test]

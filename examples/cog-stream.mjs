@@ -14,13 +14,17 @@ const wasmPath = fileURLToPath(new URL("../crates/whitebox-wasm/pkg/whitebox_was
 await init({ module_or_path: readFileSync(wasmPath) });
 
 const url = process.argv[2] || "https://data.source.coop/giswqs/opengeos/dem.tif";
-const parsed = process.argv.slice(3).map(Number);
-const optNum = (v, fallback) => (Number.isFinite(v) ? v : fallback);
+const rawArgs = process.argv.slice(3);
+const optInt = (raw, min, fallback) => {
+  if (raw === undefined || raw === "") return fallback;
+  const v = Number(raw);
+  return Number.isInteger(v) && v >= min ? v : fallback;
+};
 const win = {
-  x: optNum(parsed[0], 1200),
-  y: optNum(parsed[1], 800),
-  w: optNum(parsed[2], 256),
-  h: optNum(parsed[3], 256),
+  x: optInt(rawArgs[0], 0, 1200),
+  y: optInt(rawArgs[1], 0, 800),
+  w: optInt(rawArgs[2], 1, 256),
+  h: optInt(rawArgs[3], 1, 256),
 };
 
 // Fetch a byte range [start, end] inclusive.

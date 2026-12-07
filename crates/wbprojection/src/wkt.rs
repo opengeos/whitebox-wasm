@@ -353,7 +353,7 @@ fn crs_node_kind(keyword: &str) -> Option<CrsNodeKind> {
         "vertcs" | "vertcrs" | "verticalcrs" => Vertical,
         "compdcs" | "compoundcrs" => Compound,
         "localcs" | "engcrs" | "engineeringcrs" | "parametriccrs" | "timecrs"
-        | "derivedprojcrs" | "derivedprojectedcrs" => IdentifierOnly,
+        | "temporalcrs" | "derivedprojcrs" | "derivedprojectedcrs" => IdentifierOnly,
         _ => return None,
     })
 }

@@ -4107,6 +4107,16 @@ fn wkt2_signed_temporal_years_preserve_the_direct_epsg() {
 }
 
 #[test]
+fn wkt2_temporal_crs_alias_preserves_only_the_direct_epsg() {
+    let datum = r#"TDATUM["datum",TIMEORIGIN[2013-01-01],ID["EPSG",1041]]"#;
+    let wkt = format!(r#"TEMPORALCRS["time",{datum},ID["EPSG",1040]]"#);
+    assert_eq!(epsg_from_wkt(&wkt), Some(1040));
+
+    let wkt = format!(r#"TEMPORALCRS["time",{datum}]"#);
+    assert_eq!(epsg_from_wkt(&wkt), None);
+}
+
+#[test]
 fn wkt_authority_scan_rejects_excessive_nesting() {
     let mut wkt = String::from(r#"GEOGCRS["custom",ID["EPSG",4490],"#);
     wkt.push_str(&"NODE[".repeat(64));

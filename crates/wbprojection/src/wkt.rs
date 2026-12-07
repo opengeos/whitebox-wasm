@@ -108,6 +108,8 @@ impl<'a> WktParser<'a> {
         };
         self.bump_char();
 
+        let temporal = keyword.eq_ignore_ascii_case("TIMEEXTENT")
+            || keyword.eq_ignore_ascii_case("TIMEORIGIN");
         let mut values = Vec::new();
         loop {
             self.skip_ws();
@@ -115,7 +117,7 @@ impl<'a> WktParser<'a> {
                 self.bump_char();
                 break;
             }
-            values.push(self.parse_value(depth)?);
+            values.push(self.parse_value(depth, temporal)?);
             self.skip_ws();
             match self.peek_char() {
                 Some(',') => {
@@ -141,7 +143,7 @@ impl<'a> WktParser<'a> {
         Ok(WktNode { keyword, values })
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<WktValue> {
+    fn parse_value(&mut self, depth: usize, temporal: bool) -> Result<WktValue> {
         self.skip_ws();
         let Some(ch) = self.peek_char() else {
             return Err(ProjectionError::UnsupportedProjection(
@@ -151,6 +153,25 @@ impl<'a> WktParser<'a> {
 
         if ch == '"' {
             return Ok(WktValue::Text(self.parse_string()?));
+        }
+
+        if temporal && ch.is_ascii_digit() {
+            let rest = &self.input[self.pos..];
+            let end = rest
+                .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ',' | ']' | ')'))
+                .unwrap_or(rest.len());
+            let token = &rest[..end];
+            // Temporal metadata permits unquoted ISO dates and date-times. Keep
+            // them opaque; CRS construction does not interpret their values.
+            if matches!(token.as_bytes(), [a, b, c, d, b'-', digit, ..]
+                if [a, b, c, d, digit].iter().all(|byte| byte.is_ascii_digit()))
+                && token.bytes().all(|byte| {
+                    byte.is_ascii_digit() || matches!(byte, b'-' | b'T' | b':' | b'.' | b'+' | b'Z')
+                })
+            {
+                self.pos += end;
+                return Ok(WktValue::Text(token.to_string()));
+            }
         }
 
         if ch == '+' || ch == '-' || ch == '.' || ch.is_ascii_digit() {
@@ -299,6 +320,11 @@ pub(crate) fn parse_crs_from_wkt(wkt: &str) -> Result<Crs> {
 
 pub(crate) fn parse_compound_crs_from_wkt(wkt: &str) -> Result<CompoundCrs> {
     let root = WktParser::new(wkt).parse()?;
+    if crs_node_kind(&root.keyword) == Some(CrsNodeKind::Compound) {
+        if let Some(compound) = direct_epsg(&root).and_then(|code| CompoundCrs::from_epsg(code).ok()) {
+            return Ok(compound);
+        }
+    }
     build_compound_crs_from_node(&root)
 }
 

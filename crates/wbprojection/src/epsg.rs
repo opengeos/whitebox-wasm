@@ -2039,10 +2039,13 @@ pub fn from_proj_string(s: &str) -> Result<Crs> {
 
 ///
 /// Supports common WKT1 `COMPD_CS[...]` and WKT2 `COMPOUNDCRS[...]` forms
-/// with a horizontal and vertical component.
+/// with a horizontal and vertical component. Prefer the compound root ID
+/// when it is known; otherwise parse both components.
 pub fn compound_from_wkt(wkt: &str) -> Result<CompoundCrs> {
-    if let Some(code) = epsg_from_wkt(wkt) {
-        return CompoundCrs::from_epsg(code);
+    if !wkt.contains(['[', ']', '(']) {
+        if let Some(code) = epsg_from_srs_reference(wkt) {
+            return CompoundCrs::from_epsg(code);
+        }
     }
     crate::wkt::parse_compound_crs_from_wkt(wkt)
 }

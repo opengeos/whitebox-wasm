@@ -4069,6 +4069,24 @@ fn wkt_authorities_are_read_only_from_the_crs_node() {
 }
 
 #[test]
+fn wkt2_temporal_extents_preserve_the_direct_epsg() {
+    let extent = r#"USAGE[SCOPE["test"],TIMEEXTENT[2013-01-01,2013-12-31T23:59:59.5Z]]"#;
+    let unit = r#"ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]"#;
+    let wkt = format!(r#"GEOGCRS["test",{unit},{extent}]"#);
+    assert_eq!(epsg_from_wkt(&wkt), None);
+    let identified = format!(r#"{},ID["EPSG",4490]]"#, &wkt[..wkt.len() - 1]);
+    assert_eq!(epsg_from_wkt(&identified), Some(4490));
+    assert_eq!(from_wkt(&identified).unwrap().name, from_epsg(4490).unwrap().name);
+
+    let origin = r#"TIMECRS["time",TDATUM["datum",TIMEORIGIN[2013-01-01T12:00:00+01:00]],ID["EPSG",1040]]"#;
+    assert_eq!(epsg_from_wkt(origin), Some(1040));
+    assert_eq!(
+        epsg_from_wkt(r#"GEOGCRS["test",PRIMEM["Greenwich",2013-01-01],ID["EPSG",4490]]"#),
+        None
+    );
+}
+
+#[test]
 fn wkt_authority_scan_rejects_excessive_nesting() {
     let mut wkt = String::from(r#"GEOGCRS["custom",ID["EPSG",4490],"#);
     wkt.push_str(&"NODE[".repeat(64));
@@ -4118,6 +4136,29 @@ fn compound_wkt2_resolves_to_its_horizontal_epsg() {
     assert_eq!(epsg_from_wkt(&no_horizontal_id), None);
     let with_space = wkt.replacen("COMPOUNDCRS[", "COMPOUNDCRS [", 1);
     assert_eq!(epsg_from_wkt(&with_space), Some(32633));
+}
+
+#[test]
+fn compound_wkt2_import_uses_the_compound_id_not_the_horizontal_id() {
+    for delim in ["[", " ["] {
+        let wkt = format!(
+            r#"COMPOUNDCRS{delim}"British National Grid + ODN height",PROJCRS["British National Grid",ID["EPSG",27700]],VERTCRS["ODN height",ID["EPSG",5701]],ID["EPSG",7405]]"#
+        );
+        assert_eq!(epsg_from_wkt(&wkt), Some(27700));
+        assert_eq!(compound_from_wkt(&wkt).unwrap().epsg_code, Some(7405));
+    }
+    assert_eq!(compound_from_wkt("EPSG:7405").unwrap().epsg_code, Some(7405));
+}
+
+#[test]
+fn compound_wkt_with_no_known_root_id_falls_back_to_components() {
+    let bare = USGS_3DEP_COMPD_CS;
+    let unknown = format!(r#"{},AUTHORITY["EPSG","999999"]]"#, &bare[..bare.len() - 1]);
+    for wkt in [bare, unknown.as_str()] {
+        let compound = compound_from_wkt(wkt).unwrap();
+        assert_eq!(compound.epsg_code, None);
+        assert_eq!(epsg_from_wkt(wkt), Some(26910));
+    }
 }
 
 #[test]

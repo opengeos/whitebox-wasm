@@ -73,15 +73,19 @@ pub fn write_compressed_chunk<W: Write>(w: &mut W, compressed: &[u8]) -> Result<
 
 /// Read the u64 size prefix and return the compressed chunk bytes.
 pub fn read_compressed_chunk<R: Read>(r: &mut R) -> Result<Vec<u8>> {
-    let size = le::read_u64(r)? as usize;
-    if size > MAX_COMPRESSED_CHUNK_BYTES {
+    let size_u64 = le::read_u64(r)?;
+    if size_u64 > MAX_COMPRESSED_CHUNK_BYTES as u64 {
         return Err(crate::Error::InvalidValue {
             field: "laz_chunk.size",
             detail: format!(
-                "compressed chunk size {size} exceeds safety limit {MAX_COMPRESSED_CHUNK_BYTES}"
+                "compressed chunk size {size_u64} exceeds safety limit {MAX_COMPRESSED_CHUNK_BYTES}"
             ),
         });
     }
+    let size = usize::try_from(size_u64).map_err(|_| crate::Error::InvalidValue {
+        field: "laz_chunk.size",
+        detail: format!("compressed chunk size {size_u64} exceeds addressable memory"),
+    })?;
 
     let mut buf = Vec::new();
     buf.try_reserve_exact(size)

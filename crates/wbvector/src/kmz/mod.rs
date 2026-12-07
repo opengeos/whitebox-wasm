@@ -49,12 +49,21 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Layer> {
         .or(fallback_index)
         .ok_or_else(|| GeoError::Kmz("no .kml entry found in KMZ".into()))?;
 
-    let mut kml_text = String::new();
-    let mut f = archive
+    const MAX_KML_BYTES: u64 = 64 * 1024 * 1024;
+    let mut kml_bytes = Vec::new();
+    let f = archive
         .by_index(index)
         .map_err(|e| GeoError::Kmz(format!("failed opening KML entry {index}: {e}")))?;
-    f.read_to_string(&mut kml_text)
+    f.take(MAX_KML_BYTES + 1)
+        .read_to_end(&mut kml_bytes)
         .map_err(|e| GeoError::Kmz(format!("failed reading KML entry {index}: {e}")))?;
+    if kml_bytes.len() as u64 > MAX_KML_BYTES {
+        return Err(GeoError::Kmz(format!(
+            "KML entry {index} exceeds maximum decompressed size ({MAX_KML_BYTES} bytes)"
+        )));
+    }
+    let kml_text = String::from_utf8(kml_bytes)
+        .map_err(|e| GeoError::Kmz(format!("KML entry {index} is not valid UTF-8: {e}")))?;
 
     crate::kml::parse_str(&kml_text)
 }

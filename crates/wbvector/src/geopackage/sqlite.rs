@@ -248,20 +248,36 @@ impl Db {
 
     fn scan_btree(&self, page_no: usize, header_offset: usize) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
-        self.walk_page(page_no, header_offset, &mut rows)?;
+        let mut visited = std::collections::HashSet::new();
+        self.walk_page(page_no, header_offset, 0, &mut visited, &mut rows)?;
         Ok(rows)
     }
 
     fn scan_btree_with_rowid(&self, page_no: usize, header_offset: usize) -> Result<Vec<(i64, Row)>> {
         let mut rows = Vec::new();
-        self.walk_page_with_rowid(page_no, header_offset, &mut rows)?;
+        let mut visited = std::collections::HashSet::new();
+        self.walk_page_with_rowid(page_no, header_offset, 0, &mut visited, &mut rows)?;
         Ok(rows)
     }
 
-    fn walk_page(&self, page_no: usize, ho: usize, rows: &mut Vec<Row>) -> Result<()> {
+    fn walk_page(
+        &self,
+        page_no: usize,
+        ho: usize,
+        depth: usize,
+        visited: &mut std::collections::HashSet<usize>,
+        rows: &mut Vec<Row>,
+    ) -> Result<()> {
+        const MAX_BTREE_DEPTH: usize = 64;
         if page_no == 0 || page_no > self.pages.len() { return Ok(()); }
+        if depth >= MAX_BTREE_DEPTH {
+            return Err(GeoError::GpkgSchema("SQLite B-tree depth exceeds limit".into()));
+        }
+        if !visited.insert(page_no) {
+            return Err(GeoError::GpkgSchema(format!("SQLite B-tree cycle detected at page {page_no}")));
+        }
         let page = &self.pages[page_no - 1];
-        if page.len() < ho + 8 { return Ok(()); }
+        if page.len() < ho.saturating_add(8) { return Ok(()); }
 
         let page_type = page[ho];
         let n_cells   = u16::from_be_bytes([page[ho+3], page[ho+4]]) as usize;
@@ -281,6 +297,7 @@ impl Db {
             }
             0x05 => {
                 // Interior table page — recurse into children
+                if page.len() < ho.saturating_add(12) { return Ok(()); }
                 let cell_arr_start = ho + 12;
                 let right_child = u32::from_be_bytes([page[ho+8], page[ho+9], page[ho+10], page[ho+11]]) as usize;
                 for i in 0..n_cells {
@@ -289,19 +306,33 @@ impl Db {
                     let cell_off = u16::from_be_bytes([page[ptr_off], page[ptr_off+1]]) as usize;
                     if cell_off + 4 > page.len() { continue; }
                     let child = u32::from_be_bytes([page[cell_off], page[cell_off+1], page[cell_off+2], page[cell_off+3]]) as usize;
-                    self.walk_page(child, 0, rows)?;
+                    self.walk_page(child, 0, depth + 1, visited, rows)?;
                 }
-                self.walk_page(right_child, 0, rows)?;
+                self.walk_page(right_child, 0, depth + 1, visited, rows)?;
             }
             _ => {} // leaf-index or interior-index: skip
         }
         Ok(())
     }
 
-    fn walk_page_with_rowid(&self, page_no: usize, ho: usize, rows: &mut Vec<(i64, Row)>) -> Result<()> {
+    fn walk_page_with_rowid(
+        &self,
+        page_no: usize,
+        ho: usize,
+        depth: usize,
+        visited: &mut std::collections::HashSet<usize>,
+        rows: &mut Vec<(i64, Row)>,
+    ) -> Result<()> {
+        const MAX_BTREE_DEPTH: usize = 64;
         if page_no == 0 || page_no > self.pages.len() { return Ok(()); }
+        if depth >= MAX_BTREE_DEPTH {
+            return Err(GeoError::GpkgSchema("SQLite B-tree depth exceeds limit".into()));
+        }
+        if !visited.insert(page_no) {
+            return Err(GeoError::GpkgSchema(format!("SQLite B-tree cycle detected at page {page_no}")));
+        }
         let page = &self.pages[page_no - 1];
-        if page.len() < ho + 8 { return Ok(()); }
+        if page.len() < ho.saturating_add(8) { return Ok(()); }
 
         let page_type = page[ho];
         let n_cells   = u16::from_be_bytes([page[ho+3], page[ho+4]]) as usize;
@@ -319,6 +350,7 @@ impl Db {
                 }
             }
             0x05 => {
+                if page.len() < ho.saturating_add(12) { return Ok(()); }
                 let cell_arr_start = ho + 12;
                 let right_child = u32::from_be_bytes([page[ho+8], page[ho+9], page[ho+10], page[ho+11]]) as usize;
                 for i in 0..n_cells {
@@ -327,9 +359,9 @@ impl Db {
                     let cell_off = u16::from_be_bytes([page[ptr_off], page[ptr_off+1]]) as usize;
                     if cell_off + 4 > page.len() { continue; }
                     let child = u32::from_be_bytes([page[cell_off], page[cell_off+1], page[cell_off+2], page[cell_off+3]]) as usize;
-                    self.walk_page_with_rowid(child, 0, rows)?;
+                    self.walk_page_with_rowid(child, 0, depth + 1, visited, rows)?;
                 }
-                self.walk_page_with_rowid(right_child, 0, rows)?;
+                self.walk_page_with_rowid(right_child, 0, depth + 1, visited, rows)?;
             }
             _ => {}
         }
@@ -347,13 +379,15 @@ impl Db {
         let (payload_size, n1) = read_varint(page, off);
         let (rowid, n2) = read_varint(page, off + n1);
         let payload_size = usize::try_from(payload_size).ok()?;
-        let payload_start = off + n1 + n2;
+        let max_db_bytes = self.pages.len().saturating_mul(self.page_size);
+        if payload_size > max_db_bytes { return None; }
+        let payload_start = off.checked_add(n1)?.checked_add(n2)?;
 
         if payload_start >= page.len() { return None; }
 
         let local_payload = Self::table_leaf_local_payload(payload_size, self.page_size);
         let local_end = payload_start.saturating_add(local_payload).min(page.len());
-        let mut payload = Vec::with_capacity(payload_size);
+        let mut payload = Vec::with_capacity(payload_size.min(65_536));
         payload.extend_from_slice(&page[payload_start..local_end]);
 
         if payload_size > local_payload {
@@ -719,7 +753,11 @@ impl Db {
         if total_len == 0 {
             return Some(Vec::new());
         }
-        let mut out = Vec::with_capacity(total_len);
+        let max_db_bytes = self.pages.len().saturating_mul(self.page_size);
+        if total_len > max_db_bytes {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total_len.min(65_536));
         let mut remaining = total_len;
         let mut page_no = first_page;
         let mut hops = 0usize;
@@ -801,15 +839,16 @@ impl Db {
 fn parse_record(data: &[u8]) -> Option<Row> {
     if data.is_empty() { return None; }
     let (hdr_size, hn) = read_varint(data, 0);
-    let hdr_size = hdr_size as usize;
+    let hdr_size = usize::try_from(hdr_size).ok()?;
     if hdr_size > data.len() { return None; }
 
     let mut types = Vec::new();
     let mut pos   = hn;
     while pos < hdr_size {
         let (t, n) = read_varint(data, pos);
+        if n == 0 { return None; }
         types.push(t);
-        pos += n;
+        pos = pos.checked_add(n)?;
     }
 
     let mut row  = Vec::with_capacity(types.len());
@@ -818,14 +857,16 @@ fn parse_record(data: &[u8]) -> Option<Row> {
     for &t in &types {
         let (val, sz) = decode_serial(data, dpos, t);
         row.push(val);
-        dpos += sz;
+        dpos = dpos.saturating_add(sz);
     }
     Some(row)
 }
 
 fn decode_serial(data: &[u8], pos: usize, t: u64) -> (SqlVal, usize) {
     let get = |off: usize, n: usize| -> Vec<u8> {
-        data.get(pos+off..pos+off+n).unwrap_or(&[]).to_vec()
+        let Some(start) = pos.checked_add(off) else { return Vec::new(); };
+        let Some(end) = start.checked_add(n) else { return Vec::new(); };
+        data.get(start..end).unwrap_or(&[]).to_vec()
     };
     match t {
         0 => (SqlVal::Null, 0),
@@ -857,6 +898,7 @@ fn decode_serial(data: &[u8], pos: usize, t: u64) -> (SqlVal, usize) {
                        | (b.get(3).copied().unwrap_or(0) as i64) << 16
                        | (b.get(4).copied().unwrap_or(0) as i64) << 8
                        | (b.get(5).copied().unwrap_or(0) as i64);
+            let v = if v & (1i64 << 47) != 0 { v | !0xFFFF_FFFF_FFFF } else { v };
             (SqlVal::Int(v), 6)
         }
         6 => {

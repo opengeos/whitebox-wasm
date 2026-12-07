@@ -303,8 +303,16 @@ impl LasHeader {
                 (None, None, None, None, None)
             };
 
-        let extra_bytes_count = point_data_record_length
-            .saturating_sub(point_data_format.core_size());
+        let core_size = point_data_format.core_size();
+        if point_data_record_length < core_size {
+            return Err(Error::InvalidValue {
+                field: "point_data_record_length",
+                detail: format!(
+                    "record length {point_data_record_length} is smaller than format core size {core_size}"
+                ),
+            });
+        }
+        let extra_bytes_count = point_data_record_length - core_size;
 
         Ok(LasHeader {
             version_major, version_minor,

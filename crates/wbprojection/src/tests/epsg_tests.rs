@@ -4025,33 +4025,30 @@ fn wkt_import_extracts_epsg_from_wkt2_and_srs_references() {
     );
 }
 
-const CGCS2000_WITHOUT_CRS_ID: &str = concat!(
-    r#"GEOGCRS["GCS_CGCS_2000",DATUM["D_CGCS_2000",ELLIPSOID["CGCS2000",6378137,298.257222101004,LENGTHUNIT["metre",1],ID["EPSG",1024]]],"#,
-    r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],CS[ellipsoidal,2],"#,
-    r#"AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],"#,
-    r#"AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]]]"#,
-);
-
 #[test]
-fn wkt_identification_does_not_confuse_component_ids_for_crs_ids() {
-    assert_eq!(epsg_from_wkt(CGCS2000_WITHOUT_CRS_ID), None);
+fn nested_wkt_ids_do_not_preempt_adaptive_epsg_matching() {
+    let wkt = to_ogc_wkt(4490).expect("CGCS2000 is in the EPSG registry");
+    let geogcs = wkt.strip_suffix("]]").expect("WKT ends with its unit");
+    let with_unit_id = format!(r#"{geogcs},AUTHORITY["EPSG","9122"]]]"#);
+    assert_eq!(epsg_from_wkt(&with_unit_id), None);
+
     for policy in [EpsgIdentifyPolicy::Lenient, EpsgIdentifyPolicy::Strict] {
-        let report = identify_epsg_from_wkt_report(CGCS2000_WITHOUT_CRS_ID, policy)
-            .expect("the WKT is valid and can be evaluated by the adaptive matcher");
+        let report = identify_epsg_from_wkt_report(&with_unit_id, policy)
+            .expect("the WKT can be evaluated by the adaptive matcher");
         assert!(!report.used_embedded_epsg);
         assert_eq!(report.resolved_code, Some(4490));
-        assert_eq!(report.top_candidates.first().map(|candidate| candidate.code), Some(4490));
+        assert_eq!(
+            report.top_candidates.first().map(|candidate| candidate.code),
+            Some(4490)
+        );
     }
 }
 
 #[test]
 fn wkt_authorities_are_read_only_from_the_crs_node() {
-    let with_explicit_id = CGCS2000_WITHOUT_CRS_ID.replacen(
-        r#"GEOGCRS["GCS_CGCS_2000","#,
-        r#"GEOGCRS["GCS_CGCS_2000", ID [ "EPSG", 4490 ],"#,
-        1,
-    );
-    let report = identify_epsg_from_wkt_report(&with_explicit_id, EpsgIdentifyPolicy::Strict)
+    let with_explicit_id =
+        r#"GEOGCRS["example", ID ["EPSG",4490], ANGLEUNIT["degree",0.01745,ID["EPSG",9122]]]"#;
+    let report = identify_epsg_from_wkt_report(with_explicit_id, EpsgIdentifyPolicy::Strict)
         .expect("the direct CRS identifier is recognized");
     assert!(report.used_embedded_epsg);
     assert_eq!(report.resolved_code, Some(4490));
@@ -4060,6 +4057,7 @@ fn wkt_authorities_are_read_only_from_the_crs_node() {
         Some(4326)
     );
     for wkt in [
+        r#"GEOGCRS["custom",ANGLEUNIT["degree",0.01745,ID["EPSG",9122]]]"#,
         r#"PROJCS["custom",GEOGCS["base",AUTHORITY["EPSG","4326"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]]]"#,
         r#"GEOGCRS["custom",ID["EPSG","wrong"],AXIS["axis 4490",east]]"#,
         r#"GEOGCRS["custom EPSG:4490",ID["OTHER",4490]]"#,

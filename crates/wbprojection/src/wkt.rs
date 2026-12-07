@@ -247,35 +247,10 @@ impl<'a> WktParser<'a> {
 /// Read an explicitly declared EPSG ID, not an ID on a datum, unit or base CRS.
 pub(crate) fn embedded_crs_epsg(wkt: &str) -> Option<u32> {
     let root = WktParser::new(wkt).parse().ok()?;
-    const CRS_KEYWORDS: &[&str] = &[
-        "PROJCS",
-        "GEOGCS",
-        "GEOCCS",
-        "VERT_CS",
-        "VERTCS",
-        "LOCAL_CS",
-        "PROJCRS",
-        "PROJECTEDCRS",
-        "GEOGCRS",
-        "GEOGRAPHICCRS",
-        "GEODCRS",
-        "GEODETICCRS",
-        "GEOCRS",
-        "GEOCENTRICCRS",
-        "VERTCRS",
-        "VERTICALCRS",
-        "ENGCRS",
-        "ENGINEERINGCRS",
-        "PARAMETRICCRS",
-        "TIMECRS",
-        "DERIVEDPROJCRS",
-        "DERIVEDPROJECTEDCRS",
-    ];
-    CRS_KEYWORDS
-        .iter()
-        .any(|keyword| root.keyword.eq_ignore_ascii_case(keyword))
-        .then(|| direct_epsg(&root))
-        .flatten()
+    match crs_node_kind(&root.keyword)? {
+        CrsNodeKind::Compound => None, // The caller selects the horizontal component.
+        _ => direct_epsg(&root),
+    }
 }
 
 fn direct_epsg(crs: &WktNode) -> Option<u32> {
@@ -327,24 +302,48 @@ pub(crate) fn parse_compound_crs_from_wkt(wkt: &str) -> Result<CompoundCrs> {
     build_compound_crs_from_node(&root)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrsNodeKind {
+    Geographic,
+    Projected,
+    Geocentric,
+    Vertical,
+    Compound,
+    // These roots can declare an ID, but are not built from parameters here.
+    IdentifierOnly,
+}
+
+fn crs_node_kind(keyword: &str) -> Option<CrsNodeKind> {
+    use CrsNodeKind::*;
+    Some(match normalized(keyword).as_str() {
+        "geogcs" | "geogcrs" | "geographiccrs" | "geodcrs" | "geodeticcrs" => Geographic,
+        "projcs" | "projcrs" | "projectedcrs" => Projected,
+        "geoccs" | "geocrs" | "geocentriccrs" => Geocentric,
+        "vertcs" | "vertcrs" | "verticalcrs" => Vertical,
+        "compdcs" | "compoundcrs" => Compound,
+        "localcs" | "engcrs" | "engineeringcrs" | "parametriccrs" | "timecrs"
+        | "derivedprojcrs" | "derivedprojectedcrs" => IdentifierOnly,
+        _ => return None,
+    })
+}
+
 fn build_crs_from_node(root: &WktNode) -> Result<Crs> {
-    match normalized(&root.keyword).as_str() {
-        "geogcs" | "geogcrs" | "geodcrs" | "geodeticcrs" => build_geographic_crs(root),
-        "projcs" | "projcrs" | "projectedcrs" => build_projected_crs(root),
-        "geoccs" | "geocrs" | "geocentriccrs" => build_geocentric_crs(root),
-        "vertcs" | "vertcrs" | "verticalcrs" => build_vertical_crs(root),
-        "compdcs" | "compoundcrs" => Err(ProjectionError::UnsupportedProjection(
+    match crs_node_kind(&root.keyword) {
+        Some(CrsNodeKind::Geographic) => build_geographic_crs(root),
+        Some(CrsNodeKind::Projected) => build_projected_crs(root),
+        Some(CrsNodeKind::Geocentric) => build_geocentric_crs(root),
+        Some(CrsNodeKind::Vertical) => build_vertical_crs(root),
+        Some(CrsNodeKind::Compound) => Err(ProjectionError::UnsupportedProjection(
             "compound WKT requires compound_from_wkt()".to_string(),
         )),
-        other => Err(ProjectionError::UnsupportedProjection(format!(
-            "unsupported WKT root '{other}'"
+        _ => Err(ProjectionError::UnsupportedProjection(format!(
+            "unsupported WKT root '{}'", normalized(&root.keyword)
         ))),
     }
 }
 
 fn build_compound_crs_from_node(root: &WktNode) -> Result<CompoundCrs> {
-    let root_key = normalized(&root.keyword);
-    if root_key != "compdcs" && root_key != "compoundcrs" {
+    if crs_node_kind(&root.keyword) != Some(CrsNodeKind::Compound) {
         return Err(ProjectionError::UnsupportedProjection(
             "WKT root is not COMPD_CS/COMPOUNDCRS".to_string(),
         ));
@@ -391,10 +390,8 @@ fn flatten_compound_components(root: &WktNode) -> Result<(Vec<Crs>, Vec<Crs>)> {
             continue;
         };
 
-        let key = normalized(&child.keyword);
-        match key.as_str() {
-            "projcs" | "projcrs" | "projectedcrs" | "geogcs" | "geogcrs" | "geodcrs"
-            | "geodeticcrs" | "geoccs" | "geocrs" | "geocentriccrs" => {
+        match crs_node_kind(&child.keyword) {
+            Some(CrsNodeKind::Projected | CrsNodeKind::Geographic | CrsNodeKind::Geocentric) => {
                 let crs = build_crs_from_node(child)?;
                 if matches!(crs.projection.params().kind, ProjectionKind::Vertical) {
                     vertical_components.push(crs);
@@ -402,10 +399,10 @@ fn flatten_compound_components(root: &WktNode) -> Result<(Vec<Crs>, Vec<Crs>)> {
                     horizontal_components.push(crs);
                 }
             }
-            "vertcs" | "vertcrs" | "verticalcrs" => {
+            Some(CrsNodeKind::Vertical) => {
                 vertical_components.push(build_vertical_crs(child)?);
             }
-            "compdcs" | "compoundcrs" => {
+            Some(CrsNodeKind::Compound) => {
                 let (nested_h, nested_v) = flatten_compound_components(child)?;
                 horizontal_components.extend(nested_h);
                 vertical_components.extend(nested_v);

@@ -4099,6 +4099,14 @@ fn wkt2_temporal_extents_preserve_the_direct_epsg() {
 }
 
 #[test]
+fn wkt2_signed_temporal_years_preserve_the_direct_epsg() {
+    let wkt = r#"GEOGCRS["WGS 84",USAGE[SCOPE["test"],TIMEEXTENT[-4713-11-24T12:00:00Z,+2024-01-01]],ID["EPSG",4326]]"#;
+    assert_eq!(epsg_from_wkt(wkt), Some(4326));
+    assert_eq!(crate::identify_epsg_from_wkt(wkt), Some(4326));
+    assert_eq!(from_wkt(wkt).unwrap().name, from_epsg(4326).unwrap().name);
+}
+
+#[test]
 fn wkt_authority_scan_rejects_excessive_nesting() {
     let mut wkt = String::from(r#"GEOGCRS["custom",ID["EPSG",4490],"#);
     wkt.push_str(&"NODE[".repeat(64));

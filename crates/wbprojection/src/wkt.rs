@@ -159,15 +159,16 @@ impl<'a> WktParser<'a> {
             return Ok(WktValue::Text(self.parse_string()?));
         }
 
-        if temporal && ch.is_ascii_digit() {
+        if temporal && (ch.is_ascii_digit() || matches!(ch, '+' | '-')) {
             let rest = &self.input[self.pos..];
             let end = rest
                 .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ',' | ']' | ')'))
                 .unwrap_or(rest.len());
             let token = &rest[..end];
-            // Temporal metadata permits unquoted ISO dates and date-times. Keep
-            // them opaque; CRS construction does not interpret their values.
-            if matches!(token.as_bytes(), [a, b, c, d, b'-', digit, ..]
+            let date = token.strip_prefix(['+', '-']).unwrap_or(token);
+            // Keep temporal metadata opaque, including signed years accepted
+            // for compatibility with nonstandard WKT producers.
+            if matches!(date.as_bytes(), [a, b, c, d, b'-', digit, ..]
                 if [a, b, c, d, digit].iter().all(|byte| byte.is_ascii_digit()))
                 && token.bytes().all(|byte| {
                     byte.is_ascii_digit() || matches!(byte, b'-' | b'T' | b':' | b'.' | b'+' | b'Z')

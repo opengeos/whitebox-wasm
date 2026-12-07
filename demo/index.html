@@ -145,8 +145,13 @@
       else if (info.ok) res.stats = `skipped: ${cells.toLocaleString()} cells too large for in-browser stats`;
       show(rout, res);
     }
-    document.getElementById("rfile").onchange = e => { const f=e.target.files[0]; if(f){ rout.textContent=`Decoding ${f.name}…`; guard(rout, async()=>runRaster(await f.arrayBuffer())); } };
-    document.getElementById("rsample").onclick = () => guard(rout, async()=>{ rout.textContent="Fetching sample DEM…"; runRaster(await (await fetch("./sample.tif")).arrayBuffer()); });
+    async function fetchBytes(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+      return res.arrayBuffer();
+    }
+    document.getElementById("rfile").onchange = e => { const f=e.target.files[0]; if(f){ rout.textContent=`Decoding ${f.name}…`; guard(rout, async()=>{ await runRaster(await f.arrayBuffer()); }); } };
+    document.getElementById("rsample").onclick = () => guard(rout, async()=>{ rout.textContent="Fetching sample DEM…"; await runRaster(await fetchBytes("./sample.tif")); });
 
     // ---------- Vector ----------
     const vout = document.getElementById("vout");
@@ -162,8 +167,8 @@
       const first = reproj.features?.[0]?.geometry?.coordinates;
       show(vout, { format: fmt, info, [`reprojected_to_${dst}`]: { features: reproj.features.length, first_coords: first } });
     }
-    document.getElementById("vfile").onchange = e => { const f=e.target.files[0]; if(f){ vout.textContent=`Reading ${f.name}…`; guard(vout, async()=>runVector(await f.arrayBuffer(), fmtFromName(f.name))); } };
-    document.getElementById("vsample").onclick = () => guard(vout, async()=>{ vout.textContent="Fetching sample GeoJSON…"; runVector(await (await fetch("./sample.geojson")).arrayBuffer(), "geojson"); });
+    document.getElementById("vfile").onchange = e => { const f=e.target.files[0]; if(f){ vout.textContent=`Reading ${f.name}…`; guard(vout, async()=>{ await runVector(await f.arrayBuffer(), fmtFromName(f.name)); }); } };
+    document.getElementById("vsample").onclick = () => guard(vout, async()=>{ vout.textContent="Fetching sample GeoJSON…"; await runVector(await fetchBytes("./sample.geojson"), "geojson"); });
 
     // ---------- LiDAR ----------
     const lout = document.getElementById("lout");
@@ -181,8 +186,8 @@
       for (let i=0;i<Math.min(5, xyz.length/3);i++) pts.push([xyz[i*3], xyz[i*3+1], xyz[i*3+2]]);
       show(lout, { format: fmt, info, first_points_xyz: pts, classification_first5: Array.from(cls.slice(0,5)) });
     }
-    document.getElementById("lfile").onchange = e => { const f=e.target.files[0]; if(f){ lout.textContent=`Reading ${f.name}…`; guard(lout, async()=>runLidar(await f.arrayBuffer(), f.name.toLowerCase().split(".").pop())); } };
-    document.getElementById("lsample").onclick = () => guard(lout, async()=>{ lout.textContent="Fetching sample LAS…"; runLidar(await (await fetch("./sample.las")).arrayBuffer(), "las"); });
+    document.getElementById("lfile").onchange = e => { const f=e.target.files[0]; if(f){ lout.textContent=`Reading ${f.name}…`; guard(lout, async()=>{ await runLidar(await f.arrayBuffer(), f.name.toLowerCase().split(".").pop()); }); } };
+    document.getElementById("lsample").onclick = () => guard(lout, async()=>{ lout.textContent="Fetching sample LAS…"; await runLidar(await fetchBytes("./sample.las"), "las"); });
 
     // ---------- Analysis ----------
     const aout = document.getElementById("aout"), aplot = document.getElementById("aplot");
@@ -237,10 +242,13 @@
       catch (e) { if (e?.constructor?.name === "WASIProcExit") code = e.code; else throw e; }
       return { code, log, out: work.dir.contents.get(outName)?.data };
     }
+    let lastDownloadUrl = null;
     function offerDownload(name, bytes, mime) {
+      if (lastDownloadUrl) { URL.revokeObjectURL(lastDownloadUrl); lastDownloadUrl = null; }
       tdl.innerHTML = "";   // replace any previous link (no clustering)
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      lastDownloadUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      a.href = lastDownloadUrl;
       a.download = name;
       a.textContent = `⬇ download ${name} (${bytes.length.toLocaleString()} bytes)`;
       tdl.appendChild(a);
@@ -272,11 +280,12 @@
         offerDownload(`${tool}.tif`, r.out, "image/tiff");
       }
     }
+    document.getElementById("ttool").onchange = () => { document.getElementById("tfile").value = ""; };
     document.getElementById("trun").onclick = () => guard(tout, async () => {
       const kind = document.getElementById("ttool").value.split("|")[2];
       const f = document.getElementById("tfile").files[0];
       const sample = kind === "vector" ? "./sample.geojson" : "./sample.tif";
-      const buf = f ? await f.arrayBuffer() : await (await fetch(sample)).arrayBuffer();
+      const buf = f ? await f.arrayBuffer() : await fetchBytes(sample);
       await doTool(buf);
     });
   </script>

@@ -8,7 +8,7 @@ members = [
   "crates/wbtopology",
   "crates/wbspatialstats",
   "crates/whitebox-wasm",
-  # WASI tool runner (separate artifact; not part of the browser npm package)
+  # WASI tool runner (separate binary bundled into npm via whitebox-wasm/tools)
   "crates/wbcore",
   "crates/wbraster",
   "crates/wbtools_oss",

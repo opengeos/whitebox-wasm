@@ -592,29 +592,19 @@ pub fn from_epsg(code: u32) -> Result<Crs> {
     build_crs(code)
 }
 
-/// Extract an EPSG code from a WKT string or SRS-style CRS reference.
+/// Extract an explicit EPSG code from a WKT or SRS reference.
 ///
-/// This is a lightweight importer that recognizes embedded EPSG authority or
-/// identifier markers such as `AUTHORITY["EPSG",4326]`, `ID["EPSG",4326]`,
-/// `EPSG:4326`, URN forms, and common HTTP CRS references. It does not parse
-/// arbitrary WKT projection parameters into a new CRS definition.
-///
-/// For a compound CRS (`COMPD_CS` / `COMPOUNDCRS`) the code of its horizontal
-/// component is returned: that is the CRS a raster or point cloud is laid out
-/// in, and the last authority in the text belongs to the trailing vertical
-/// component (e.g. `NAVD88 height`, EPSG:5703), which places nothing.
+/// Only an `ID` or `AUTHORITY` directly on the CRS counts. A component's
+/// ID (such as a unit, datum, or base CRS) does not identify the outer CRS.
+/// For a compound WKT, inspect the horizontal CRS, as required for placing
+/// a raster or point cloud. This function does not perform candidate matching.
 pub fn epsg_from_wkt(wkt: &str) -> Option<u32> {
-    let wkt = compound_horizontal_component(wkt).unwrap_or(wkt);
-    extract_epsg_after_marker(wkt, "AUTHORITY[\"EPSG\",")
-        .or_else(|| extract_epsg_after_marker(wkt, "ID[\"EPSG\","))
-        .or_else(|| {
-            let trimmed = wkt.trim();
-            if trimmed.contains('[') || trimmed.contains(']') || trimmed.contains('(') {
-                None
-            } else {
-                epsg_from_srs_reference(trimmed)
-            }
-        })
+    let wkt = compound_horizontal_component(wkt).unwrap_or(wkt).trim();
+    if wkt.contains(['[', ']', '(']) {
+        crate::wkt::embedded_crs_epsg(wkt)
+    } else {
+        epsg_from_srs_reference(wkt)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2006,8 +1996,8 @@ pub fn preferred_operation_for_crs_pair_with_policy(
 /// Build a [`Crs`] from a WKT string or SRS-style CRS reference that embeds an EPSG code.
 ///
 /// Resolution order:
-/// 1. If the WKT contains an `AUTHORITY["EPSG","…"]` or `ID["EPSG",…]` tag and
-///    the code is in the built-in registry, return that CRS directly.
+/// 1. If the CRS has a direct EPSG authority and the code is in the built-in
+///    registry, return that CRS directly.
 /// 2. Fall through to the internal WKT1/WKT2 parser for generic definitions.
 ///    This handles WKTs whose embedded EPSG code is not yet supported or that
 ///    carry no authority tag at all.
@@ -2132,7 +2122,8 @@ fn compound_horizontal_component(wkt: &str) -> Option<&str> {
     ];
     let trimmed = wkt.trim_start();
     let upper = trimmed.to_ascii_uppercase();
-    if !(upper.starts_with("COMPD_CS[") || upper.starts_with("COMPOUNDCRS[")) {
+    let root_end = upper.find(['[', '('])?;
+    if !matches!(upper[..root_end].trim_end(), "COMPD_CS" | "COMPOUNDCRS") {
         return None;
     }
     let bytes = upper.as_bytes();
@@ -2202,28 +2193,6 @@ fn matching_close(bytes: &[u8], open: usize) -> Option<usize> {
         }
     }
     None
-}
-
-fn extract_epsg_after_marker(wkt: &str, marker: &str) -> Option<u32> {
-    let upper = wkt.to_ascii_uppercase();
-    // Use rfind so that for nested WKT (e.g. PROJCS containing GEOGCS, both
-    // with AUTHORITY tags) we extract the outermost / last occurrence, which
-    // corresponds to the top-level CRS authority rather than an inner datum or
-    // geographic CRS authority.
-    let idx = upper.rfind(marker)?;
-    let tail = &upper[idx + marker.len()..];
-
-    let start = tail.find(|c: char| c.is_ascii_digit())?;
-    let digits: String = tail[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u32>().ok()
-    }
 }
 
 /// Resolve an EPSG code using explicit alias catalog and fallback policy.

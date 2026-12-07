@@ -4025,6 +4025,60 @@ fn wkt_import_extracts_epsg_from_wkt2_and_srs_references() {
     );
 }
 
+const CGCS2000_WITHOUT_CRS_ID: &str = concat!(
+    r#"GEOGCRS["GCS_CGCS_2000",DATUM["D_CGCS_2000",ELLIPSOID["CGCS2000",6378137,298.257222101004,LENGTHUNIT["metre",1],ID["EPSG",1024]]],"#,
+    r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],CS[ellipsoidal,2],"#,
+    r#"AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],"#,
+    r#"AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]]]"#,
+);
+
+#[test]
+fn wkt_identification_does_not_confuse_component_ids_for_crs_ids() {
+    assert_eq!(epsg_from_wkt(CGCS2000_WITHOUT_CRS_ID), None);
+    for policy in [EpsgIdentifyPolicy::Lenient, EpsgIdentifyPolicy::Strict] {
+        let report = identify_epsg_from_wkt_report(CGCS2000_WITHOUT_CRS_ID, policy)
+            .expect("the WKT is valid and can be evaluated by the adaptive matcher");
+        assert!(!report.used_embedded_epsg);
+        assert_eq!(report.resolved_code, Some(4490));
+        assert_eq!(report.top_candidates.first().map(|candidate| candidate.code), Some(4490));
+    }
+}
+
+#[test]
+fn wkt_authorities_are_read_only_from_the_crs_node() {
+    let with_explicit_id = CGCS2000_WITHOUT_CRS_ID.replacen(
+        r#"GEOGCRS["GCS_CGCS_2000","#,
+        r#"GEOGCRS["GCS_CGCS_2000", ID [ "EPSG", 4490 ],"#,
+        1,
+    );
+    let report = identify_epsg_from_wkt_report(&with_explicit_id, EpsgIdentifyPolicy::Strict)
+        .expect("the direct CRS identifier is recognized");
+    assert!(report.used_embedded_epsg);
+    assert_eq!(report.resolved_code, Some(4490));
+    assert_eq!(
+        epsg_from_wkt(r#"GEOGCS("a ""quoted, [name]""", AUTHORITY ("epsg", "4326"), UNIT("degree",1,AUTHORITY("EPSG","9122")))"#),
+        Some(4326)
+    );
+    for wkt in [
+        r#"PROJCS["custom",GEOGCS["base",AUTHORITY["EPSG","4326"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]]]"#,
+        r#"GEOGCRS["custom",ID["EPSG","wrong"],AXIS["axis 4490",east]]"#,
+        r#"GEOGCRS["custom EPSG:4490",ID["OTHER",4490]]"#,
+        r#"GEOGCRS["conflicting codes",ID["EPSG",4490],ID["EPSG",4326]]"#,
+        r#"ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]"#,
+    ] {
+        assert_eq!(epsg_from_wkt(wkt), None, "{wkt}");
+    }
+}
+
+#[test]
+fn wkt_authority_scan_rejects_excessive_nesting() {
+    let mut wkt = String::from(r#"GEOGCRS["custom",ID["EPSG",4490],"#);
+    wkt.push_str(&"NODE[".repeat(64));
+    wkt.push('1');
+    wkt.push_str(&"]".repeat(65));
+    assert_eq!(epsg_from_wkt(&wkt), None);
+}
+
 /// The CRS VLR of a USGS 3DEP COPC tile (CA_NoCAL_Wildfires_B5b_2018): UTM 10N
 /// with a NAVD88 vertical component and no authority on the compound itself.
 const USGS_3DEP_COMPD_CS: &str = concat!(
@@ -4062,6 +4116,10 @@ fn compound_wkt2_resolves_to_its_horizontal_epsg() {
         "VERTCRS[\"EGM96 height\",VDATUM[\"EGM96 geoid\"],ID[\"EPSG\",5773]]]"
     );
     assert_eq!(epsg_from_wkt(wkt), Some(32633));
+    let no_horizontal_id = wkt.replace(r#",ID["EPSG",32633]"#, "");
+    assert_eq!(epsg_from_wkt(&no_horizontal_id), None);
+    let with_space = wkt.replacen("COMPOUNDCRS[", "COMPOUNDCRS [", 1);
+    assert_eq!(epsg_from_wkt(&with_space), Some(32633));
 }
 
 #[test]

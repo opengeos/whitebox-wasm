@@ -63,7 +63,7 @@ impl<'a> WktParser<'a> {
 
     fn parse(mut self) -> Result<WktNode> {
         self.skip_ws();
-        let node = self.parse_node()?;
+        let node = self.parse_node(0)?;
         self.skip_ws();
         while self.pos != self.input.len() {
             if self.peek_char() != Some(',') {
@@ -73,7 +73,7 @@ impl<'a> WktParser<'a> {
             }
             self.bump_char();
             self.skip_ws();
-            let trailing = self.parse_node()?;
+            let trailing = self.parse_node(0)?;
             let key = normalized(&trailing.keyword);
             if key != "vertcs" {
                 return Err(ProjectionError::UnsupportedProjection(format!(
@@ -86,7 +86,12 @@ impl<'a> WktParser<'a> {
         Ok(node)
     }
 
-    fn parse_node(&mut self) -> Result<WktNode> {
+    fn parse_node(&mut self, depth: usize) -> Result<WktNode> {
+        if depth >= 64 {
+            return Err(ProjectionError::UnsupportedProjection(
+                "WKT nesting is too deep".to_string(),
+            ));
+        }
         let keyword = self.parse_identifier()?;
         self.skip_ws();
         let open = self.peek_char().ok_or_else(|| {
@@ -110,7 +115,7 @@ impl<'a> WktParser<'a> {
                 self.bump_char();
                 break;
             }
-            values.push(self.parse_value()?);
+            values.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.peek_char() {
                 Some(',') => {
@@ -136,7 +141,7 @@ impl<'a> WktParser<'a> {
         Ok(WktNode { keyword, values })
     }
 
-    fn parse_value(&mut self) -> Result<WktValue> {
+    fn parse_value(&mut self, depth: usize) -> Result<WktValue> {
         self.skip_ws();
         let Some(ch) = self.peek_char() else {
             return Err(ProjectionError::UnsupportedProjection(
@@ -158,7 +163,7 @@ impl<'a> WktParser<'a> {
         match self.peek_char() {
             Some('[') | Some('(') => {
                 self.pos = start;
-                Ok(WktValue::Node(self.parse_node()?))
+                Ok(WktValue::Node(self.parse_node(depth + 1)?))
             }
             _ => Ok(WktValue::Text(ident)),
         }
@@ -237,6 +242,79 @@ impl<'a> WktParser<'a> {
         self.pos += ch.len_utf8();
         Some(ch)
     }
+}
+
+/// Read an explicitly declared EPSG ID, not an ID on a datum, unit or base CRS.
+pub(crate) fn embedded_crs_epsg(wkt: &str) -> Option<u32> {
+    let root = WktParser::new(wkt).parse().ok()?;
+    const CRS_KEYWORDS: &[&str] = &[
+        "PROJCS",
+        "GEOGCS",
+        "GEOCCS",
+        "VERT_CS",
+        "VERTCS",
+        "LOCAL_CS",
+        "PROJCRS",
+        "PROJECTEDCRS",
+        "GEOGCRS",
+        "GEOGRAPHICCRS",
+        "GEODCRS",
+        "GEODETICCRS",
+        "GEOCRS",
+        "GEOCENTRICCRS",
+        "VERTCRS",
+        "VERTICALCRS",
+        "ENGCRS",
+        "ENGINEERINGCRS",
+        "PARAMETRICCRS",
+        "TIMECRS",
+        "DERIVEDPROJCRS",
+        "DERIVEDPROJECTEDCRS",
+    ];
+    CRS_KEYWORDS
+        .iter()
+        .any(|keyword| root.keyword.eq_ignore_ascii_case(keyword))
+        .then(|| direct_epsg(&root))
+        .flatten()
+}
+
+fn direct_epsg(crs: &WktNode) -> Option<u32> {
+    let mut code = None;
+    for child in &crs.values {
+        let WktValue::Node(node) = child else {
+            continue;
+        };
+        if !node.keyword.eq_ignore_ascii_case("AUTHORITY")
+            && !node.keyword.eq_ignore_ascii_case("ID")
+        {
+            continue;
+        }
+        let [WktValue::Text(authority), value, ..] = node.values.as_slice() else {
+            continue;
+        };
+        if !authority.eq_ignore_ascii_case("EPSG") {
+            continue;
+        }
+        let value = match value {
+            WktValue::Text(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                value.parse::<u32>().ok()
+            }
+            WktValue::Number(value)
+                if (1.0..=f64::from(u32::MAX)).contains(value) && value.fract() == 0.0 =>
+            {
+                Some(*value as u32)
+            }
+            _ => None,
+        }
+        .filter(|&value| value != 0)?;
+        if code
+            .replace(value)
+            .is_some_and(|previous| previous != value)
+        {
+            return None;
+        }
+    }
+    code
 }
 
 pub(crate) fn parse_crs_from_wkt(wkt: &str) -> Result<Crs> {

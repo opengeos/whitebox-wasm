@@ -138,6 +138,12 @@ impl Tool for NibbleTool {
 
         let rows = input.rows;
         let cols = input.cols;
+        if mask_raw.rows != rows || mask_raw.cols != cols {
+            return Err(ToolError::Validation(format!(
+                "mask dimensions ({}x{}) do not match input dimensions ({}x{})",
+                mask_raw.rows, mask_raw.cols, rows, cols
+            )));
+        }
         let input_nodata = input.nodata;
 
         let band_stride = rows * cols;
@@ -203,9 +209,13 @@ impl Tool for NibbleTool {
         let source_mem = put_raster(source);
         let mut ea_args = ToolArgs::new();
         ea_args.insert("input".to_string(), json!(source_mem));
-        let ea_result = EuclideanAllocationTool.run(&ea_args, ctx)?;
+        let ea_result = EuclideanAllocationTool.run(&ea_args, ctx);
+        let _ = memory_store::remove_raster_by_path(&source_mem);
+        let ea_result = ea_result?;
         let ea_path = get_path(&ea_result)?;
-        let mut nibbled = load_raster(&ea_path, "euclidean_allocation")?.as_ref().clone();
+        let nibbled_res = load_raster(&ea_path, "euclidean_allocation");
+        let _ = memory_store::remove_raster_by_path(&ea_path);
+        let mut nibbled = nibbled_res?.as_ref().clone();
         nibbled.nodata = input_nodata;
 
         if use_nodata {
@@ -233,7 +243,7 @@ impl Tool for NibbleTool {
             }
         }
 
-        if nibble_nodata {
+        if !nibble_nodata {
             let restore_mask: Vec<bool> = (0..band_stride)
                 .into_par_iter()
                 .map(|i| mask[i] == 0.0 && input_nodata_mask[i] == 1.0)

@@ -1618,9 +1618,11 @@ impl Tool for DownloadOsmVectorTool {
         let mut downloaded_feature_count = 0usize;
         let mut any_cache_used = false;
 
-        let parallel_chunks = chunk_bboxes.len() > 1 && chunk_parallel_requests > 1;
+        let parallel_chunks = cfg!(not(target_arch = "wasm32"))
+            && chunk_bboxes.len() > 1
+            && chunk_parallel_requests > 1;
         if parallel_chunks {
-            let workers = chunk_parallel_requests.min(chunk_bboxes.len());
+            let workers = chunk_parallel_requests.min(chunk_bboxes.len()).min(8);
             ctx.progress.info(&format!(
                 "fetching chunks in parallel with {} worker(s)",
                 workers

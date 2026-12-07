@@ -397,8 +397,9 @@ fn format_crs(crs: &CrsInfo) -> String {
         return format!("EPSG:{}", epsg);
     }
     if let Some(wkt) = &crs.wkt {
-        let wkt_short = if wkt.len() > 50 {
-            format!("{}...", &wkt[..47])
+        let wkt_short = if wkt.chars().count() > 50 {
+            let prefix: String = wkt.chars().take(47).collect();
+            format!("{}...", prefix)
         } else {
             wkt.clone()
         };
@@ -426,11 +427,10 @@ pub fn infer_resampling_method(raster: &Raster) -> &'static str {
         let value_lower = value.to_lowercase();
         
         // Look for palette/categorical indicators
-        if key_lower.contains("color_interpretation") || key_lower.contains("photometric") {
-            if value_lower.contains("palette") || value_lower.contains("index") || 
-               value_lower.contains("gray") || value_lower.contains("palette_index") {
-                return "nearest";
-            }
+        if (key_lower.contains("color_interpretation") || key_lower.contains("photometric"))
+            && (value_lower.contains("palette") || value_lower.contains("index"))
+        {
+            return "nearest";
         }
         
         // Look for class/category indicators
@@ -485,5 +485,34 @@ mod tests {
         let crs4 = CrsInfo { epsg: None, wkt: None, proj4: None };
         let crs5 = CrsInfo { epsg: None, wkt: None, proj4: None };
         assert!(crs_compatible(&crs4, &crs5));
+    }
+
+    #[test]
+    fn format_crs_handles_multibyte_utf8_at_truncation_boundary() {
+        // Place a multi-byte UTF-8 character across byte offset 47.
+        let wkt = format!("{}°{}", "A".repeat(46), "B".repeat(20));
+        let crs = CrsInfo { epsg: None, wkt: Some(wkt), proj4: None };
+        let formatted = format_crs(&crs);
+        assert!(formatted.ends_with("..."));
+    }
+
+    #[test]
+    fn infer_resampling_method_uses_bilinear_for_grayscale_continuous_rasters() {
+        let mut r = Raster::new(wbraster::RasterConfig {
+            cols: 2,
+            rows: 2,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: None,
+            nodata: -9999.0,
+            data_type: wbraster::DataType::F32,
+            crs: CrsInfo::default(),
+            metadata: vec![("photometric".into(), "grayscale".into())],
+        });
+        assert_eq!(infer_resampling_method(&r), "bilinear");
+        r.metadata = vec![("photometric".into(), "palette".into())];
+        assert_eq!(infer_resampling_method(&r), "nearest");
     }
 }

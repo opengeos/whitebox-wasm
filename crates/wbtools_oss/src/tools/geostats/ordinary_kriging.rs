@@ -420,23 +420,48 @@ fn generate_raster_grid(raster: &Raster) -> Vec<(f64, f64)> {
     let rows = raster.rows;
     let cols = raster.cols;
     let x_min = raster.x_min;
-    let y_min = raster.y_min;
+    let y_max = raster.y_max();
     let cell_size_x = raster.cell_size_x;
     let cell_size_y = raster.cell_size_y;
 
-    // Generate all (row, col) pairs and convert to (x, y) coordinates
-    // Raster origin is top-left (x_min, y_max), grid extends right and down
+    // Generate all (row, col) pairs and convert to (x, y) coordinates.
+    // Row 0 is the northernmost row (y_max - 0.5 * cell_size_y); y decreases downward.
     (0..rows)
         .into_par_iter()
         .flat_map(move |row| {
             (0..cols).into_par_iter().map(move |col| {
-                // Convert raster (row, col) to geographic (x, y)
-                // x increases to the right, y decreases downward
                 let x = x_min + (col as f64 + 0.5) * cell_size_x;
-                let y = y_min + (row as f64 + 0.5) * cell_size_y; // y_min is south edge, y increases upward
+                let y = y_max - (row as f64 + 0.5) * cell_size_y;
                 (x, y)
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbraster::{CrsInfo, DataType, RasterConfig};
+
+    #[test]
+    fn generate_raster_grid_points_places_row_zero_at_north() {
+        let r = Raster::new(RasterConfig {
+            cols: 2,
+            rows: 3,
+            bands: 1,
+            x_min: 10.0,
+            y_min: 100.0,
+            cell_size: 10.0,
+            cell_size_y: Some(10.0),
+            nodata: -9999.0,
+            data_type: DataType::F64,
+            crs: CrsInfo::default(),
+            metadata: Vec::new(),
+        });
+        let pts = generate_raster_grid(&r);
+        // Row 0 is northmost: y_max = 130 -> center at 125.0; row 2 is southmost -> 105.0.
+        assert_eq!(pts[0], (15.0, 125.0));
+        assert_eq!(pts[4], (15.0, 105.0));
+    }
 }
 

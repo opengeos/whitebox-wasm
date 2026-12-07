@@ -243,31 +243,23 @@ impl RasterData {
         }
     }
 
-    /// Create a typed data buffer of length `len` with **uninitialized** contents.
+    /// Create a zero-initialized typed data buffer of length `len`.
     ///
-    /// # Safety
-    /// Every element must be written before any read. This is intended as a
-    /// performance fast-path for callers that immediately overwrite every cell
-    /// (e.g. `par_fill_with`), avoiding the redundant nodata-fill of `new_filled`.
+    /// Intended for callers that immediately overwrite every cell (e.g.
+    /// `par_fill_with`), avoiding a non-zero nodata fill loop without creating
+    /// uninitialized memory.
     pub fn new_uninit(data_type: DataType, len: usize) -> Self {
-        fn uninit_vec<T>(len: usize) -> Vec<T> {
-            let mut v = Vec::with_capacity(len);
-            // SAFETY: capacity == len, all elements are written by the caller
-            // before any read occurs.
-            unsafe { v.set_len(len) };
-            v
-        }
         match data_type {
-            DataType::U8  => Self::U8(uninit_vec(len)),
-            DataType::I8  => Self::I8(uninit_vec(len)),
-            DataType::U16 => Self::U16(uninit_vec(len)),
-            DataType::I16 => Self::I16(uninit_vec(len)),
-            DataType::U32 => Self::U32(uninit_vec(len)),
-            DataType::I32 => Self::I32(uninit_vec(len)),
-            DataType::U64 => Self::U64(uninit_vec(len)),
-            DataType::I64 => Self::I64(uninit_vec(len)),
-            DataType::F32 => Self::F32(uninit_vec(len)),
-            DataType::F64 => Self::F64(uninit_vec(len)),
+            DataType::U8  => Self::U8(vec![0u8; len]),
+            DataType::I8  => Self::I8(vec![0i8; len]),
+            DataType::U16 => Self::U16(vec![0u16; len]),
+            DataType::I16 => Self::I16(vec![0i16; len]),
+            DataType::U32 => Self::U32(vec![0u32; len]),
+            DataType::I32 => Self::I32(vec![0i32; len]),
+            DataType::U64 => Self::U64(vec![0u64; len]),
+            DataType::I64 => Self::I64(vec![0i64; len]),
+            DataType::F32 => Self::F32(vec![0.0f32; len]),
+            DataType::F64 => Self::F64(vec![0.0f64; len]),
         }
     }
 
@@ -1033,13 +1025,30 @@ impl Raster {
     /// Returns [`RasterError::InvalidDimensions`] if `data.len() != cols * rows * bands`.
     pub fn from_data(cfg: RasterConfig, data: Vec<f64>) -> Result<Self> {
         let bands = cfg.bands.max(1);
-        if data.len() != cfg.cols * cfg.rows * bands {
+        let expected = cfg
+            .cols
+            .checked_mul(cfg.rows)
+            .and_then(|v| v.checked_mul(bands))
+            .ok_or(RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows })?;
+        if data.len() != expected {
             return Err(RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows });
         }
-        let dt = cfg.data_type;
-        let mut r = Self::new(cfg);
-        r.data = RasterData::from_f64_vec(dt, data);
-        Ok(r)
+        let cell_size_y = cfg.cell_size_y.map(|v| v.abs()).unwrap_or(cfg.cell_size);
+        let typed = RasterData::from_f64_vec(cfg.data_type, data);
+        Ok(Self {
+            cols: cfg.cols,
+            rows: cfg.rows,
+            bands,
+            x_min: cfg.x_min,
+            y_min: cfg.y_min,
+            cell_size_x: cfg.cell_size,
+            cell_size_y,
+            nodata: cfg.nodata,
+            data_type: cfg.data_type,
+            crs: cfg.crs,
+            metadata: cfg.metadata,
+            data: typed,
+        })
     }
 
     /// Create a raster from a typed data buffer.
@@ -1049,7 +1058,12 @@ impl Raster {
     /// Returns [`RasterError::Other`] if `cfg.data_type != data.data_type()`.
     pub fn from_data_native(cfg: RasterConfig, data: RasterData) -> Result<Self> {
         let bands = cfg.bands.max(1);
-        if data.len() != cfg.cols * cfg.rows * bands {
+        let expected = cfg
+            .cols
+            .checked_mul(cfg.rows)
+            .and_then(|v| v.checked_mul(bands))
+            .ok_or(RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows })?;
+        if data.len() != expected {
             return Err(RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows });
         }
         if cfg.data_type != data.data_type() {
@@ -1059,9 +1073,21 @@ impl Raster {
                 data.data_type()
             )));
         }
-        let mut r = Self::new(cfg);
-        r.data = data;
-        Ok(r)
+        let cell_size_y = cfg.cell_size_y.map(|v| v.abs()).unwrap_or(cfg.cell_size);
+        Ok(Self {
+            cols: cfg.cols,
+            rows: cfg.rows,
+            bands,
+            x_min: cfg.x_min,
+            y_min: cfg.y_min,
+            cell_size_x: cfg.cell_size,
+            cell_size_y,
+            nodata: cfg.nodata,
+            data_type: cfg.data_type,
+            crs: cfg.crs,
+            metadata: cfg.metadata,
+            data,
+        })
     }
 
     /// Create a new raster that reuses spatial metadata and layout from `template`.

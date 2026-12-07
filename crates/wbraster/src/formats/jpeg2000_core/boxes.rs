@@ -135,7 +135,22 @@ impl<R: Read + Seek> BoxReader<R> {
             n => (8, (n as u64) - 8),
         };
 
-        let mut data = vec![0u8; payload_len as usize];
+        let remaining = self.file_len.saturating_sub(file_offset.saturating_add(header_size));
+        if payload_len > remaining {
+            return Err(Jp2Error::InvalidBox {
+                box_type: String::from_utf8_lossy(&box_type).into_owned(),
+                message: format!(
+                    "box payload length {} exceeds remaining file size {}",
+                    payload_len, remaining
+                ),
+            });
+        }
+        let alloc_len = usize::try_from(payload_len).map_err(|_| Jp2Error::InvalidBox {
+            box_type: String::from_utf8_lossy(&box_type).into_owned(),
+            message: format!("box payload length {} exceeds addressable memory", payload_len),
+        })?;
+
+        let mut data = vec![0u8; alloc_len];
         self.inner.read_exact(&mut data).map_err(Jp2Error::Io)?;
 
         Ok(Some(RawBox { box_type, file_offset, data }))

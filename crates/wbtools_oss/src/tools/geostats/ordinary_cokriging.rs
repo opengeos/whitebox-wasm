@@ -170,12 +170,9 @@ impl Tool for OrdinaryCoKrigingTool {
                 let mut aux_vals = Vec::new();
 
                 for &(x, y) in &primary_coords {
-                    let col = ((x - aux_raster.x_min) / aux_raster.cell_size_x).floor() as isize;
-                    let row = ((aux_raster.y_min - y) / (-aux_raster.cell_size_y)).floor() as isize;
-
-                    if col >= 0 && col < aux_raster.cols as isize && row >= 0 && row < aux_raster.rows as isize {
+                    if let Some((row, col)) = aux_raster.world_to_pixel(x, y) {
                         let val = aux_raster.get(0, row, col);
-                        if val != aux_raster.nodata {
+                        if !aux_raster.is_nodata(val) {
                             aux_vals.push(val);
                         } else {
                             aux_vals.push(f64::NAN);
@@ -274,8 +271,8 @@ impl Tool for OrdinaryCoKrigingTool {
 
         for row in 0..template.rows {
             for col in 0..template.cols {
-                let x = template.x_min + (col as f64 + 0.5) * template.cell_size_x;
-                let y = template.y_min + (row as f64 + 0.5) * (-template.cell_size_y);
+                let x = template.col_center_x(col as isize);
+                let y = template.row_center_y(row as isize);
 
                 match cokriging.predict((x, y), neighborhood_size) {
                     Ok(pred) => {

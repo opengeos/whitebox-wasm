@@ -12,7 +12,7 @@ use crate::io_utils::{format_float, with_extension};
 use crate::raster::{DataType, Raster, RasterConfig};
 use crate::crs_info::CrsInfo;
 
-const SURFER_NODATA_ASCII: f64 = 1.71041e38;
+const SURFER_NODATA_ASCII: f64 = 1.70141e38;
 const SURFER_NODATA_BINARY: f64 = 1.70141e38;
 
 /// Read a Surfer GRD raster from `path`.

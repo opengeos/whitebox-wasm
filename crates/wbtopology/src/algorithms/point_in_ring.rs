@@ -60,10 +60,10 @@ pub fn classify_point_in_ring_eps(p: Coord, ring: &[Coord], eps: f64) -> PointIn
             return PointInRing::Boundary;
         }
 
-        let y_cross = (a.y > p.y + eps) != (b.y > p.y + eps);
+        let y_cross = (a.y > p.y) != (b.y > p.y);
         if y_cross {
             let x_int = (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x;
-            if x_int > p.x - eps {
+            if x_int > p.x {
                 inside = !inside;
             }
         }
@@ -73,5 +73,25 @@ pub fn classify_point_in_ring_eps(p: Coord, ring: &[Coord], eps: f64) -> PointIn
         PointInRing::Inside
     } else {
         PointInRing::Outside
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exterior_point_outside_eps_is_not_classified_inside() {
+        let ring = [
+            Coord::xy(0.0, 0.05),
+            Coord::xy(10.0, 1.0),
+            Coord::xy(0.0, 10.0),
+            Coord::xy(0.0, 0.05),
+        ];
+        // Distance to ring is > 0.4 > 4 * eps; previously misclassified as Inside.
+        assert_eq!(
+            classify_point_in_ring_eps(Coord::xy(-0.4, 0.0), &ring, 0.1),
+            PointInRing::Outside
+        );
     }
 }

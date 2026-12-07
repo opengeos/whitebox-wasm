@@ -20,6 +20,7 @@ use evalexpr::{Context, ContextWithMutableVariables, HashMapContext, Value as Ev
 use rand::{RngExt, SeedableRng};
 use rand::seq::IndexedRandom;
 use rayon::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::ThreadPoolBuilder;
 use serde_json::{json, Value};
 use wide::f64x4;
@@ -10668,13 +10669,19 @@ impl Tool for IndividualTreeSegmentationTool {
             }
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
         let modes = if threads > 0 {
             let pool = ThreadPoolBuilder::new()
-                .num_threads(threads)
+                .num_threads(threads.min(64))
                 .build()
                 .map_err(|e| ToolError::Execution(format!("failed building thread pool: {e}")))?;
             pool.install(compute_modes)
         } else {
+            compute_modes()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let modes = {
+            let _ = threads;
             compute_modes()
         };
 

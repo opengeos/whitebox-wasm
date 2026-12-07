@@ -106,20 +106,22 @@ pub fn morans_i_permutation(
 
     let sum_weights: f64 = weights.neighbors.iter().flatten().map(|(_, w)| w).sum();
 
-    // Generate random permutation indices
-    let rng = match seed {
-        Some(s) => rand::rngs::StdRng::seed_from_u64(s),
-        None => {
-            let r = rand::rngs::StdRng::from_entropy();
-            r
-        }
+    // Derive an independent per-simulation seed so parallel iterations produce
+    // distinct permutations instead of cloning the same RNG state.
+    let base_seed: u64 = match seed {
+        Some(s) => s,
+        None => rand::Rng::gen(&mut rand::rngs::StdRng::from_entropy()),
     };
 
     // Parallel permutation testing
     let permutation_distribution: Vec<f64> = (0..n_simulations)
         .into_par_iter()
-        .map(|_| {
-            let mut rng_local = rng.clone();
+        .map(|sim_idx| {
+            let iter_seed = base_seed
+                ^ (sim_idx as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut rng_local = rand::rngs::StdRng::seed_from_u64(iter_seed);
             let mut perm_indices: Vec<usize> = (0..values.len()).collect();
             perm_indices.shuffle(&mut rng_local);
 
@@ -390,16 +392,20 @@ pub fn getis_ord_gi_star_permutation(
         0.0
     };
 
-    // Parallel permutation testing
-    let rng = match seed {
-        Some(s) => rand::rngs::StdRng::seed_from_u64(s),
-        None => rand::rngs::StdRng::from_entropy(),
+    // Parallel permutation testing with distinct per-iteration seeds
+    let base_seed: u64 = match seed {
+        Some(s) => s,
+        None => rand::Rng::gen(&mut rand::rngs::StdRng::from_entropy()),
     };
 
     let permutation_distribution: Vec<f64> = (0..n_simulations)
         .into_par_iter()
-        .map(|_| {
-            let mut rng_local = rng.clone();
+        .map(|sim_idx| {
+            let iter_seed = base_seed
+                ^ (sim_idx as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut rng_local = rand::rngs::StdRng::seed_from_u64(iter_seed);
             let mut perm_values = values.to_vec();
             perm_values.shuffle(&mut rng_local);
 
@@ -536,9 +542,10 @@ mod tests {
 
     #[test]
     fn test_morans_i_permutation_positive_autocorrelation() {
-        // Create data with strong positive spatial autocorrelation
-        let values = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let weights = create_test_weights(5);
+        // Create data with strong positive spatial autocorrelation (8-node path
+        // so the true two-tailed permutation p-value is genuinely < 0.05).
+        let values = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let weights = create_test_weights(8);
 
         let result = morans_i_permutation(&values, &weights, 999, Some(42))
             .expect("Permutation test failed");
@@ -546,7 +553,7 @@ mod tests {
         // Observed should be positive (consecutive values are similar)
         assert!(result.observed_statistic > 0.0);
         // Two-tailed p-value should be small (significant)
-        assert!(result.p_value_two_tailed < 0.1, "Expected significance");
+        assert!(result.p_value_two_tailed < 0.1, "Expected significance, got p={}", result.p_value_two_tailed);
     }
 
     #[test]
@@ -639,5 +646,41 @@ mod tests {
             println!("✗ FAIL: Performance target exceeded");
             panic!("Performance regression: took {:.2}s", elapsed.as_secs_f64());
         }
+    }
+
+    #[test]
+    fn morans_i_permutation_produces_distinct_simulations() {
+        use crate::weights::SpatialWeightsDiagnostics;
+        let values = vec![1.0, 2.0, 10.0, 12.0, 3.0, 4.0, 20.0, 22.0];
+        let neighbors = vec![
+            vec![(1, 1.0)],
+            vec![(0, 1.0), (2, 1.0)],
+            vec![(1, 1.0), (3, 1.0)],
+            vec![(2, 1.0), (4, 1.0)],
+            vec![(3, 1.0), (5, 1.0)],
+            vec![(4, 1.0), (6, 1.0)],
+            vec![(5, 1.0), (7, 1.0)],
+            vec![(6, 1.0)],
+        ];
+        let weights = SpatialWeightsGraph {
+            neighbors,
+            diagnostics: SpatialWeightsDiagnostics {
+                n_features: values.len(),
+                n_islands: 0,
+                neighbor_count_min: 1,
+                neighbor_count_mean: 1.75,
+                neighbor_count_max: 2,
+                connected_component_count: 1,
+                row_standardized: false,
+                dropped_feature_count: 0,
+            },
+            warnings: vec![],
+        };
+        let res = morans_i_permutation(&values, &weights, 199, Some(7)).unwrap();
+        assert!(
+            res.variance > 0.0,
+            "all permutations were identical: variance = {}",
+            res.variance
+        );
     }
 }

@@ -348,7 +348,8 @@ impl Qcd {
     pub fn write<W: Write>(&self, w: &mut W) -> std::io::Result<()> {
         let is_noquant = self.sqcd & 0x1F == 0;
         let body_len = if is_noquant { self.step_sizes.len() } else { self.step_sizes.len() * 2 };
-        let len = (2 + body_len) as u16;
+        // ISO/IEC 15444-1 Table A.28: Lqcd = 2 (Lqcd) + 1 (Sqcd) + SPqcd bytes.
+        let len = (3 + body_len) as u16;
         w.write_all(&marker::QCD.to_be_bytes())?;
         w.write_all(&len.to_be_bytes())?;
         w.write_all(&[self.sqcd])?;

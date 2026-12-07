@@ -6,15 +6,12 @@
 //! file-oriented in the engine and not yet exposed here.
 use wasm_bindgen::prelude::*;
 use wbvector::Layer;
-
-fn jerr<E: std::fmt::Display>(ctx: &str) -> impl Fn(E) -> JsValue + '_ {
-    move |e| JsValue::from_str(&format!("{ctx}: {e}"))
-}
+use crate::{jerr, json_escape_str, json_f64};
 
 /// Parse a vector dataset (bytes + format name) into a `Layer`.
-fn read_layer(data: &[u8], format: &str) -> Result<Layer, JsValue> {
+fn read_layer_inner(data: &[u8], format: &str) -> Result<Layer, String> {
     let as_text = || std::str::from_utf8(data)
-        .map_err(|_| JsValue::from_str("text vector format requires valid UTF-8"));
+        .map_err(|_| "text vector format requires valid UTF-8".to_string());
     let layer = match format.to_lowercase().as_str() {
         "geojson" | "json" => wbvector::geojson::parse_str(as_text()?),
         "topojson" => wbvector::topojson::parse_str(as_text()?),
@@ -24,10 +21,14 @@ fn read_layer(data: &[u8], format: &str) -> Result<Layer, JsValue> {
         "flatgeobuf" | "fgb" => wbvector::flatgeobuf::from_bytes(data),
         "geopackage" | "gpkg" => wbvector::geopackage::from_bytes(data.to_vec()),
         "kmz" => wbvector::kmz::from_bytes(data),
-        other => return Err(JsValue::from_str(&format!(
-            "unsupported vector format '{other}' (try: geojson, topojson, gml, gpx, kml, flatgeobuf, geopackage, kmz)"))),
+        other => return Err(format!(
+            "unsupported vector format '{other}' (try: geojson, topojson, gml, gpx, kml, flatgeobuf, geopackage, kmz)")),
     };
-    layer.map_err(jerr("read"))
+    layer.map_err(|e| format!("read: {e}"))
+}
+
+fn read_layer(data: &[u8], format: &str) -> Result<Layer, JsValue> {
+    read_layer_inner(data, format).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Vector formats this build can read from memory (comma-separated).
@@ -64,28 +65,35 @@ pub fn vector_to_geojson_reproject(
     Ok(wbvector::geojson::to_string(&rep))
 }
 
-/// Read a vector dataset and return metadata as JSON:
-/// `{"ok":true,"name","features","geometry","epsg"|null,"fields":[...],
-///   "bbox":[min_x,min_y,max_x,max_y]|null}`.
-#[wasm_bindgen]
-pub fn vector_info(data: &[u8], format: &str) -> Result<String, JsValue> {
-    let mut layer = read_layer(data, format)?;
+pub(crate) fn vector_info_inner(data: &[u8], format: &str) -> Result<String, String> {
+    let mut layer = read_layer_inner(data, format)?;
     let count = layer.features.len();
     let geom = layer.geom_type
         .map(|g| format!("\"{g:?}\""))
         .unwrap_or_else(|| "null".into());
     let epsg = layer.crs_epsg().map(|e| e.to_string()).unwrap_or_else(|| "null".into());
     let fields: Vec<String> = layer.schema.fields().iter()
-        .map(|f| format!("{{\"name\":\"{}\",\"type\":\"{:?}\"}}", f.name, f.field_type))
+        .map(|f| format!("{{\"name\":{},\"type\":\"{:?}\"}}", json_escape_str(&f.name), f.field_type))
         .collect();
-    let name = layer.name.replace('"', "'");
+    let name = json_escape_str(&layer.name);
     let bbox = match layer.bbox() {
-        Some(b) => format!("[{},{},{},{}]", b.min_x, b.min_y, b.max_x, b.max_y),
+        Some(b) => format!(
+            "[{},{},{},{}]",
+            json_f64(b.min_x), json_f64(b.min_y), json_f64(b.max_x), json_f64(b.max_y)
+        ),
         None => "null".into(),
     };
     Ok(format!(
-        "{{\"ok\":true,\"name\":\"{name}\",\"features\":{count},\"geometry\":{geom},\"epsg\":{epsg},\
+        "{{\"ok\":true,\"name\":{name},\"features\":{count},\"geometry\":{geom},\"epsg\":{epsg},\
 \"fields\":[{}],\"bbox\":{bbox}}}",
         fields.join(",")
     ))
+}
+
+/// Read a vector dataset and return metadata as JSON:
+/// `{"ok":true,"name","features","geometry","epsg"|null,"fields":[...],
+///   "bbox":[min_x,min_y,max_x,max_y]|null}`.
+#[wasm_bindgen]
+pub fn vector_info(data: &[u8], format: &str) -> Result<String, JsValue> {
+    vector_info_inner(data, format).map_err(|e| JsValue::from_str(&e))
 }

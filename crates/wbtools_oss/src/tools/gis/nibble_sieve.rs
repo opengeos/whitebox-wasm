@@ -374,7 +374,7 @@ impl Tool for SieveTool {
         nibble_args.insert("input".to_string(), json!(input_path));
         nibble_args.insert("mask".to_string(), json!(mask_mem));
         nibble_args.insert("use_nodata".to_string(), json!(false));
-        nibble_args.insert("nibble_nodata".to_string(), json!(true));
+        nibble_args.insert("nibble_nodata".to_string(), json!(false));
         let nibble_result = NibbleTool.run(&nibble_args, ctx)?;
         let nibble_path = get_path(&nibble_result)?;
 
@@ -394,5 +394,109 @@ impl Tool for SieveTool {
         }
 
         write_or_store(sieved, output_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbcore::{AllowAllCapabilities, RecordingProgressSink};
+    use wbraster::{CrsInfo, DataType, RasterConfig};
+
+    fn make_raster(rows: usize, cols: usize, vals: &[f64], nodata: f64) -> String {
+        let mut r = Raster::new(RasterConfig {
+            cols,
+            rows,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata,
+            data_type: DataType::F64,
+            crs: CrsInfo::default(),
+            metadata: Vec::new(),
+        });
+        for (i, &v) in vals.iter().enumerate() {
+            r.data.set_f64(i, v);
+        }
+        put_raster(r)
+    }
+
+    #[test]
+    fn nibble_nodata_polarity_true_vs_false() {
+        let nd = -9999.0;
+        // 1x3 input: [class 5, nodata, class 9]; mask: [1, 0, 1] (center cell is mask-off & nodata)
+        let inp = make_raster(1, 3, &[5.0, nd, 9.0], nd);
+        let msk = make_raster(1, 3, &[1.0, 0.0, 1.0], nd);
+        let progress = RecordingProgressSink::new();
+        let caps = AllowAllCapabilities;
+        let ctx = ToolContext { progress: &progress, capabilities: &caps };
+
+        // nibble_nodata = true -> center cell (mask-off nodata) is filled with nearest foreground class
+        let mut args_true = ToolArgs::new();
+        args_true.insert("input".into(), json!(inp));
+        args_true.insert("mask".into(), json!(msk));
+        args_true.insert("nibble_nodata".into(), json!(true));
+        let res_true = NibbleTool.run(&args_true, &ctx).unwrap();
+        let out_true_path = get_path(&res_true).unwrap();
+        let out_true = load_raster(&out_true_path, "out_true").unwrap();
+        assert!(!out_true.is_nodata(out_true.data.get_f64(1)));
+        let _ = memory_store::remove_raster_by_path(&out_true_path);
+
+        // nibble_nodata = false -> center cell (mask-off nodata) remains nodata
+        let mut args_false = ToolArgs::new();
+        args_false.insert("input".into(), json!(inp));
+        args_false.insert("mask".into(), json!(msk));
+        args_false.insert("nibble_nodata".into(), json!(false));
+        let res_false = NibbleTool.run(&args_false, &ctx).unwrap();
+        let out_false_path = get_path(&res_false).unwrap();
+        let out_false = load_raster(&out_false_path, "out_false").unwrap();
+        assert!(out_false.is_nodata(out_false.data.get_f64(1)));
+        let _ = memory_store::remove_raster_by_path(&out_false_path);
+
+        let _ = memory_store::remove_raster_by_path(&inp);
+        let _ = memory_store::remove_raster_by_path(&msk);
+    }
+
+    #[test]
+    fn nibble_rejects_mismatched_mask_dimensions() {
+        let nd = -9999.0;
+        let inp = make_raster(2, 2, &[1.0; 4], nd);
+        let msk = make_raster(1, 2, &[1.0; 2], nd);
+        let progress = RecordingProgressSink::new();
+        let caps = AllowAllCapabilities;
+        let ctx = ToolContext { progress: &progress, capabilities: &caps };
+        let mut args = ToolArgs::new();
+        args.insert("input".into(), json!(inp));
+        args.insert("mask".into(), json!(msk));
+        assert!(NibbleTool.run(&args, &ctx).is_err());
+        let _ = memory_store::remove_raster_by_path(&inp);
+        let _ = memory_store::remove_raster_by_path(&msk);
+    }
+
+    #[test]
+    fn sieve_replaces_small_patch_and_preserves_original_nodata() {
+        let nd = -9999.0;
+        // 3x3 raster: large class-1 patch, 1-cell class-2 patch at (1,1), original nodata at (2,2).
+        let vals = [
+            1.0, 1.0, 1.0,
+            1.0, 2.0, 1.0,
+            1.0, 1.0, nd,
+        ];
+        let inp = make_raster(3, 3, &vals, nd);
+        let progress = RecordingProgressSink::new();
+        let caps = AllowAllCapabilities;
+        let ctx = ToolContext { progress: &progress, capabilities: &caps };
+        let mut args = ToolArgs::new();
+        args.insert("input".into(), json!(inp));
+        args.insert("threshold".into(), json!(2.0));
+        let res = SieveTool.run(&args, &ctx).unwrap();
+        let out_path = get_path(&res).unwrap();
+        let out = load_raster(&out_path, "sieved").unwrap();
+        assert_eq!(out.data.get_f64(4), 1.0, "1-cell patch should be absorbed into class 1");
+        assert!(out.is_nodata(out.data.get_f64(8)), "original nodata cell must remain nodata");
+        let _ = memory_store::remove_raster_by_path(&out_path);
+        let _ = memory_store::remove_raster_by_path(&inp);
     }
 }

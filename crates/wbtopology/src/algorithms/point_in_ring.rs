@@ -45,7 +45,11 @@ pub fn classify_point_in_ring(p: Coord, ring: &[Coord]) -> PointInRing {
     }
 }
 
-/// Ray-casting point-in-ring classification with caller-provided epsilon.
+/// Ray-casting point-in-ring classification with caller-provided boundary epsilon.
+///
+/// `eps` controls the tolerance for [`PointInRing::Boundary`] classification via
+/// [`point_on_segment_eps`]; the ray-casting parity test for non-boundary points
+/// uses exact coordinate comparisons.
 pub fn classify_point_in_ring_eps(p: Coord, ring: &[Coord], eps: f64) -> PointInRing {
     if ring.len() < 4 {
         return PointInRing::Outside;
@@ -92,6 +96,16 @@ mod tests {
         assert_eq!(
             classify_point_in_ring_eps(Coord::xy(-0.4, 0.0), &ring, 0.1),
             PointInRing::Outside
+        );
+        // Point within eps of an edge is still classified as Boundary.
+        assert_eq!(
+            classify_point_in_ring_eps(Coord::xy(-0.05, 5.0), &ring, 0.1),
+            PointInRing::Boundary
+        );
+        // Interior point well inside the ring.
+        assert_eq!(
+            classify_point_in_ring_eps(Coord::xy(2.0, 2.0), &ring, 0.1),
+            PointInRing::Inside
         );
     }
 }

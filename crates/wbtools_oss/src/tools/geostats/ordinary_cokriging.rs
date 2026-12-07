@@ -170,7 +170,7 @@ impl Tool for OrdinaryCoKrigingTool {
                 let mut aux_vals = Vec::new();
 
                 for &(x, y) in &primary_coords {
-                    if let Some((row, col)) = aux_raster.world_to_pixel(x, y) {
+                    if let Some((col, row)) = aux_raster.world_to_pixel(x, y) {
                         let val = aux_raster.get(0, row, col);
                         if !aux_raster.is_nodata(val) {
                             aux_vals.push(val);
@@ -353,5 +353,38 @@ mod tests {
         let manifest = tool.manifest();
         assert_eq!(manifest.id, "ordinary_cokriging");
         assert!(!manifest.params.is_empty());
+    }
+
+    #[test]
+    fn test_world_to_pixel_non_square_aux_sampling() {
+        use wbraster::{CrsInfo, DataType, RasterConfig};
+        // Non-square raster: 2 rows x 6 cols (x in [0, 60), y in [0, 20), cell_size = 10).
+        // Row 0 is north (y in [10, 20)), row 1 is south (y in [0, 10)).
+        let mut aux = Raster::new(RasterConfig {
+            cols: 6,
+            rows: 2,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 10.0,
+            cell_size_y: Some(10.0),
+            nodata: -9999.0,
+            data_type: DataType::F64,
+            crs: CrsInfo::default(),
+            metadata: Vec::new(),
+        });
+        for r in 0..2isize {
+            for c in 0..6isize {
+                aux.set(0, r, c, (r * 100 + c) as f64).unwrap();
+            }
+        }
+        // Sample in col 5, row 0 -> world (55, 15). Swapping (col, row) would index row 5 (out of bounds / wrong).
+        let (col, row) = aux.world_to_pixel(55.0, 15.0).expect("point inside extent");
+        assert_eq!((col, row), (5, 0));
+        assert_eq!(aux.get(0, row, col), 5.0);
+        // Sample in col 4, row 1 -> world (45, 5).
+        let (col2, row2) = aux.world_to_pixel(45.0, 5.0).expect("point inside extent");
+        assert_eq!((col2, row2), (4, 1));
+        assert_eq!(aux.get(0, row2, col2), 104.0);
     }
 }

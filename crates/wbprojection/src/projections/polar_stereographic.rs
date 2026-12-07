@@ -62,9 +62,10 @@ impl PolarStereographicProj {
                 let m_ts = m_factor(e, phi_ts);
                 let t_ts = t_north(e, phi_ts); // t_north(|lat|) == t_south(-|lat|)
                 if t_ts.abs() < 1e-15 {
-                    // Standard parallel at the pole reduces to Variant A.
+                    // Limit of a * m_ts / t_ts as |lat_ts| -> 90 deg is 2 * a / C
+                    // (scale = 1.0 at the pole, matching Variant B continuity).
                     let c = ((1.0 + e).powf(1.0 + e) * (1.0 - e).powf(1.0 - e)).sqrt();
-                    2.0 * a * p.scale / c
+                    2.0 * a / c
                 } else {
                     a * m_ts / t_ts
                 }

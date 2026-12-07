@@ -2337,7 +2337,7 @@ fn albers_sphere_and_single_parallel_roundtrip() {
 
 #[test]
 fn polar_stereographic_at_pole_standard_parallel_does_not_collapse() {
-    let crs = Crs::new(
+    let crs_pole = Crs::new(
         "Polar Stereo 90",
         Datum::WGS84,
         ProjectionParams::new(ProjectionKind::PolarStereographic {
@@ -2347,9 +2347,22 @@ fn polar_stereographic_at_pole_standard_parallel_does_not_collapse() {
         .with_scale(0.994),
     )
     .unwrap();
-    let (x, y) = crs.forward(15.0, 80.0).unwrap();
+    let crs_near = Crs::new(
+        "Polar Stereo 89.9999",
+        Datum::WGS84,
+        ProjectionParams::new(ProjectionKind::PolarStereographic {
+            north: true,
+            lat_ts: Some(89.9999),
+        })
+        .with_scale(0.994),
+    )
+    .unwrap();
+    let (x, y) = crs_pole.forward(15.0, 80.0).unwrap();
+    let (xn, yn) = crs_near.forward(15.0, 80.0).unwrap();
     assert!(x.hypot(y) > 100_000.0, "expected non-collapsed coordinates, got ({x}, {y})");
-    let (lon, lat) = crs.inverse(x, y).unwrap();
+    // Variant B limit at lat_ts = 90 must be continuous with lat_ts -> 90 (independent of scale).
+    assert!((x - xn).abs() < 1.0 && (y - yn).abs() < 1.0, "pole=({x},{y}) near=({xn},{yn})");
+    let (lon, lat) = crs_pole.inverse(x, y).unwrap();
     assert!((lon - 15.0).abs() < 1e-6, "lon={lon}");
     assert!((lat - 80.0).abs() < 1e-6, "lat={lat}");
 }

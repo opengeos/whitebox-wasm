@@ -1009,15 +1009,14 @@ impl Datum {
         transform: DatumTransform::None,
     };
 
-    /// NAD 83 – North American Datum 1983 (NAD83 to WGS84/ITRF96 in coordinate
-    /// frame convention, rotations in arc-seconds).
+    /// NAD 83 – North American Datum 1983.
     pub const NAD83: Datum = Datum {
         name: "NAD 83",
         ellipsoid: Ellipsoid::GRS80,
         transform: DatumTransform::Helmert7(HelmertParams {
-            tx: -0.9956, ty: 1.9013, tz: 0.5215,
-            rx: -0.025915, ry: -0.009426, rz: -0.011599,
-            ds: 0.00062,
+            tx: 0.9956, ty: -1.9013, tz: -0.5215,
+            rx: 0.025915, ry: 0.009426, rz: 0.011599,
+            ds: -0.00062,
         }),
     };
 

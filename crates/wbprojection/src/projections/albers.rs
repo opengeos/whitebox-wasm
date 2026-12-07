@@ -59,7 +59,14 @@ impl AlbersProj {
             });
         }
         let c = m1 * m1 + n * a1;
-        let rho0 = a * (c - n * a0).max(0.0).sqrt() / n;
+        let rad = c - n * a0;
+        if rad < -1e-12 {
+            return Err(ProjectionError::InvalidParameter {
+                param: "lat0".into(),
+                reason: "Albers parameters yield negative radicand for rho0".into(),
+            });
+        }
+        let rho0 = a * rad.max(0.0).sqrt() / n;
 
         Ok(AlbersProj {
             lon0: to_radians(p.lon0),

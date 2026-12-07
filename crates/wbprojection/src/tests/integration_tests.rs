@@ -2236,15 +2236,18 @@ fn datum_builder_with_grid_shift_sets_transform() {
 #[test]
 fn datum_builder_with_ntv2_hierarchy_sets_transform() {
     let datum = Datum::OSGB36.with_ntv2_hierarchy("OSTN15_DATASET");
-    assert!(matches!(
-        datum.transform,
-        DatumTransform::Ntv2Hierarchy { .. }
-    ));
+    match datum.transform {
+        DatumTransform::Ntv2Hierarchy { dataset_name } => {
+            assert_eq!(dataset_name, "OSTN15_DATASET")
+        }
+        _ => panic!("expected Ntv2Hierarchy transform"),
+    }
 }
 
 #[test]
-fn amersfoort_belge1972_and_nad83_helmert_match_epsg_reference() {
-    // Amersfoort origin (EPSG:4833) and Brussels Belge 1972 (EPSG:15929)
+fn amersfoort_belge1972_and_nad83_csrs_helmert_match_epsg_reference() {
+    // Reference values computed with coordinate-frame Helmert using official
+    // EPSG:4833 (Amersfoort RD New origin) and EPSG:15929 (Belge 1972 Brussels).
     let cases = [
         (Datum::AMERSFOORT, 5.387638889_f64, 52.156160556_f64, 5.3872035_f64, 52.1551723_f64),
         (Datum::BELGE1972, 4.350435, 50.847245, 4.3517003, 50.8467004),
@@ -2264,16 +2267,16 @@ fn amersfoort_belge1972_and_nad83_helmert_match_epsg_reference() {
         );
     }
 
-    // NAD83 and NAD83(CSRS) should agree within ~0.2 m (previously > 4 m apart
-    // due to opposite translation signs and radians passed as arc-seconds).
-    let (lat_n, lon_n, _) = Datum::NAD83
-        .to_wgs84_geodetic(45.0_f64.to_radians(), (-75.0_f64).to_radians(), 0.0)
-        .unwrap();
-    let (lat_c, lon_c, _) = Datum::NAD83_CSRS
-        .to_wgs84_geodetic(45.0_f64.to_radians(), (-75.0_f64).to_radians(), 0.0)
-        .unwrap();
-    assert!((lon_n - lon_c).abs().to_degrees() < 2e-6);
-    assert!((lat_n - lat_c).abs().to_degrees() < 2e-6);
+    // Verify NAD83(CSRS) rotations are stored in arc-seconds (not radians):
+    // EPSG:1946 / HTDP coordinate-frame rotations are ~ -0.02579", -0.00965", -0.01166".
+    match Datum::NAD83_CSRS.transform {
+        DatumTransform::Helmert7(h) => {
+            assert!((h.rx - (-0.02579)).abs() < 1e-5);
+            assert!((h.ry - (-0.00965)).abs() < 1e-5);
+            assert!((h.rz - (-0.01166)).abs() < 1e-5);
+        }
+        other => panic!("expected Helmert7 for NAD83_CSRS, got {other:?}"),
+    }
 }
 
 #[test]

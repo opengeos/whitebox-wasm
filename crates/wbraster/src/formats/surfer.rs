@@ -314,7 +314,7 @@ fn write_dsaa<W: Write>(w: &mut W, raster: &Raster) -> Result<()> {
             }
             first = false;
             if raster.is_nodata(v) {
-                write!(w, "1.71041e38")?;
+                write!(w, "1.70141e38")?;
             } else {
                 write!(w, "{}", format_float(v, 6))?;
             }
@@ -441,7 +441,7 @@ DSAA
 0 3
 1 12
 9 10 11 12
-5 6 1.71041e38 8
+5 6 1.70141e38 8
 1 2 3 4
 ";
 

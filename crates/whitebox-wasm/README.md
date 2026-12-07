@@ -163,11 +163,12 @@ the directory, `from_windows` throws `need more header bytes at offset N`; start
 the tail earlier and retry.
 
 Use a higher `level` (overview) for zoomed-out views. See
-[`examples/cog-stream.mjs`](../../examples/cog-stream.mjs) for a full window read
-that fetches only the tiles it needs (about 13% of a 5.7 MiB file for a 256x256
-window). Requires a tiled COG on a server that supports HTTP range requests.
+[`examples/cog-stream.mjs`](https://github.com/opengeos/whitebox-wasm/blob/main/examples/cog-stream.mjs)
+for a full window read that fetches only the tiles it needs (about 13% of a 5.7 MiB
+file for a 256x256 window). Requires a tiled COG on a server that supports HTTP range requests.
 
-JSON-returning functions report failures as `{"ok":false,"error":"..."}`; class methods throw on error.
+Error handling: `geotiff_info`, `geotiff_stats`, and `GeoTiffReader::stats_json` return
+`{"ok":false,"error":"..."}` on failure; all other functions and class methods throw.
 
 ## Vector
 
@@ -233,7 +234,7 @@ const hull = await runTool("minimum_convex_hull", {
 - `runTool(id, { args, input })` -> `{ exitCode, stdout, files }` (`files` = outputs the tool wrote)
 - `initTools(source?)` -> compile the runner; in Node pass the wasm bytes (browsers/bundlers omit it)
 
-Needs the `@bjorn3/browser_wasi_shim` peer (declared as a dependency). The
+Depends on `@bjorn3/browser_wasi_shim` (declared in `dependencies`). The
 `whitebox-cli.wasm` (~5 MB gzipped) is only fetched the first time you call a
 tool, so the rest of the library stays lightweight.
 
@@ -247,7 +248,7 @@ decoded in-browser). For such data, read metadata only or process server-side.
 ## Links
 
 - Source, live demo, and issues: https://github.com/opengeos/whitebox-wasm
-- Live browser demo: https://opengeos.org/whitebox-wasm/
+- Live browser demo: https://opengeos.github.io/whitebox-wasm/
 
 ## License
 

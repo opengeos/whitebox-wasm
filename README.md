@@ -75,7 +75,7 @@ Runnable Node examples: [`examples/node-demo.mjs`](examples/node-demo.mjs) and
 
 ## API
 
-**Convenience:** `geotiff_info(bytes)` (header-only JSON, works on multi-GB files),
+**GeoTIFF convenience:** `geotiff_info(bytes)` (header-only JSON, works on multi-GB files),
 `geotiff_stats(bytes)` (band-0 stats JSON), `geotiff_read_band_f64(bytes, band)`
 (`Float64Array`), `version()`.
 
@@ -92,7 +92,21 @@ and native typed reads `read_band_u8|i8|u16|i16|u32|i32|f32`.
 `set_bigtiff`, `set_overview_levels`, then `write_u8|write_f32|write_f64(data)`
 -> `Uint8Array` (tiled COG with overviews and GDAL ghost metadata).
 
-JSON functions report errors as `{"ok":false,"error":"..."}`; class methods throw.
+**Vector:** `vector_formats()`, `vector_info(bytes, format)`,
+`vector_to_geojson(bytes, format)`,
+`vector_to_geojson_reproject(bytes, format, dst_epsg, src_epsg)`.
+
+**LiDAR:** `lidar_formats()`, `lidar_info(bytes, format)` (header-only for LAS/LAZ),
+`lidar_read_xyz(bytes, format)`, `lidar_read_classification(bytes, format)`,
+`lidar_read_intensity(bytes, format)`.
+
+**Analysis:** `convex_hull(points_xy)`, `morans_i(points_xy, values, distance_threshold)`.
+
+**Tools (`whitebox-wasm/tools`):** `listTools()`, `runTool(tool, { args, input })`,
+`initTools(source?)`.
+
+Error handling: `geotiff_info`, `geotiff_stats`, and `GeoTiffReader::stats_json`
+return `{"ok":false,"error":"..."}` on failure; all other functions and class methods throw.
 
 ### Reading from an HTTP URL
 
@@ -125,7 +139,8 @@ for (const t of tiles) {
 
 See [`examples/cog-stream.mjs`](examples/cog-stream.mjs) - a 256x256 window read
 that fetches ~13% of a 5.7 MiB file. `CogStream` API: `num_levels`, `epsg`,
-`nodata`, `geo_transform()`, `levels_json()`, `tiles_for_window(level,x,y,w,h)`,
+`nodata`, `geo_transform()`, `bounding_box()`, `center()`, `center_lonlat()`,
+`bounds_lonlat()`, `levels_json()`, `tiles_for_window(level,x,y,w,h)`,
 `tile_range(level,col,row)`, `decode_tile_f64(level, bytes)`.
 
 A **plain** GeoTIFF (what GDAL writes unless you ask for a COG) keeps its
@@ -227,9 +242,11 @@ is best made **upstream** in the `kdtree` crate and
 
 See [MAINTAINING.md](MAINTAINING.md) for the full WASM fix set and how to re-sync vendored crates from upstream.
 
-These crates (`wbcore`, `wbraster`, `wbtools_oss`, `whitebox-cli`, `kdtree-wasm`)
-are a **separate WASI artifact** and are not part of the browser npm package -
-the npm `.wasm` does not include them.
+The WASI crates (`wbcore`, `wbraster`, `wbtools_oss`, `whitebox-cli`, `kdtree-wasm`)
+compile into a **separate WASI binary** (`whitebox-cli.wasm`) and are not linked into
+the browser library `whitebox_wasm_bg.wasm`. The published npm package bundles both
+artifacts and exposes the 733 tools via the `whitebox-wasm/tools` subpath (`runTool`,
+`listTools`, `initTools`), fetching `whitebox-cli.wasm` only when a tool is invoked.
 
 ## Releasing
 
@@ -251,7 +268,8 @@ project.
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
-option. Includes the vendored `wbgeotiff` and `wbprojection` crates (© John
-Lindsay, Whitebox Geospatial Inc.) from
+option. Includes the vendored `wbgeotiff`, `wbprojection`, `wbhdf`, `wbvector`,
+`wblidar`, `wbtopology`, `wbspatialstats`, `wbcore`, `wbraster`, and `wbtools_oss`
+crates (© John Lindsay, Whitebox Geospatial Inc.) from
 [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen), used under
 the same dual license.

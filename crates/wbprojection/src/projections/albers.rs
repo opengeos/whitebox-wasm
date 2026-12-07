@@ -16,8 +16,11 @@ pub(super) struct AlbersProj {
 }
 
 fn alpha(e2: f64, lat: f64) -> f64 {
-    let e = e2.sqrt();
     let sin_lat = lat.sin();
+    let e = e2.sqrt();
+    if e < 1e-12 {
+        return 2.0 * sin_lat;
+    }
     let esin = e * sin_lat;
     (1.0 - e2) * (
         sin_lat / (1.0 - e2 * sin_lat * sin_lat)
@@ -44,9 +47,19 @@ impl AlbersProj {
         let a2 = alpha(e2, lat2);
         let a0 = alpha(e2, lat0);
 
-        let n = (m1 * m1 - m2 * m2) / (a2 - a1);
+        let n = if (lat1 - lat2).abs() < 1e-10 {
+            lat1.sin()
+        } else {
+            (m1 * m1 - m2 * m2) / (a2 - a1)
+        };
+        if !n.is_finite() || n.abs() < 1e-12 {
+            return Err(ProjectionError::InvalidParameter {
+                param: "standard_parallels".into(),
+                reason: "Albers standard parallels produce degenerate cone constant n == 0".into(),
+            });
+        }
         let c = m1 * m1 + n * a1;
-        let rho0 = a * (c - n * a0).sqrt() / n;
+        let rho0 = a * (c - n * a0).max(0.0).sqrt() / n;
 
         Ok(AlbersProj {
             lon0: to_radians(p.lon0),
@@ -102,6 +115,7 @@ impl ProjectionImpl for AlbersProj {
                 let sin_phi = phi.sin();
                 let cos_phi = phi.cos();
                 if cos_phi.abs() < 1e-15 {
+                    converged = true;
                     break;
                 }
                 let esin = e * sin_phi;

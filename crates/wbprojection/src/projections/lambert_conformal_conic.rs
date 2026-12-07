@@ -90,7 +90,8 @@ impl ProjectionImpl for LccProj {
         let y = self.rho0 - (y - self.fn_);
 
         let rho = (x * x + y * y).sqrt() * self.n.signum();
-        let theta = x.atan2(y);
+        let (x_adj, y_adj) = if self.n < 0.0 { (-x, -y) } else { (x, y) };
+        let theta = x_adj.atan2(y_adj);
 
         let t = (rho / (self.a * self.f)).powf(1.0 / self.n);
 

@@ -62,8 +62,9 @@ impl PolarStereographicProj {
                 let m_ts = m_factor(e, phi_ts);
                 let t_ts = t_north(e, phi_ts); // t_north(|lat|) == t_south(-|lat|)
                 if t_ts.abs() < 1e-15 {
-                    // Standard parallel at pole — degenerate; default to zero scale
-                    0.0
+                    // Standard parallel at the pole reduces to Variant A.
+                    let c = ((1.0 + e).powf(1.0 + e) * (1.0 - e).powf(1.0 - e)).sqrt();
+                    2.0 * a * p.scale / c
                 } else {
                     a * m_ts / t_ts
                 }

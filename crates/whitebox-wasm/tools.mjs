@@ -10,7 +10,7 @@
 //     input: { "dem.tif": demBytes },   // Uint8Array, placed under /work
 //   });
 //   const slopeCog = files["slope.tif"];  // Uint8Array
-import { WASI, File, OpenFile, ConsoleStdout, PreopenDirectory } from "@bjorn3/browser_wasi_shim";
+import { WASI, WASIProcExit, File, OpenFile, ConsoleStdout, PreopenDirectory } from "@bjorn3/browser_wasi_shim";
 
 let _module = null;
 let _modulePromise = null;
@@ -77,8 +77,7 @@ async function exec(argv, inputFiles) {
   let exitCode = 0;
   try { exitCode = wasi.start(inst); }
   catch (e) {
-    const isDomErr = typeof DOMException !== "undefined" && e instanceof DOMException;
-    if (e && typeof e === "object" && !(e instanceof Error) && !isDomErr && Number.isInteger(e.code)) {
+    if (e instanceof WASIProcExit) {
       exitCode = e.code;
     } else {
       throw e;

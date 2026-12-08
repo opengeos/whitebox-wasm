@@ -11401,13 +11401,17 @@ impl Tool for ClipRasterToPolygonTool {
                 ));
             }
 
-            let col_start = (((clip_min_x - input.x_min) / input.cell_size_x).floor() as isize)
+            let snap_near_int = |v: f64| {
+                let r = v.round();
+                if (v - r).abs() <= 1.0e-9 { r } else { v }
+            };
+            let col_start = (snap_near_int((clip_min_x - input.x_min) / input.cell_size_x).floor() as isize)
                 .clamp(0, input.cols as isize - 1) as usize;
-            let col_end = (((clip_max_x - input.x_min) / input.cell_size_x).ceil() as isize)
+            let col_end = (snap_near_int((clip_max_x - input.x_min) / input.cell_size_x).ceil() as isize)
                 .clamp((col_start + 1) as isize, input.cols as isize) as usize;
-            let row_start = (((ext.y_max - clip_max_y) / input.cell_size_y).floor() as isize)
+            let row_start = (snap_near_int((ext.y_max - clip_max_y) / input.cell_size_y).floor() as isize)
                 .clamp(0, input.rows as isize - 1) as usize;
-            let row_end = (((ext.y_max - clip_min_y) / input.cell_size_y).ceil() as isize)
+            let row_end = (snap_near_int((ext.y_max - clip_min_y) / input.cell_size_y).ceil() as isize)
                 .clamp((row_start + 1) as isize, input.rows as isize) as usize;
             let cols = col_end - col_start;
             let rows = row_end - row_start;
@@ -17355,7 +17359,20 @@ Applications: (1) Boundary conversion—converting sketched lines to polygon zon
 
     fn run(&self, args: &ToolArgs, _ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let output_path = parse_vector_path_arg(args, "output")?;
-        let raw_tol = args.get("snap_tolerance").and_then(|v| v.as_f64());
+        let raw_tol = match args.get("snap_tolerance") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let tol = v.as_f64().ok_or_else(|| {
+                    ToolError::Validation("snap_tolerance must be a finite value >= 0".to_string())
+                })?;
+                if !tol.is_finite() || tol < 0.0 {
+                    return Err(ToolError::Validation(
+                        "snap_tolerance must be a finite value >= 0".to_string(),
+                    ));
+                }
+                Some(tol)
+            }
+        };
         let input_paths = parse_vector_list_arg(args, "inputs")
             .or_else(|| parse_required_vector_path_arg(args, "input").ok().map(|p| vec![p]))
             .unwrap_or_default();
@@ -35727,6 +35744,29 @@ mod tests {
             }
         }
 
+        // Exact cell-edge polygon bounds with tiny FP jitter should not add extra nodata rows/cols.
+        let jitter_poly_id = vector_memory_store::put_vector(polygon_layer(vec![
+            (10.0 - 1e-12, 20.0 - 1e-12),
+            (50.0 + 1e-12, 20.0 - 1e-12),
+            (50.0 + 1e-12, 80.0 + 1e-12),
+            (10.0 - 1e-12, 80.0 + 1e-12),
+            (10.0 - 1e-12, 20.0 - 1e-12),
+        ]));
+        let mut j_args = ToolArgs::new();
+        j_args.insert("input".to_string(), json!(memory_store::make_raster_memory_path(&raster_id)));
+        j_args.insert("polygons".to_string(), json!(vector_memory_store::make_vector_memory_path(&jitter_poly_id)));
+        j_args.insert("maintain_dimensions".to_string(), json!(false));
+        let j_sink = RecordingProgressSink::new();
+        let j_ctx = ToolContext { progress: &j_sink, capabilities: &AllowAllCapabilities };
+        let j_res = ClipRasterToPolygonTool.run(&j_args, &j_ctx).expect("jitter clip runs");
+        let mut j_read = ToolArgs::new();
+        j_read.insert("r".to_string(), j_res.outputs["path"].clone());
+        let j_out = load_required_raster_arg(&j_read, "r").expect("jitter output");
+        assert_eq!(j_out.x_min, 10.0);
+        assert_eq!(j_out.y_min, 20.0);
+        assert_eq!(j_out.cols, 4);
+        assert_eq!(j_out.rows, 6);
+
         // Projected UTM-style grid (30 m cells, negative y) with fractional-cell polygon bounds.
         let mut utm = Raster::new(RasterConfig {
             rows: 40,
@@ -35840,6 +35880,15 @@ mod tests {
             let area = layer_total_area(&out);
             assert!((area - 2.5785).abs() < 0.02, "unexpected triangle area={area}");
         }
+
+        // Negative snap_tolerance must be rejected in run() rather than falling through to auto.
+        let mut bad_args = ToolArgs::new();
+        bad_args.insert("inputs".to_string(), json!([tri_path.clone()]));
+        bad_args.insert("snap_tolerance".to_string(), json!(-0.1));
+        bad_args.insert("output".to_string(), json!(IMPLICIT_MEMORY_VECTOR_OUTPUT_PATH));
+        let bad_sink = RecordingProgressSink::new();
+        let bad_ctx = ToolContext { progress: &bad_sink, capabilities: &AllowAllCapabilities };
+        assert!(PolygonizeTool.run(&bad_args, &bad_ctx).is_err());
 
         // 2. Contour lines (2 concentric closed rings + 1 crossing open line + 1 dangling open line)
         //    combined with a study-area polygon layer in EPSG:31983.

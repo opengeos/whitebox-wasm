@@ -7802,8 +7802,9 @@ fn run_panchromatic_sharpening(
                     }
                 }
                 PanSharpenMethod::Ihs => {
-                    // Linear (fast) IHS fusion: replace intensity I = (R+G+B)/3 with P while
-                    // keeping orthogonal chromaticity components v1, v2 invariant.
+                    // Linear (fast) IHS fusion: replace intensity I = (R+G+B)/3 with P,
+                    // keeping orthogonal chromaticity components v1, v2 invariant within
+                    // gamut (before clamping each channel to [0, 1]).
                     let intensity = (rn + gn + bn) / 3.0;
                     let delta = p - intensity;
                     rn = (rn + delta).clamp(0.0, 1.0);

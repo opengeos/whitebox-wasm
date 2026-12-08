@@ -5,6 +5,7 @@
 //! - polygonization from closed linestrings (`polygonize_closed_linestrings`)
 //! - point buffering (`buffer_point`)
 
+use crate::algorithms::orientation::orient2d;
 use crate::algorithms::point_in_ring::{classify_point_in_ring_eps, PointInRing};
 use crate::algorithms::distance::geometry_distance;
 use crate::algorithms::segment::segments_intersect_eps;
@@ -1657,7 +1658,7 @@ pub fn make_valid_geometry(geom: &Geometry, options: GeometryFixOptions) -> Geom
         Geometry::Polygon(poly) => {
             if options.mode == GeometryFixMode::LineworkFirst {
                 let lines = polygon_boundaries_as_lines(poly);
-                let res = polygonize_linework(
+                let res = polygonize_linework_even_odd(
                     &lines,
                     PolygonizeOptions {
                         epsilon: eps,
@@ -1811,91 +1812,560 @@ pub fn polygonize_closed_linestrings(lines: &[LineString], epsilon: f64) -> Vec<
 }
 
 /// Polygonize arbitrary linework after noding and graph assembly.
+///
+/// Follows GEOS/JTS `Polygonizer` semantics: dangles and cut-edges are pruned from
+/// the planar graph before face extraction, every minimal bounded face becomes a
+/// polygon, and any nested bounded components become both holes of their immediate
+/// enclosing face and polygons of their own.
 pub fn polygonize_linework(lines: &[LineString], options: PolygonizeOptions) -> PolygonizeResult {
-    let eps = options.epsilon.abs().max(1.0e-12);
+    polygonize_linework_impl(lines, options, false)
+}
+
+/// Polygonize linework using even-odd nesting parity (equivalent to JTS
+/// `Polygonizer(extractOnlyPolygonal = true)`), used when reconstructing a
+/// valid polygonal area where odd-depth rings represent holes rather than
+/// filled polygons.
+pub(crate) fn polygonize_linework_even_odd(
+    lines: &[LineString],
+    options: PolygonizeOptions,
+) -> PolygonizeResult {
+    polygonize_linework_impl(lines, options, true)
+}
+
+fn max_abs_coord_in_lines(lines: &[LineString]) -> f64 {
+    let mut m = 0.0f64;
+    for ls in lines {
+        for c in &ls.coords {
+            if c.x.is_finite() {
+                m = m.max(c.x.abs());
+            }
+            if c.y.is_finite() {
+                m = m.max(c.y.abs());
+            }
+        }
+    }
+    m
+}
+
+fn first_coord_in_lines(lines: &[LineString]) -> Coord {
+    for ls in lines {
+        for c in &ls.coords {
+            if c.x.is_finite() && c.y.is_finite() {
+                return *c;
+            }
+        }
+    }
+    Coord::xy(0.0, 0.0)
+}
+
+fn edge_key_quantized_rel(a: Coord, b: Coord, origin: Coord, eps: f64) -> (i64, i64, i64, i64) {
+    let ax = ((a.x - origin.x) / eps).round() as i64;
+    let ay = ((a.y - origin.y) / eps).round() as i64;
+    let bx = ((b.x - origin.x) / eps).round() as i64;
+    let by = ((b.y - origin.y) / eps).round() as i64;
+    if (ax, ay) <= (bx, by) {
+        (ax, ay, bx, by)
+    } else {
+        (bx, by, ax, ay)
+    }
+}
+
+fn dedupe_noded_segments(noded: &[LineString], origin: Coord, eps: f64) -> Vec<LineString> {
+    let mut seen = std::collections::HashSet::<(i64, i64, i64, i64)>::new();
+    let mut out = Vec::with_capacity(noded.len());
+    for ls in noded {
+        if ls.coords.len() != 2 {
+            continue;
+        }
+        let a = ls.coords[0];
+        let b = ls.coords[1];
+        let key = edge_key_quantized_rel(a, b, origin, eps);
+        if key.0 == key.2 && key.1 == key.3 {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(ls.clone());
+        }
+    }
+    out
+}
+
+fn prune_graph_dangles(
+    graph: &TopologyGraph,
+    active_edge: &mut [bool],
+    active_degree: &mut [usize],
+    dangles: &mut Vec<LineString>,
+) {
+    let mut queue = std::collections::VecDeque::<usize>::new();
+    for (nid, &deg) in active_degree.iter().enumerate() {
+        if deg == 1 {
+            queue.push_back(nid);
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        if active_degree[u] != 1 {
+            continue;
+        }
+        let Some(&e_id) = graph.nodes[u]
+            .outgoing
+            .iter()
+            .find(|&&eid| active_edge[eid])
+        else {
+            continue;
+        };
+        let e = &graph.edges[e_id];
+        let v = e.to;
+        active_edge[e_id] = false;
+        active_edge[e.sym] = false;
+        active_degree[u] = active_degree[u].saturating_sub(1);
+        active_degree[v] = active_degree[v].saturating_sub(1);
+        dangles.push(LineString::new(vec![
+            graph.nodes[u].coord,
+            graph.nodes[v].coord,
+        ]));
+        if active_degree[v] == 1 {
+            queue.push_back(v);
+        }
+    }
+}
+
+fn next_active_left_face_edge(
+    graph: &TopologyGraph,
+    active_edge: &[bool],
+    incoming_edge_id: usize,
+) -> Option<usize> {
+    let incoming = graph.edges.get(incoming_edge_id)?;
+    let node = graph.nodes.get(incoming.to)?;
+    let back = incoming.sym;
+    let len = node.outgoing.len();
+    if len == 0 {
+        return None;
+    }
+    let pos = node.outgoing.iter().position(|&eid| eid == back)?;
+    for step in 1..=len {
+        let idx = (pos + len - step) % len;
+        let cand = node.outgoing[idx];
+        if active_edge[cand] {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn extract_active_face_cycles(
+    graph: &TopologyGraph,
+    active_edge: &[bool],
+) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let mut visited = vec![false; graph.edges.len()];
+    let mut cycles = Vec::new();
+
+    for start in 0..graph.edges.len() {
+        if !active_edge[start] || visited[start] {
+            continue;
+        }
+        let mut cycle_nodes = Vec::new();
+        let mut cycle_edges = Vec::new();
+        let mut current = start;
+        let mut ok = false;
+
+        for _ in 0..=graph.edges.len() {
+            if visited[current] && current != start {
+                break;
+            }
+            visited[current] = true;
+            cycle_edges.push(current);
+            cycle_nodes.push(graph.edges[current].from);
+
+            let Some(next) = next_active_left_face_edge(graph, active_edge, current) else {
+                break;
+            };
+            if next == start {
+                ok = true;
+                break;
+            }
+            current = next;
+        }
+
+        if ok && cycle_nodes.len() >= 2 {
+            cycles.push((cycle_nodes, cycle_edges));
+        }
+    }
+    cycles
+}
+
+/// Decompose a closed node cycle into elementary simple cycles by splitting at
+/// any vertex visited more than once (pinch points or figure-8 vertices).
+fn decompose_elementary_cycles(cycle_nodes: &[usize]) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::with_capacity(cycle_nodes.len() + 1);
+    let mut pos_in_stack: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::with_capacity(cycle_nodes.len());
+
+    for &nid in cycle_nodes.iter().chain(cycle_nodes.first()) {
+        if let Some(&pos) = pos_in_stack.get(&nid) {
+            let sub: Vec<usize> = stack[pos..].to_vec();
+            for &removed in &stack[(pos + 1)..] {
+                pos_in_stack.remove(&removed);
+            }
+            stack.truncate(pos + 1);
+            if sub.len() >= 3 {
+                out.push(sub);
+            }
+        } else {
+            pos_in_stack.insert(nid, stack.len());
+            stack.push(nid);
+        }
+    }
+
+    out
+}
+
+fn ring_bbox(coords: &[Coord]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for c in coords {
+        min_x = min_x.min(c.x);
+        min_y = min_y.min(c.y);
+        max_x = max_x.max(c.x);
+        max_y = max_y.max(c.y);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+#[inline]
+fn bbox_contains(outer: (f64, f64, f64, f64), inner: (f64, f64, f64, f64), eps: f64) -> bool {
+    inner.0 >= outer.0 - eps
+        && inner.1 >= outer.1 - eps
+        && inner.2 <= outer.2 + eps
+        && inner.3 <= outer.3 + eps
+}
+
+#[inline]
+fn point_in_triangle_inclusive(p: Coord, a: Coord, b: Coord, c: Coord, ccw: bool) -> bool {
+    let o1 = orient2d(a, b, p);
+    let o2 = orient2d(b, c, p);
+    let o3 = orient2d(c, a, p);
+    if ccw {
+        o1 >= 0.0 && o2 >= 0.0 && o3 >= 0.0
+    } else {
+        o1 <= 0.0 && o2 <= 0.0 && o3 <= 0.0
+    }
+}
+
+/// Compute a point strictly inside any simple closed ring (convex or concave)
+/// using Meisters' ear / interior-diagonal construction in O(N) time.
+fn ring_interior_point(ring: &[Coord]) -> Option<Coord> {
+    if ring.len() < 4 {
+        return None;
+    }
+    let open = &ring[..(ring.len() - 1)];
+    let n = open.len();
+    if n < 3 {
+        return None;
+    }
+    if n == 3 {
+        return Some(Coord::xy(
+            (open[0].x + open[1].x + open[2].x) / 3.0,
+            (open[0].y + open[1].y + open[2].y) / 3.0,
+        ));
+    }
+
+    let area = ring_signed_area_closed(open);
+    let ccw = area >= 0.0;
+
+    // The lexicographically minimum (x, y) vertex of a simple polygon is guaranteed
+    // to be strictly convex.
+    let mut apex_idx = 0usize;
+    for i in 1..n {
+        if open[i].x < open[apex_idx].x
+            || (open[i].x == open[apex_idx].x && open[i].y < open[apex_idx].y)
+        {
+            apex_idx = i;
+        }
+    }
+
+    let b = open[apex_idx];
+    // Walk backwards/forwards to skip any duplicate or collinear neighbors along an edge.
+    let mut prev_idx = (apex_idx + n - 1) % n;
+    let mut next_idx = (apex_idx + 1) % n;
+    let mut a = open[prev_idx];
+    let mut c = open[next_idx];
+
+    // If (a, b, c) is degenerate/collinear, scan for any strictly convex vertex.
+    let mut tri_orient = orient2d(a, b, c);
+    let convex_ok = |o: f64| if ccw { o > 0.0 } else { o < 0.0 };
+    if !convex_ok(tri_orient) {
+        for i in 0..n {
+            let pi = (i + n - 1) % n;
+            let ni = (i + 1) % n;
+            let o = orient2d(open[pi], open[i], open[ni]);
+            if convex_ok(o) {
+                apex_idx = i;
+                prev_idx = pi;
+                next_idx = ni;
+                a = open[prev_idx];
+                c = open[next_idx];
+                tri_orient = o;
+                break;
+            }
+        }
+    }
+
+    let b = open[apex_idx];
+    if !convex_ok(tri_orient) {
+        return Some(open[0]);
+    }
+
+    let mut best_inside: Option<(Coord, f64)> = None;
+    for (k, &p) in open.iter().enumerate() {
+        if k == apex_idx || k == prev_idx || k == next_idx {
+            continue;
+        }
+        if point_in_triangle_inclusive(p, a, b, c, ccw) {
+            // Vertex closest to apex `b` in perpendicular height above chord `ac`
+            // maximizes |orient2d(a, c, p)|, guaranteeing the open segment (b, p)
+            // stays strictly inside the polygon.
+            let h = orient2d(a, c, p).abs();
+            if best_inside.map(|(_, bh)| h > bh).unwrap_or(true) {
+                best_inside = Some((p, h));
+            }
+        }
+    }
+
+    if let Some((p, _)) = best_inside {
+        Some(Coord::xy(0.5 * (b.x + p.x), 0.5 * (b.y + p.y)))
+    } else {
+        Some(Coord::xy(
+            (a.x + b.x + c.x) / 3.0,
+            (a.y + b.y + c.y) / 3.0,
+        ))
+    }
+}
+
+/// Strict ray-casting point-in-ring test (for points already known to lie strictly
+/// off the ring's edges, e.g. interior points of a disjoint/non-crossing face).
+fn point_in_ring_raycast(p: Coord, ring: &[Coord]) -> bool {
+    if ring.len() < 4 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..(ring.len() - 1) {
+        let a = ring[i];
+        let b = ring[i + 1];
+        let y_cross = (a.y > p.y) != (b.y > p.y);
+        if y_cross {
+            let x_int = (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x;
+            if x_int > p.x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn safe_power_of_ten_scale(eps: f64, max_abs: f64) -> f64 {
+    let target = 1.0 / eps.max(1.0e-9);
+    let max_safe = if max_abs > 0.0 {
+        1.0e14 / max_abs
+    } else {
+        1.0e9
+    };
+    let capped = target.min(max_safe).max(1.0);
+    let exp = (capped.log10() + 1.0e-12).floor() as i32;
+    10.0f64.powi(exp)
+}
+
+fn polygonize_linework_impl(
+    lines: &[LineString],
+    options: PolygonizeOptions,
+    extract_only_polygonal: bool,
+) -> PolygonizeResult {
+    let max_abs = max_abs_coord_in_lines(lines);
+    let coord_floor = (max_abs * 1.0e-12).max(1.0e-12);
+    let eps = options.epsilon.abs().max(coord_floor);
+    let precision = options.noding.precision.or(Some(PrecisionModel::Fixed {
+        scale: safe_power_of_ten_scale(eps, max_abs),
+    }));
     let noding = NodingOptions {
         epsilon: eps,
+        precision,
         ..options.noding
     };
     let noded = node_linestrings_with_options(lines, noding);
-    let graph = TopologyGraph::from_linestrings_with_options(&noded, noding);
-    let all_rings = graph.extract_face_rings(eps);
+    let origin = first_coord_in_lines(&noded);
+    let deduped = dedupe_noded_segments(&noded, origin, eps);
+    let graph = TopologyGraph::from_noded_linestrings(&deduped, eps);
 
-    let mut rings = Vec::<LineString>::new();
-    let mut invalid_rings = Vec::<LineString>::new();
-    let area_min = eps * eps;
-    for ring in all_rings {
-        if ring.coords.len() < 4 {
-            invalid_rings.push(ring);
-            continue;
-        }
-
-        if !is_ring_simple_eps(&ring.coords, eps) || ring_abs_area(&ring.coords) <= area_min {
-            invalid_rings.push(ring);
-            continue;
-        }
-
-        let mut open = ring.coords.clone();
-        if open.first() == open.last() && open.len() > 1 {
-            open.pop();
-        }
-        if ring_signed_area_closed(&open) > area_min {
-            rings.push(ring);
-        }
-    }
-
-    let polygons = polygonize_closed_linestrings(&rings, eps);
-
-    let mut used_edges = std::collections::HashSet::<(i64, i64, i64, i64)>::new();
-    for ring in &rings {
-        for seg in ring.coords.windows(2) {
-            let a = seg[0];
-            let b = seg[1];
-            used_edges.insert(edge_key_quantized(a, b, eps));
-        }
-    }
-
+    let mut active_edge = vec![true; graph.edges.len()];
+    let mut active_degree: Vec<usize> = graph.nodes.iter().map(|n| n.outgoing.len()).collect();
     let mut dangles = Vec::<LineString>::new();
     let mut cut_edges = Vec::<LineString>::new();
-    for edge in &graph.edges {
-        if edge.id > edge.sym {
-            continue;
-        }
-        let a = graph.nodes[edge.from].coord;
-        let b = graph.nodes[edge.to].coord;
-        let key = edge_key_quantized(a, b, eps);
-        if used_edges.contains(&key) {
-            continue;
+
+    prune_graph_dangles(&graph, &mut active_edge, &mut active_degree, &mut dangles);
+
+    let cycles = loop {
+        let extracted = extract_active_face_cycles(&graph, &active_edge);
+        let mut found_cut = false;
+
+        for (_, cycle_edges) in &extracted {
+            let edge_set: std::collections::HashSet<usize> = cycle_edges.iter().copied().collect();
+            for &eid in cycle_edges {
+                let sym = graph.edges[eid].sym;
+                if eid < sym && edge_set.contains(&sym) && active_edge[eid] {
+                    active_edge[eid] = false;
+                    active_edge[sym] = false;
+                    let u = graph.edges[eid].from;
+                    let v = graph.edges[eid].to;
+                    active_degree[u] = active_degree[u].saturating_sub(1);
+                    active_degree[v] = active_degree[v].saturating_sub(1);
+                    cut_edges.push(LineString::new(vec![
+                        graph.nodes[u].coord,
+                        graph.nodes[v].coord,
+                    ]));
+                    found_cut = true;
+                }
+            }
         }
 
-        let ls = LineString::new(vec![a, b]);
-        let da = graph.nodes[edge.from].outgoing.len();
-        let db = graph.nodes[edge.to].outgoing.len();
-        if da <= 1 || db <= 1 {
-            dangles.push(ls);
-        } else {
-            cut_edges.push(ls);
+        if !found_cut {
+            break extracted;
+        }
+        prune_graph_dangles(&graph, &mut active_edge, &mut active_degree, &mut dangles);
+    };
+
+    struct ShellRing {
+        coords: Vec<Coord>,
+        area: f64,
+        bbox: (f64, f64, f64, f64),
+        holes: Vec<Vec<Coord>>,
+    }
+
+    struct HoleRing {
+        coords: Vec<Coord>,
+        area: f64,
+        bbox: (f64, f64, f64, f64),
+    }
+
+    let mut shells = Vec::<ShellRing>::new();
+    let mut holes = Vec::<HoleRing>::new();
+    let mut invalid_rings = Vec::<LineString>::new();
+    let area_min = eps * eps;
+
+    for (cycle_nodes, _) in cycles {
+        for sub_nodes in decompose_elementary_cycles(&cycle_nodes) {
+            let mut coords: Vec<Coord> = sub_nodes
+                .iter()
+                .map(|&nid| graph.nodes[nid].coord)
+                .collect();
+            if let Some(&first) = coords.first() {
+                coords.push(first);
+            }
+            if coords.len() < 4 {
+                invalid_rings.push(LineString::new(coords));
+                continue;
+            }
+            let signed = ring_signed_area_closed(&coords[..(coords.len() - 1)]);
+            if signed.abs() <= area_min {
+                invalid_rings.push(LineString::new(coords));
+                continue;
+            }
+            let bbox = ring_bbox(&coords);
+            if signed > 0.0 {
+                shells.push(ShellRing {
+                    coords,
+                    area: signed,
+                    bbox,
+                    holes: Vec::new(),
+                });
+            } else {
+                holes.push(HoleRing {
+                    coords,
+                    area: -signed,
+                    bbox,
+                });
+            }
         }
     }
+
+    // Sort shells by ascending area so the first containing shell found is the
+    // immediate (smallest-area) enclosing shell.
+    shells.sort_by(|a, b| a.area.total_cmp(&b.area));
+
+    for hole in holes {
+        let Some(probe) = ring_interior_point(&hole.coords) else {
+            continue;
+        };
+        let area_tol = area_min.max(1.0e-12 * hole.area);
+        let mut container_idx: Option<usize> = None;
+        for (i, sh) in shells.iter().enumerate() {
+            if sh.area <= hole.area + area_tol {
+                continue;
+            }
+            if !bbox_contains(sh.bbox, hole.bbox, eps) {
+                continue;
+            }
+            if point_in_ring_raycast(probe, &sh.coords) {
+                container_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = container_idx {
+            shells[i].holes.push(hole.coords);
+        }
+    }
+
+    let polygons: Vec<Polygon> = if extract_only_polygonal {
+        let mut keep = vec![true; shells.len()];
+        for i in 0..shells.len() {
+            let Some(probe) = ring_interior_point(&shells[i].coords) else {
+                continue;
+            };
+            let area_tol = area_min.max(1.0e-12 * shells[i].area);
+            let mut depth = 0usize;
+            for j in (i + 1)..shells.len() {
+                if shells[j].area <= shells[i].area + area_tol {
+                    continue;
+                }
+                if !bbox_contains(shells[j].bbox, shells[i].bbox, eps) {
+                    continue;
+                }
+                if point_in_ring_raycast(probe, &shells[j].coords) {
+                    depth += 1;
+                }
+            }
+            keep[i] = depth % 2 == 0;
+        }
+        shells
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(_, s)| {
+                Polygon::new(
+                    LinearRing::new(s.coords),
+                    s.holes.into_iter().map(LinearRing::new).collect(),
+                )
+            })
+            .collect()
+    } else {
+        shells
+            .into_iter()
+            .map(|s| {
+                Polygon::new(
+                    LinearRing::new(s.coords),
+                    s.holes.into_iter().map(LinearRing::new).collect(),
+                )
+            })
+            .collect()
+    };
 
     PolygonizeResult {
         polygons,
         dangles,
         cut_edges,
         invalid_rings,
-    }
-}
-
-fn edge_key_quantized(a: Coord, b: Coord, eps: f64) -> (i64, i64, i64, i64) {
-    let scale = 1.0 / eps.max(1.0e-9);
-    let ax = (a.x * scale).round() as i64;
-    let ay = (a.y * scale).round() as i64;
-    let bx = (b.x * scale).round() as i64;
-    let by = (b.y * scale).round() as i64;
-    if (ax, ay) <= (bx, by) {
-        (ax, ay, bx, by)
-    } else {
-        (bx, by, ax, ay)
     }
 }
 
@@ -2330,12 +2800,18 @@ fn point_in_ring_inclusive_eps(p: Coord, ring: &[Coord], eps: f64) -> bool {
 }
 
 fn ring_abs_area(coords: &[Coord]) -> f64 {
-    let mut s = 0.0;
     if coords.len() < 2 {
         return 0.0;
     }
+    let ox = coords[0].x;
+    let oy = coords[0].y;
+    let mut s = 0.0;
     for i in 0..(coords.len() - 1) {
-        s += coords[i].x * coords[i + 1].y - coords[i + 1].x * coords[i].y;
+        let ax = coords[i].x - ox;
+        let ay = coords[i].y - oy;
+        let bx = coords[i + 1].x - ox;
+        let by = coords[i + 1].y - oy;
+        s += ax * by - bx * ay;
     }
     (0.5 * s).abs()
 }
@@ -2666,10 +3142,16 @@ fn ring_signed_area_closed(open: &[Coord]) -> f64 {
     if open.len() < 3 {
         return 0.0;
     }
+    let ox = open[0].x;
+    let oy = open[0].y;
     let mut s = 0.0;
     for i in 0..open.len() {
         let j = (i + 1) % open.len();
-        s += open[i].x * open[j].y - open[j].x * open[i].y;
+        let ax = open[i].x - ox;
+        let ay = open[i].y - oy;
+        let bx = open[j].x - ox;
+        let by = open[j].y - oy;
+        s += ax * by - bx * ay;
     }
     0.5 * s
 }
@@ -2935,5 +3417,120 @@ fn normalized_eps(epsilon: f64) -> f64 {
         epsilon.abs().max(1.0e-12)
     } else {
         1.0e-12
+    }
+}
+
+#[cfg(test)]
+mod polygonize_tests {
+    use super::*;
+
+    fn ls(pts: &[(f64, f64)]) -> LineString {
+        LineString::new(pts.iter().map(|&(x, y)| Coord::xy(x, y)).collect())
+    }
+
+    fn poly_net_area(p: &Polygon) -> f64 {
+        let ext = ring_abs_area(&p.exterior.coords);
+        let holes: f64 = p.holes.iter().map(|h| ring_abs_area(&h.coords)).sum();
+        ext - holes
+    }
+
+    #[test]
+    fn polygonize_linework_handles_utm_triangle_with_tiny_epsilon() {
+        // Exact triangle from issue #92 in EPSG:31983 (area ~2.5785 m^2).
+        let tri = ls(&[
+            (716970.0000124348, 7700774.555176446),
+            (716940.0000124222, 7700783.666557608),
+            (716919.7124562612, 7700790.000049407),
+            (716970.0000124348, 7700774.555176446),
+        ]);
+        let res = polygonize_linework(
+            &[tri],
+            PolygonizeOptions {
+                epsilon: 1.0e-12,
+                ..PolygonizeOptions::default()
+            },
+        );
+        assert_eq!(res.polygons.len(), 1, "expected 1 polygon, got {:?}", res);
+        let area = poly_net_area(&res.polygons[0]);
+        assert!((area - 2.5785).abs() < 0.02, "unexpected area: {area}");
+    }
+
+    #[test]
+    fn polygonize_linework_emits_all_nested_concentric_rings_like_geos() {
+        // Three concentric rings in UTM coordinates (outer 100x100, mid 60x60, inner 20x20).
+        let ox = 716_000.0;
+        let oy = 7_700_000.0;
+        let outer = ls(&[
+            (ox, oy),
+            (ox + 100.0, oy),
+            (ox + 100.0, oy + 100.0),
+            (ox, oy + 100.0),
+            (ox, oy),
+        ]);
+        let mid = ls(&[
+            (ox + 20.0, oy + 20.0),
+            (ox + 80.0, oy + 20.0),
+            (ox + 80.0, oy + 80.0),
+            (ox + 20.0, oy + 80.0),
+            (ox + 20.0, oy + 20.0),
+        ]);
+        let inner = ls(&[
+            (ox + 40.0, oy + 40.0),
+            (ox + 60.0, oy + 40.0),
+            (ox + 60.0, oy + 60.0),
+            (ox + 40.0, oy + 60.0),
+            (ox + 40.0, oy + 40.0),
+        ]);
+
+        let res = polygonize_linework(&[outer, mid, inner], PolygonizeOptions::default());
+        assert_eq!(res.polygons.len(), 3, "expected 3 polygons for 3 concentric rings");
+        let total_area: f64 = res.polygons.iter().map(poly_net_area).sum();
+        assert!((total_area - 10_000.0).abs() < 1e-6, "total_area={total_area}");
+        // Areas of the 3 non-overlapping faces: 400 (inner), 3200 (mid\inner), 6400 (outer\mid).
+        let mut areas: Vec<f64> = res.polygons.iter().map(poly_net_area).collect();
+        areas.sort_by(|a, b| a.total_cmp(b));
+        assert!((areas[0] - 400.0).abs() < 1e-6);
+        assert!((areas[1] - 3200.0).abs() < 1e-6);
+        assert!((areas[2] - 6400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polygonize_linework_prunes_dangles_and_cut_edges_without_dropping_faces() {
+        // Outer square [0,100]x[0,100], a dangle sticking inside from (0,50) to (30,50),
+        // an inner square [50,70]x[40,60], and a bridge from (70,50) to (100,50).
+        let outer = ls(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)]);
+        let dangle = ls(&[(0.0, 50.0), (30.0, 50.0)]);
+        let inner = ls(&[(50.0, 40.0), (70.0, 40.0), (70.0, 60.0), (50.0, 60.0), (50.0, 40.0)]);
+        let bridge = ls(&[(70.0, 50.0), (100.0, 50.0)]);
+
+        let res = polygonize_linework(&[outer, dangle, inner, bridge], PolygonizeOptions::default());
+        assert_eq!(res.polygons.len(), 2, "expected outer annulus and inner square");
+        assert!(!res.dangles.is_empty(), "expected dangle to be reported");
+        assert!(!res.cut_edges.is_empty(), "expected bridge cut_edge to be reported");
+        let total_area: f64 = res.polygons.iter().map(poly_net_area).sum();
+        assert!((total_area - 10_000.0).abs() < 1e-6, "total_area={total_area}");
+    }
+
+    #[test]
+    fn polygonize_linework_even_odd_preserves_holes_without_filling() {
+        let outer = ls(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)]);
+        let hole = ls(&[(20.0, 20.0), (80.0, 20.0), (80.0, 80.0), (20.0, 80.0), (20.0, 20.0)]);
+        let island = ls(&[(40.0, 40.0), (60.0, 40.0), (60.0, 60.0), (40.0, 60.0), (40.0, 40.0)]);
+
+        let res = polygonize_linework_even_odd(&[outer, hole, island], PolygonizeOptions::default());
+        assert_eq!(res.polygons.len(), 2, "expected outer donut + inner island");
+        let total_area: f64 = res.polygons.iter().map(poly_net_area).sum();
+        assert!((total_area - (10_000.0 - 3_600.0 + 400.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polygonize_linework_handles_pinched_inner_ring_touching_outer_vertex() {
+        let outer = ls(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
+        let pinched = ls(&[(0.0, 0.0), (4.0, 2.0), (2.0, 4.0), (0.0, 0.0)]);
+
+        let res = polygonize_linework(&[outer, pinched], PolygonizeOptions::default());
+        assert_eq!(res.polygons.len(), 2, "expected outer-minus-pinched and pinched triangle");
+        let total_area: f64 = res.polygons.iter().map(poly_net_area).sum();
+        assert!((total_area - 100.0).abs() < 1e-6, "total_area={total_area}");
     }
 }

@@ -77,6 +77,20 @@ impl TopologyGraph {
     }
 
     fn build_from_noded(noded: Vec<LineString>, eps: f64) -> Self {
+        let mut origin: Option<Coord> = None;
+        let mut max_abs = 0.0f64;
+        for ls in &noded {
+            for c in &ls.coords {
+                if c.x.is_finite() && c.y.is_finite() {
+                    if origin.is_none() {
+                        origin = Some(*c);
+                    }
+                    max_abs = max_abs.max(c.x.abs()).max(c.y.abs());
+                }
+            }
+        }
+        let origin = origin.unwrap_or(Coord::xy(0.0, 0.0));
+        let key_eps = eps.max((max_abs * 1.0e-12).max(1.0e-12));
 
         let mut nodes = Vec::<GraphNode>::new();
         let mut edges = Vec::<DirectedEdge>::new();
@@ -89,8 +103,8 @@ impl TopologyGraph {
 
             let a = ls.coords[0];
             let b = ls.coords[1];
-            let a_id = get_or_insert_node(a, eps, &mut node_index, &mut nodes);
-            let b_id = get_or_insert_node(b, eps, &mut node_index, &mut nodes);
+            let a_id = get_or_insert_node(a, origin, key_eps, &mut node_index, &mut nodes);
+            let b_id = get_or_insert_node(b, origin, key_eps, &mut node_index, &mut nodes);
 
             if a_id == b_id {
                 continue;
@@ -356,10 +370,10 @@ fn edge_angle(a: Coord, b: Coord) -> f64 {
     (b.y - a.y).atan2(b.x - a.x)
 }
 
-fn node_key(c: Coord, eps: f64) -> NodeKey {
+fn node_key(c: Coord, origin: Coord, eps: f64) -> NodeKey {
     if eps > 0.0 && eps.is_finite() {
-        let qx = (c.x / eps).round() as i64;
-        let qy = (c.y / eps).round() as i64;
+        let qx = ((c.x - origin.x) / eps).round() as i64;
+        let qy = ((c.y - origin.y) / eps).round() as i64;
         NodeKey::Quantized(qx, qy)
     } else {
         NodeKey::Exact(c.x.to_bits(), c.y.to_bits())
@@ -368,11 +382,12 @@ fn node_key(c: Coord, eps: f64) -> NodeKey {
 
 fn get_or_insert_node(
     c: Coord,
+    origin: Coord,
     eps: f64,
     index: &mut HashMap<NodeKey, usize>,
     nodes: &mut Vec<GraphNode>,
 ) -> usize {
-    let key = node_key(c, eps);
+    let key = node_key(c, origin, eps);
     if let Some(existing) = index.get(&key) {
         return *existing;
     }
@@ -395,11 +410,15 @@ fn signed_area(coords: &[Coord]) -> f64 {
     if coords.len() < 4 {
         return 0.0;
     }
+    let ox = coords[0].x;
+    let oy = coords[0].y;
     let mut s = 0.0;
     for i in 0..(coords.len() - 1) {
-        let a = coords[i];
-        let b = coords[i + 1];
-        s += a.x * b.y - b.x * a.y;
+        let ax = coords[i].x - ox;
+        let ay = coords[i].y - oy;
+        let bx = coords[i + 1].x - ox;
+        let by = coords[i + 1].y - oy;
+        s += ax * by - bx * ay;
     }
     0.5 * s
 }

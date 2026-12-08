@@ -157,7 +157,7 @@ impl BufferOp {
             };
         }
 
-        let poly_result = crate::constructive::polygonize_linework(
+        let poly_result = crate::constructive::polygonize_linework_even_odd(
             &noded,
             PolygonizeOptions {
                 epsilon: self.options.epsilon,

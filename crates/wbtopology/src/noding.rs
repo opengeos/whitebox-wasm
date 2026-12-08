@@ -87,26 +87,24 @@ pub fn node_linestrings(lines: &[LineString], epsilon: f64) -> Vec<LineString> {
 
 /// Split linestrings into noded fragments using explicit strategy options.
 pub fn node_linestrings_with_options(lines: &[LineString], options: NodingOptions) -> Vec<LineString> {
-    let eps = options.epsilon.abs();
-    let prepared_lines = match options.strategy {
+    let max_abs = max_abs_coord_in_lines(lines);
+    let coord_floor = (max_abs * 1.0e-12).max(1.0e-12);
+    let eps = options.epsilon.abs().max(coord_floor);
+    let snap_precision = match options.strategy {
         // SnapRounding and Auto both quantise input vertices by default to match their
         // snap-rounding intersection points. This prevents mixed-precision sliver artifacts.
         NodingStrategy::SnapRounding | NodingStrategy::Auto => {
-            let precision = options
-                .precision
-                .unwrap_or(PrecisionModel::Fixed {
-                    scale: 1.0 / eps.max(1.0e-9),
-                });
-            apply_precision_lines(lines, precision)
+            Some(options.precision.unwrap_or(PrecisionModel::Fixed {
+                scale: 1.0 / eps.max(1.0e-9),
+            }))
         }
         // For other strategies, only apply precision if explicitly provided.
-        _ => {
-            if let Some(precision) = options.precision {
-                apply_precision_lines(lines, precision)
-            } else {
-                lines.to_vec()
-            }
-        }
+        _ => options.precision,
+    };
+    let prepared_lines = if let Some(precision) = snap_precision {
+        apply_precision_lines(lines, precision)
+    } else {
+        lines.to_vec()
     };
 
     let segments = collect_segments(&prepared_lines);
@@ -119,14 +117,14 @@ pub fn node_linestrings_with_options(lines: &[LineString], options: NodingOption
                 .par_iter()
                 .copied()
                 .enumerate()
-                .map(|(i, seg)| node_segment(i, seg, &segments, &candidate_lists[i], eps))
+                .map(|(i, seg)| node_segment(i, seg, &segments, &candidate_lists[i], eps, snap_precision))
                 .collect();
             return parts.into_iter().flatten().collect();
         }
 
         let mut out = Vec::new();
         for (i, seg) in segments.iter().copied().enumerate() {
-            out.extend(node_segment(i, seg, &segments, &candidate_lists[i], eps));
+            out.extend(node_segment(i, seg, &segments, &candidate_lists[i], eps, snap_precision));
         }
         return out;
     }
@@ -135,10 +133,25 @@ pub fn node_linestrings_with_options(lines: &[LineString], options: NodingOption
     {
         let mut out = Vec::new();
         for (i, seg) in segments.iter().copied().enumerate() {
-            out.extend(node_segment(i, seg, &segments, &candidate_lists[i], eps));
+            out.extend(node_segment(i, seg, &segments, &candidate_lists[i], eps, snap_precision));
         }
         out
     }
+}
+
+fn max_abs_coord_in_lines(lines: &[LineString]) -> f64 {
+    let mut m = 0.0f64;
+    for ls in lines {
+        for c in &ls.coords {
+            if c.x.is_finite() {
+                m = m.max(c.x.abs());
+            }
+            if c.y.is_finite() {
+                m = m.max(c.y.abs());
+            }
+        }
+    }
+    m
 }
 
 fn apply_precision_lines(lines: &[LineString], precision: PrecisionModel) -> Vec<LineString> {
@@ -191,6 +204,7 @@ fn node_segment(
     segments: &[SegmentRef],
     candidates: &[usize],
     eps: f64,
+    snap_precision: Option<PrecisionModel>,
 ) -> Vec<LineString> {
     let mut split_points = vec![seg.a, seg.b];
 
@@ -220,18 +234,24 @@ fn node_segment(
             push_unique_eps(&mut split_points, seg.b, eps);
         }
 
+        // When two non-collinear segments already share an endpoint within eps, that
+        // shared endpoint is their unique intersection; re-solving the 2x2 system in
+        // large projected coordinates can introduce ULP-level phantom micro-splits.
+        let shares_endpoint = nearly_eq_coord(seg.a, other.a, eps)
+            || nearly_eq_coord(seg.a, other.b, eps)
+            || nearly_eq_coord(seg.b, other.a, eps)
+            || nearly_eq_coord(seg.b, other.b, eps);
+        if shares_endpoint {
+            continue;
+        }
+
         if let Some(p) = segment_intersection_point(seg.a, seg.b, other.a, other.b, eps) {
-            // Hot-pixel snap-rounding: snap the computed intersection point to the
-            // nearest grid vertex (cell size = eps).  Floating-point intersection
-            // arithmetic can place the point slightly off-grid even when the input
-            // vertices are already quantised, which creates hair-thin slivers in the
-            // topology graph.  Snapping to the same grid that was applied to input
-            // vertices ensures every noded coordinate is on-grid.
-            let scale = 1.0 / eps.max(1.0e-15);
-            let snapped = Coord::xy(
-                (p.x * scale).round() / scale,
-                (p.y * scale).round() / scale,
-            );
+            // Snap the computed intersection using the same precision model applied
+            // to input vertices so every noded coordinate stays on the same grid.
+            let snapped = match snap_precision {
+                Some(precision) => precision.apply_coord(p),
+                None => p,
+            };
             push_unique_eps(&mut split_points, snapped, eps);
         }
     }

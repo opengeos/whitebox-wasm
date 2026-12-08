@@ -11375,8 +11375,8 @@ impl Tool for ClipRasterToPolygonTool {
         let polygons_layer = read_vector_layer_aligned_to_raster(&input, polygons_path.as_str(), "polygons")?;
         let polygons = collect_layer_polygons(&polygons_layer)?;
 
-        let mut output = if maintain_dimensions {
-            build_output_like_raster(&input, input.data_type)
+        let (mut output, row_offset, col_offset) = if maintain_dimensions {
+            (build_output_like_raster(&input, input.data_type), 0usize, 0usize)
         } else {
             let mut min_x = f64::INFINITY;
             let mut min_y = f64::INFINITY;
@@ -11401,14 +11401,27 @@ impl Tool for ClipRasterToPolygonTool {
                 ));
             }
 
-            let rows = (((clip_max_y - clip_min_y) / input.cell_size_y).ceil() as usize).max(1);
-            let cols = (((clip_max_x - clip_min_x) / input.cell_size_x).ceil() as usize).max(1);
-            let y_min = clip_max_y - rows as f64 * input.cell_size_y;
-            Raster::new(RasterConfig {
+            let snap_near_int = |v: f64| {
+                let r = v.round();
+                if (v - r).abs() <= 1.0e-9 { r } else { v }
+            };
+            let col_start = (snap_near_int((clip_min_x - input.x_min) / input.cell_size_x).floor() as isize)
+                .clamp(0, input.cols as isize - 1) as usize;
+            let col_end = (snap_near_int((clip_max_x - input.x_min) / input.cell_size_x).ceil() as isize)
+                .clamp((col_start + 1) as isize, input.cols as isize) as usize;
+            let row_start = (snap_near_int((ext.y_max - clip_max_y) / input.cell_size_y).floor() as isize)
+                .clamp(0, input.rows as isize - 1) as usize;
+            let row_end = (snap_near_int((ext.y_max - clip_min_y) / input.cell_size_y).ceil() as isize)
+                .clamp((row_start + 1) as isize, input.rows as isize) as usize;
+            let cols = col_end - col_start;
+            let rows = row_end - row_start;
+            let x_min = input.x_min + col_start as f64 * input.cell_size_x;
+            let y_min = input.y_min + (input.rows - row_end) as f64 * input.cell_size_y;
+            let raster = Raster::new(RasterConfig {
                 cols,
                 rows,
                 bands: input.bands,
-                x_min: clip_min_x,
+                x_min,
                 y_min,
                 cell_size: input.cell_size_x,
                 cell_size_y: Some(input.cell_size_y),
@@ -11416,7 +11429,8 @@ impl Tool for ClipRasterToPolygonTool {
                 data_type: input.data_type,
                 crs: input.crs.clone(),
                 metadata: input.metadata.clone(),
-            })
+            });
+            (raster, row_start, col_start)
         };
 
         for idx in 0..output.data.len() {
@@ -11431,14 +11445,20 @@ impl Tool for ClipRasterToPolygonTool {
             };
             for row in rmin..=rmax {
                 let y = output.row_center_y(row as isize);
+                let src_row = (row_offset + row) as isize;
                 for col in cmin..=cmax {
                     let x = output.col_center_x(col as isize);
                     if !polygon_contains_xy(exterior, interiors, x, y) {
                         continue;
                     }
-                    let Some((src_col, src_row)) = input.world_to_pixel(x, y) else {
+                    let src_col = (col_offset + col) as isize;
+                    if src_row < 0
+                        || src_row >= input.rows as isize
+                        || src_col < 0
+                        || src_col >= input.cols as isize
+                    {
                         continue;
-                    };
+                    }
                     for band in 0..output.bands {
                         let value = input.get(band as isize, src_row, src_col);
                         let out_idx = output
@@ -17240,18 +17260,18 @@ Applications: (1) Boundary conversion—converting sketched lines to polygon zon
                 ToolParamSpec {
                     name: "inputs",
                     description:
-                        "Input line vector layers as an array or semicolon/comma-delimited string. If omitted, 'input' is used.",
+                        "Input line or polygon vector layers as an array or semicolon/comma-delimited string (polygon rings contribute their boundaries). If omitted, 'input' is used.",
                     required: false,
                 },
                 ToolParamSpec {
                     name: "input",
-                    description: "Optional single input line vector layer path.",
+                    description: "Optional single input line or polygon vector layer path.",
                     required: false,
                 },
                 ToolParamSpec {
                     name: "snap_tolerance",
                     description:
-                        "Optional snapping tolerance used by polygonization; defaults to machine epsilon.",
+                        "Optional snapping tolerance used by polygonization; 0 or omitted selects a tolerance scaled to coordinate magnitude.",
                     required: false,
                 },
                 ToolParamSpec {
@@ -17266,30 +17286,30 @@ Applications: (1) Boundary conversion—converting sketched lines to polygon zon
     fn manifest(&self) -> ToolManifest {
         let mut defaults = ToolArgs::new();
         defaults.insert("inputs".to_string(), json!(["lines.shp"]));
-        defaults.insert("snap_tolerance".to_string(), json!(f64::EPSILON));
+        defaults.insert("snap_tolerance".to_string(), json!(0.0));
         let mut example_args = defaults.clone();
         example_args.insert("output".to_string(), json!("polygonize.shp"));
 
         ToolManifest {
             id: "polygonize".to_string(),
             display_name: "Polygonize".to_string(),
-            summary: "Creates polygons from input linework, including intersecting/open segments where enclosed faces can be formed.".to_string(),
+            summary: "Creates polygons from input linework and polygon boundaries, including intersecting/open segments where enclosed faces can be formed.".to_string(),
             category: ToolCategory::Vector,
             license_tier: LicenseTier::Open,
             params: vec![
                 ToolParamDescriptor {
                     name: "inputs".to_string(),
-                    description: "Input line vector layers as an array or semicolon/comma-delimited string. If omitted, 'input' is used.".to_string(),
+                    description: "Input line or polygon vector layers as an array or semicolon/comma-delimited string (polygon rings contribute their boundaries). If omitted, 'input' is used.".to_string(),
                     required: false,
                 },
                 ToolParamDescriptor {
                     name: "input".to_string(),
-                    description: "Optional single input line vector layer path.".to_string(),
+                    description: "Optional single input line or polygon vector layer path.".to_string(),
                     required: false,
                 },
                 ToolParamDescriptor {
                     name: "snap_tolerance".to_string(),
-                    description: "Optional snapping tolerance used by polygonization; defaults to machine epsilon.".to_string(),
+                    description: "Optional snapping tolerance used by polygonization; 0 or omitted selects a tolerance scaled to coordinate magnitude.".to_string(),
                     required: false,
                 },
                 ToolParamDescriptor {
@@ -17339,7 +17359,20 @@ Applications: (1) Boundary conversion—converting sketched lines to polygon zon
 
     fn run(&self, args: &ToolArgs, _ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let output_path = parse_vector_path_arg(args, "output")?;
-        let eps = parse_overlay_snap_tolerance(args).max(1.0e-12);
+        let raw_tol = match args.get("snap_tolerance") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let tol = v.as_f64().ok_or_else(|| {
+                    ToolError::Validation("snap_tolerance must be a finite value >= 0".to_string())
+                })?;
+                if !tol.is_finite() || tol < 0.0 {
+                    return Err(ToolError::Validation(
+                        "snap_tolerance must be a finite value >= 0".to_string(),
+                    ));
+                }
+                Some(tol)
+            }
+        };
         let input_paths = parse_vector_list_arg(args, "inputs")
             .or_else(|| parse_required_vector_path_arg(args, "input").ok().map(|p| vec![p]))
             .unwrap_or_default();
@@ -17359,25 +17392,44 @@ Applications: (1) Boundary conversion—converting sketched lines to polygon zon
             layers.push(layer);
         }
 
-        let mut lines = Vec::<TopoLineString>::new();
+        let mut raw_linework = Vec::<IndexedLine>::new();
+        let mut max_abs_coord = 0.0f64;
         for layer in &layers {
-            let linework = collect_layer_linework(layer, false)?;
-            let layer_lines: Vec<TopoLineString> = linework
-                .par_iter()
-                .filter_map(|line| {
-                    if line.coords.len() < 2 {
-                        return None;
+            let linework = collect_layer_linework(layer, true)?;
+            for line in &linework {
+                for c in &line.coords {
+                    if c.x.is_finite() {
+                        max_abs_coord = max_abs_coord.max(c.x.abs());
                     }
-                    let mut coords = line.coords.clone();
-                    dedup_coords_eps(&mut coords, eps);
-                    if coords.len() < 2 {
-                        return None;
+                    if c.y.is_finite() {
+                        max_abs_coord = max_abs_coord.max(c.y.abs());
                     }
-                    Some(TopoLineString::new(coords.iter().map(to_topo_coord).collect()))
-                })
-                .collect();
-            lines.extend(layer_lines);
+                }
+            }
+            raw_linework.extend(linework);
         }
+
+        let coord_floor = (max_abs_coord * 1.0e-12).max(1.0e-12);
+        let auto_eps = (max_abs_coord * 1.0e-11).max(1.0e-12);
+        let eps = match raw_tol {
+            Some(tol) if tol > f64::EPSILON * 4.0 => tol.max(coord_floor),
+            _ => auto_eps,
+        };
+
+        let lines: Vec<TopoLineString> = raw_linework
+            .par_iter()
+            .filter_map(|line| {
+                if line.coords.len() < 2 {
+                    return None;
+                }
+                let mut coords = line.coords.clone();
+                dedup_coords_eps(&mut coords, eps);
+                if coords.len() < 2 {
+                    return None;
+                }
+                Some(TopoLineString::new(coords.iter().map(to_topo_coord).collect()))
+            })
+            .collect();
 
         let polygonized = polygonize_linework(
             &lines,
@@ -35627,6 +35679,286 @@ mod tests {
             .filter(|&i| clipped.data.get_f64(i) != expected.data.get_f64(i))
             .count();
         assert_eq!(differing, 0, "{differing} cells differ from the hand-reprojected clip");
+    }
+
+    #[test]
+    fn clip_raster_to_polygon_cropped_output_stays_aligned_to_input_grid() {
+        // 10 x 10 raster with 10-unit cells, origin (0, 0)..(100, 100), clipped by (3, 43)-(57, 97).
+        let mut raster = Raster::new(RasterConfig {
+            rows: 10,
+            cols: 10,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 10.0,
+            nodata: -9999.0,
+            ..Default::default()
+        });
+        for r in 0..10isize {
+            for c in 0..10isize {
+                raster.set(0, r, c, (r * 100 + c) as f64).unwrap();
+            }
+        }
+        let raster_id = memory_store::put_raster(raster.clone());
+
+        let ring = vec![
+            (3.0, 43.0),
+            (57.0, 43.0),
+            (57.0, 97.0),
+            (3.0, 97.0),
+            (3.0, 43.0),
+        ];
+        let poly_id = vector_memory_store::put_vector(polygon_layer(ring.clone()));
+
+        let run_clip = |maintain_dimensions: bool| {
+            let mut args = ToolArgs::new();
+            args.insert("input".to_string(), json!(memory_store::make_raster_memory_path(&raster_id)));
+            args.insert("polygons".to_string(), json!(vector_memory_store::make_vector_memory_path(&poly_id)));
+            args.insert("maintain_dimensions".to_string(), json!(maintain_dimensions));
+            let sink = RecordingProgressSink::new();
+            let ctx = ToolContext { progress: &sink, capabilities: &AllowAllCapabilities };
+            let result = ClipRasterToPolygonTool.run(&args, &ctx).expect("clip runs");
+            let mut read_args = ToolArgs::new();
+            read_args.insert("r".to_string(), result.outputs["path"].clone());
+            load_required_raster_arg(&read_args, "r").expect("output raster")
+        };
+
+        let cropped = run_clip(false);
+        let full = run_clip(true);
+
+        assert_eq!(cropped.x_min, 0.0);
+        assert_eq!(cropped.y_min, 40.0);
+        assert_eq!(cropped.y_max(), 100.0);
+        assert_eq!(cropped.cols, 6);
+        assert_eq!(cropped.rows, 6);
+
+        // Every cell center in the cropped output must match the full-dimension output at the same location.
+        for r in 0..cropped.rows as isize {
+            for c in 0..cropped.cols as isize {
+                let x = cropped.col_center_x(c);
+                let y = cropped.row_center_y(r);
+                let (fc, fr) = full.world_to_pixel(x, y).expect("inside full grid");
+                assert!((full.col_center_x(fc) - x).abs() < 1e-12);
+                assert!((full.row_center_y(fr) - y).abs() < 1e-12);
+                assert_eq!(cropped.get(0, r, c), full.get(0, fr, fc));
+            }
+        }
+
+        // Exact cell-edge polygon bounds with tiny FP jitter should not add extra nodata rows/cols.
+        let jitter_poly_id = vector_memory_store::put_vector(polygon_layer(vec![
+            (10.0 - 1e-12, 20.0 - 1e-12),
+            (50.0 + 1e-12, 20.0 - 1e-12),
+            (50.0 + 1e-12, 80.0 + 1e-12),
+            (10.0 - 1e-12, 80.0 + 1e-12),
+            (10.0 - 1e-12, 20.0 - 1e-12),
+        ]));
+        let mut j_args = ToolArgs::new();
+        j_args.insert("input".to_string(), json!(memory_store::make_raster_memory_path(&raster_id)));
+        j_args.insert("polygons".to_string(), json!(vector_memory_store::make_vector_memory_path(&jitter_poly_id)));
+        j_args.insert("maintain_dimensions".to_string(), json!(false));
+        let j_sink = RecordingProgressSink::new();
+        let j_ctx = ToolContext { progress: &j_sink, capabilities: &AllowAllCapabilities };
+        let j_res = ClipRasterToPolygonTool.run(&j_args, &j_ctx).expect("jitter clip runs");
+        let mut j_read = ToolArgs::new();
+        j_read.insert("r".to_string(), j_res.outputs["path"].clone());
+        let j_out = load_required_raster_arg(&j_read, "r").expect("jitter output");
+        assert_eq!(j_out.x_min, 10.0);
+        assert_eq!(j_out.y_min, 20.0);
+        assert_eq!(j_out.cols, 4);
+        assert_eq!(j_out.rows, 6);
+
+        // Projected UTM-style grid (30 m cells, negative y) with fractional-cell polygon bounds.
+        let mut utm = Raster::new(RasterConfig {
+            rows: 40,
+            cols: 40,
+            bands: 1,
+            x_min: 707_565.0,
+            y_min: -2_285_115.0 - 40.0 * 30.0,
+            cell_size: 30.0,
+            nodata: -9999.0,
+            ..Default::default()
+        });
+        for r in 0..40isize {
+            for c in 0..40isize {
+                utm.set(0, r, c, (r * 40 + c) as f64).unwrap();
+            }
+        }
+        let utm_id = memory_store::put_raster(utm.clone());
+        let utm_poly_id = vector_memory_store::put_vector(polygon_layer(vec![
+            (707_802.18, -2_285_892.13),
+            (708_212.44, -2_285_892.13),
+            (708_212.44, -2_285_492.13),
+            (707_802.18, -2_285_492.13),
+            (707_802.18, -2_285_892.13),
+        ]));
+        let mut args = ToolArgs::new();
+        args.insert("input".to_string(), json!(memory_store::make_raster_memory_path(&utm_id)));
+        args.insert("polygons".to_string(), json!(vector_memory_store::make_vector_memory_path(&utm_poly_id)));
+        args.insert("maintain_dimensions".to_string(), json!(false));
+        let sink = RecordingProgressSink::new();
+        let ctx = ToolContext { progress: &sink, capabilities: &AllowAllCapabilities };
+        let res = ClipRasterToPolygonTool.run(&args, &ctx).expect("utm clip runs");
+        let mut read_args = ToolArgs::new();
+        read_args.insert("r".to_string(), res.outputs["path"].clone());
+        let utm_cropped = load_required_raster_arg(&read_args, "r").expect("utm output");
+
+        let dx_cells = (utm_cropped.x_min - utm.x_min) / utm.cell_size_x;
+        let dy_cells = (utm.y_max() - utm_cropped.y_max()) / utm.cell_size_y;
+        assert!((dx_cells - dx_cells.round()).abs() < 1e-9, "x origin off-grid: {dx_cells}");
+        assert!((dy_cells - dy_cells.round()).abs() < 1e-9, "y origin off-grid: {dy_cells}");
+    }
+
+    #[test]
+    fn polygonize_tool_handles_utm_triangle_nested_contours_and_polygon_boundary() {
+        let ring_area = |ring: &wbvector::Ring| -> f64 {
+            let coords = ring.coords();
+            if coords.len() < 3 {
+                return 0.0;
+            }
+            let ox = coords[0].x;
+            let oy = coords[0].y;
+            let mut s = 0.0;
+            for i in 0..(coords.len() - 1) {
+                let ax = coords[i].x - ox;
+                let ay = coords[i].y - oy;
+                let bx = coords[i + 1].x - ox;
+                let by = coords[i + 1].y - oy;
+                s += ax * by - bx * ay;
+            }
+            (0.5 * s).abs()
+        };
+
+        let layer_total_area = |layer: &wbvector::Layer| -> f64 {
+            layer
+                .features
+                .iter()
+                .filter_map(|f| f.geometry.as_ref())
+                .map(|g| match g {
+                    wbvector::Geometry::Polygon { exterior, interiors } => {
+                        let ext = ring_area(exterior);
+                        let holes: f64 = interiors.iter().map(ring_area).sum();
+                        ext - holes
+                    }
+                    _ => 0.0,
+                })
+                .sum()
+        };
+
+        let run_polygonize = |input_paths: Vec<String>, snap_tolerance: Option<f64>| -> wbvector::Layer {
+            let mut args = ToolArgs::new();
+            args.insert("inputs".to_string(), json!(input_paths));
+            if let Some(tol) = snap_tolerance {
+                args.insert("snap_tolerance".to_string(), json!(tol));
+            }
+            args.insert("output".to_string(), json!(IMPLICIT_MEMORY_VECTOR_OUTPUT_PATH));
+            let sink = RecordingProgressSink::new();
+            let ctx = ToolContext { progress: &sink, capabilities: &AllowAllCapabilities };
+            let res = PolygonizeTool.run(&args, &ctx).expect("polygonize runs");
+            let out_loc = res.outputs["path"].as_str().expect("output path");
+            read_vector_layer_from_path(out_loc, "output").expect("read polygonize output")
+        };
+
+        // 1. Exact UTM triangle from issue #92 with default tolerance and legacy f64::EPSILON.
+        let mut tri_layer = wbvector::Layer::new("tri".to_string());
+        tri_layer.geom_type = Some(wbvector::GeometryType::LineString);
+        tri_layer.set_crs_epsg(Some(31983));
+        tri_layer.push(wbvector::Feature {
+            fid: 1,
+            geometry: Some(wbvector::Geometry::LineString(vec![
+                wbvector::Coord::xy(716970.0000124348, 7700774.555176446),
+                wbvector::Coord::xy(716940.0000124222, 7700783.666557608),
+                wbvector::Coord::xy(716919.7124562612, 7700790.000049407),
+                wbvector::Coord::xy(716970.0000124348, 7700774.555176446),
+            ])),
+            attributes: vec![],
+        });
+        let tri_path = vector_memory_store::make_vector_memory_path(&vector_memory_store::put_vector(tri_layer));
+
+        for tol in [None, Some(0.0), Some(f64::EPSILON)] {
+            let out = run_polygonize(vec![tri_path.clone()], tol);
+            assert_eq!(out.features.len(), 1, "UTM triangle dropped for snap_tolerance={tol:?}");
+            let area = layer_total_area(&out);
+            assert!((area - 2.5785).abs() < 0.02, "unexpected triangle area={area}");
+        }
+
+        // Negative snap_tolerance must be rejected in run() rather than falling through to auto.
+        let mut bad_args = ToolArgs::new();
+        bad_args.insert("inputs".to_string(), json!([tri_path.clone()]));
+        bad_args.insert("snap_tolerance".to_string(), json!(-0.1));
+        bad_args.insert("output".to_string(), json!(IMPLICIT_MEMORY_VECTOR_OUTPUT_PATH));
+        let bad_sink = RecordingProgressSink::new();
+        let bad_ctx = ToolContext { progress: &bad_sink, capabilities: &AllowAllCapabilities };
+        assert!(PolygonizeTool.run(&bad_args, &bad_ctx).is_err());
+
+        // 2. Contour lines (2 concentric closed rings + 1 crossing open line + 1 dangling open line)
+        //    combined with a study-area polygon layer in EPSG:31983.
+        let ox = 716_000.0;
+        let oy = 7_700_000.0;
+        let mut contours = wbvector::Layer::new("contours".to_string());
+        contours.geom_type = Some(wbvector::GeometryType::LineString);
+        contours.set_crs_epsg(Some(31983));
+        // Crossing open contour splitting the 200x200 study area into north and south halves.
+        contours.push(wbvector::Feature {
+            fid: 1,
+            geometry: Some(wbvector::Geometry::LineString(vec![
+                wbvector::Coord::xy(ox, oy + 100.0),
+                wbvector::Coord::xy(ox + 200.0, oy + 100.0),
+            ])),
+            attributes: vec![],
+        });
+        // Dangling open contour entering from west edge and stopping inside the south half.
+        contours.push(wbvector::Feature {
+            fid: 2,
+            geometry: Some(wbvector::Geometry::LineString(vec![
+                wbvector::Coord::xy(ox, oy + 50.0),
+                wbvector::Coord::xy(ox + 40.0, oy + 50.0),
+            ])),
+            attributes: vec![],
+        });
+        // Two concentric closed contour rings inside the north half.
+        contours.push(wbvector::Feature {
+            fid: 3,
+            geometry: Some(wbvector::Geometry::LineString(vec![
+                wbvector::Coord::xy(ox + 20.0, oy + 120.0),
+                wbvector::Coord::xy(ox + 180.0, oy + 120.0),
+                wbvector::Coord::xy(ox + 180.0, oy + 180.0),
+                wbvector::Coord::xy(ox + 20.0, oy + 180.0),
+                wbvector::Coord::xy(ox + 20.0, oy + 120.0),
+            ])),
+            attributes: vec![],
+        });
+        contours.push(wbvector::Feature {
+            fid: 4,
+            geometry: Some(wbvector::Geometry::LineString(vec![
+                wbvector::Coord::xy(ox + 60.0, oy + 135.0),
+                wbvector::Coord::xy(ox + 140.0, oy + 135.0),
+                wbvector::Coord::xy(ox + 140.0, oy + 165.0),
+                wbvector::Coord::xy(ox + 60.0, oy + 165.0),
+                wbvector::Coord::xy(ox + 60.0, oy + 135.0),
+            ])),
+            attributes: vec![],
+        });
+        let contours_path = vector_memory_store::make_vector_memory_path(&vector_memory_store::put_vector(contours));
+
+        // Study area polygon layer (200 x 200 = 40,000 m^2).
+        let mut study_area = polygon_layer(vec![
+            (ox, oy),
+            (ox + 200.0, oy),
+            (ox + 200.0, oy + 200.0),
+            (ox, oy + 200.0),
+            (ox, oy),
+        ]);
+        study_area.set_crs_epsg(Some(31983));
+        let study_area_path = vector_memory_store::make_vector_memory_path(&vector_memory_store::put_vector(study_area));
+
+        let combined = run_polygonize(vec![contours_path, study_area_path], None);
+        // Expected 4 polygons: south half, north half minus outer contour, outer contour minus inner contour, inner contour.
+        assert_eq!(combined.features.len(), 4, "expected 4 faces including study-area polygon boundary");
+        let total_area = layer_total_area(&combined);
+        assert!(
+            (total_area - 40_000.0).abs() < 1e-3,
+            "total area should equal study area (40000), got {total_area}"
+        );
     }
 
     #[test]

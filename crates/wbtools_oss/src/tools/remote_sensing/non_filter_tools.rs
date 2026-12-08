@@ -7670,10 +7670,21 @@ fn build_ms_packed_from_bands(red: &Raster, green: &Raster, blue: &Raster) -> Re
     let (g_min, g_max) = band_min_max(green);
     let (b_min, b_max) = band_min_max(blue);
 
-    let mut out = red.clone();
-    out.data_type = DataType::U32;
-    out.metadata
-        .push(("color_interpretation".to_string(), "packed_rgb".to_string()));
+    let mut metadata = red.metadata.clone();
+    metadata.push(("color_interpretation".to_string(), "packed_rgb".to_string()));
+    let mut out = Raster::new(RasterConfig {
+        rows: red.rows,
+        cols: red.cols,
+        bands: 1,
+        x_min: red.x_min,
+        y_min: red.y_min,
+        cell_size: red.cell_size_x,
+        cell_size_y: Some(red.cell_size_y),
+        nodata: 0.0,
+        data_type: DataType::U32,
+        crs: red.crs.clone(),
+        metadata,
+    });
 
     for r in 0..red.rows as isize {
         for c in 0..red.cols as isize {
@@ -7720,7 +7731,11 @@ fn run_panchromatic_sharpening(
         y_min: pan.y_min,
         cell_size: pan.cell_size_x,
         cell_size_y: Some(pan.cell_size_y),
-        nodata: pan.nodata,
+        nodata: if matches!(output_mode, PanSharpenOutputMode::Bands) {
+            pan.nodata
+        } else {
+            0.0
+        },
         data_type: if matches!(output_mode, PanSharpenOutputMode::Bands) {
             DataType::F32
         } else {
@@ -7787,17 +7802,13 @@ fn run_panchromatic_sharpening(
                     }
                 }
                 PanSharpenMethod::Ihs => {
-                    if (rn - gn).abs() > 1e-12 || (gn - bn).abs() > 1e-12 {
-                        let (h, s, _) = rgb_to_hsi_norm(rn, gn, bn);
-                        let (r2, g2, b2) = hsi_to_rgb_norm(h, s, p);
-                        rn = r2;
-                        gn = g2;
-                        bn = b2;
-                    } else {
-                        rn = (rn * p).clamp(0.0, 1.0);
-                        gn = (gn * p).clamp(0.0, 1.0);
-                        bn = (bn * p).clamp(0.0, 1.0);
-                    }
+                    // Linear (fast) IHS fusion: replace intensity I = (R+G+B)/3 with P while
+                    // keeping orthogonal chromaticity components v1, v2 invariant.
+                    let intensity = (rn + gn + bn) / 3.0;
+                    let delta = p - intensity;
+                    rn = (rn + delta).clamp(0.0, 1.0);
+                    gn = (gn + delta).clamp(0.0, 1.0);
+                    bn = (bn + delta).clamp(0.0, 1.0);
                 }
             }
 
@@ -13418,6 +13429,116 @@ mod tests {
                 let v = out.get(b, 0, c);
                 assert!(v >= 0.0 && v <= 255.0, "band {} col {} out of range: {}", b, c, v);
             }
+        }
+    }
+
+    #[test]
+    fn panchromatic_sharpening_u16_and_u8_bands_preserve_rgb_and_distinguish_brovey_from_ihs() {
+        for dt in [DataType::U16, DataType::U8] {
+            let make_int_band = |vals: &[f64]| {
+                let mut r = Raster::new(RasterConfig {
+                    rows: 2,
+                    cols: 2,
+                    bands: 1,
+                    x_min: 0.0,
+                    y_min: 0.0,
+                    cell_size: 30.0,
+                    nodata: 0.0,
+                    data_type: dt,
+                    ..Default::default()
+                });
+                for (i, &v) in vals.iter().enumerate() {
+                    r.set(0, (i / 2) as isize, (i % 2) as isize, v).unwrap();
+                }
+                r
+            };
+
+            // Distinct spatial patterns across R, G, B plus one nodata pixel at (1, 1).
+            let red = make_int_band(&[10.0, 200.0, 50.0, 0.0]);
+            let green = make_int_band(&[180.0, 20.0, 120.0, 0.0]);
+            let blue = make_int_band(&[40.0, 100.0, 220.0, 0.0]);
+
+            let ms_packed = build_ms_packed_from_bands(&red, &green, &blue).unwrap();
+            assert_eq!(ms_packed.data_type, DataType::U32);
+            assert_eq!(ms_packed.data.data_type(), DataType::U32);
+            assert!(ms_packed.is_nodata(ms_packed.get(0, 1, 1)));
+
+            // Pixel (1, 0) has highest blue value -> unpacked blue must be 255, not 0.
+            let (r8, g8, b8, a8) = FlipImageTool::unpack_rgba(ms_packed.get(0, 1, 0));
+            assert_eq!(a8, 255);
+            assert_eq!(b8, 255, "blue channel truncated for {dt:?}: ({r8}, {g8}, {b8})");
+            assert!(r8 < 100 && g8 > 100 && g8 < 200, "unexpected RGB for {dt:?}: ({r8}, {g8}, {b8})");
+
+            // 15 m panchromatic band covering the same 60x60 m extent.
+            let mut pan = Raster::new(RasterConfig {
+                rows: 4,
+                cols: 4,
+                bands: 1,
+                x_min: 0.0,
+                y_min: 0.0,
+                cell_size: 15.0,
+                nodata: -9999.0,
+                data_type: dt,
+                ..Default::default()
+            });
+            for r in 0..4isize {
+                for c in 0..4isize {
+                    pan.set(0, r, c, 20.0 + (r * 4 + c) as f64 * 12.0).unwrap();
+                }
+            }
+
+            let brovey = run_panchromatic_sharpening(
+                &ms_packed,
+                &pan,
+                PanSharpenMethod::Brovey,
+                PanSharpenOutputMode::Bands,
+            )
+            .unwrap();
+            let ihs = run_panchromatic_sharpening(
+                &ms_packed,
+                &pan,
+                PanSharpenMethod::Ihs,
+                PanSharpenOutputMode::Bands,
+            )
+            .unwrap();
+
+            // Lower-left quadrant maps to MS (1, 0) which has strong blue.
+            let b_r = brovey.get(0, 2, 0);
+            let b_g = brovey.get(1, 2, 0);
+            let b_b = brovey.get(2, 2, 0);
+            assert!(b_b > 50.0, "Brovey blue channel lost for {dt:?}: ({b_r}, {b_g}, {b_b})");
+            assert!((b_r - b_g).abs() > 1.0 && (b_g - b_b).abs() > 1.0);
+
+            // Lower-right quadrant maps to MS nodata (1, 1).
+            assert!(brovey.is_nodata(brovey.get(0, 3, 3)));
+
+            // Brovey and IHS must produce different sharpened images.
+            let mut max_diff = 0.0f64;
+            for b in 0..3isize {
+                for r in 0..4isize {
+                    for c in 0..4isize {
+                        let vb = brovey.get(b, r, c);
+                        let vi = ihs.get(b, r, c);
+                        if !brovey.is_nodata(vb) && !ihs.is_nodata(vi) {
+                            max_diff = max_diff.max((vb - vi).abs());
+                        }
+                    }
+                }
+            }
+            assert!(max_diff > 1.0, "Brovey and IHS should differ for {dt:?}, max_diff={max_diff}");
+
+            // Packed mode should also keep non-zero blue and propagate nodata cleanly.
+            let packed_out = run_panchromatic_sharpening(
+                &ms_packed,
+                &pan,
+                PanSharpenMethod::Brovey,
+                PanSharpenOutputMode::Packed,
+            )
+            .unwrap();
+            let (_, _, pb, pa) = FlipImageTool::unpack_rgba(packed_out.get(0, 2, 0));
+            assert_eq!(pa, 255);
+            assert!(pb > 50, "Packed Brovey blue channel lost for {dt:?}: {pb}");
+            assert!(packed_out.is_nodata(packed_out.get(0, 3, 3)));
         }
     }
 

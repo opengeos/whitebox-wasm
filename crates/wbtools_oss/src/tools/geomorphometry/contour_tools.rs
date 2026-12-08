@@ -397,8 +397,6 @@ fn raster_contour_layer(
         return Err(ToolError::Validation("input raster must have at least 2 rows and 2 cols".to_string()));
     }
 
-    let half_x = raster.cell_size_x * 0.5;
-    let half_y = raster.cell_size_y * 0.5;
     let segments: Vec<Segment> = (0..(raster.rows - 1))
         .into_par_iter()
         .map(|row| {
@@ -422,12 +420,14 @@ fn raster_contour_layer(
                     continue;
                 };
 
-                let cx = raster.col_center_x(col as isize);
-                let cy = raster.row_center_y(row as isize);
-                let p00 = Coord::xy(cx - half_x, cy + half_y);
-                let p10 = Coord::xy(cx + half_x, cy + half_y);
-                let p11 = Coord::xy(cx + half_x, cy - half_y);
-                let p01 = Coord::xy(cx - half_x, cy - half_y);
+                let x0 = raster.col_center_x(col as isize);
+                let x1 = raster.col_center_x((col + 1) as isize);
+                let y0 = raster.row_center_y(row as isize);
+                let y1 = raster.row_center_y((row + 1) as isize);
+                let p00 = Coord::xy(x0, y0);
+                let p10 = Coord::xy(x1, y0);
+                let p11 = Coord::xy(x1, y1);
+                let p01 = Coord::xy(x0, y1);
 
                 for level_idx in lower..=upper {
                     let z = base + level_idx as f64 * interval;
@@ -1827,6 +1827,58 @@ mod tests {
         let path = result.outputs.get("path").unwrap().as_str().unwrap();
         let layer = wbvector::read(path).unwrap();
         assert!(!layer.features.is_empty());
+    }
+
+    #[test]
+    fn contours_from_raster_aligns_vertices_to_cell_centers() {
+        // 4 x 4 ramp, 10 m cells, x_min = 700000, y_max = 7700040, cell values [5, 15, 25, 35].
+        // Contours at 10, 20, 30 must lie at x = 700010, 700020, 700030 and span y in [7700005, 7700035].
+        let cfg = RasterConfig {
+            rows: 4,
+            cols: 4,
+            bands: 1,
+            x_min: 700_000.0,
+            y_min: 7_700_000.0,
+            cell_size: 10.0,
+            nodata: -9999.0,
+            ..Default::default()
+        };
+        let mut dem = Raster::new(cfg);
+        let row_vals = [5.0, 15.0, 25.0, 35.0];
+        for r in 0..4isize {
+            for (c, &v) in row_vals.iter().enumerate() {
+                dem.set(0, r, c as isize, v).unwrap();
+            }
+        }
+
+        let layer = raster_contour_layer(&dem, 10.0, 0.0, 0, 0.0).unwrap();
+        let height_idx = layer.schema.field_index("HEIGHT").unwrap();
+        let mut seen_heights = BTreeSet::new();
+
+        for feat in &layer.features {
+            let h = feat.attributes[height_idx].as_f64().unwrap();
+            let expected_x = 700_000.0 + h;
+            seen_heights.insert(h.round() as i64);
+
+            let Geometry::LineString(coords) = feat.geometry.as_ref().unwrap() else {
+                panic!("expected LineString contour");
+            };
+            let mut y_min = f64::INFINITY;
+            let mut y_max = f64::NEG_INFINITY;
+            for pt in coords {
+                assert!(
+                    (pt.x - expected_x).abs() < 1e-9,
+                    "contour height {h} at x={}, expected {expected_x}",
+                    pt.x
+                );
+                y_min = y_min.min(pt.y);
+                y_max = y_max.max(pt.y);
+            }
+            assert!((y_min - 7_700_005.0).abs() < 1e-9, "unexpected y_min={y_min}");
+            assert!((y_max - 7_700_035.0).abs() < 1e-9, "unexpected y_max={y_max}");
+        }
+
+        assert_eq!(seen_heights, BTreeSet::from([10, 20, 30]));
     }
 
     #[test]

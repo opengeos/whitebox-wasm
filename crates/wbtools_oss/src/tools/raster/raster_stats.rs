@@ -354,6 +354,12 @@ fn parse_raster_input_list(args: &ToolArgs, key: &str) -> Result<Vec<String>, To
     Ok(parts)
 }
 
+const MATH_FUNCTION_ALIASES: &[&str] = &[
+    "sqrt", "abs", "pow", "ln", "log", "log2", "log10", "exp", "exp2", "sin", "cos", "tan",
+    "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "hypot",
+    "cbrt", "is_nan", "is_finite", "is_infinite", "is_normal",
+];
+
 fn normalize_conditional_expression(s: &str) -> String {
     let normalized = s
         .replace("NoData", "nodata")
@@ -376,8 +382,152 @@ fn normalize_conditional_expression(s: &str) -> String {
         .replace("pi()", "pi")
         .replace("e()", "e");
     let aliased = translate_sql_logical_aliases(&normalized);
-    let with_equality = translate_sql_equality(&aliased);
+    let with_math = translate_math_function_aliases(&aliased);
+    let with_equality = translate_sql_equality(&with_math);
     promote_int_literals_to_float(&with_equality)
+}
+
+/// Rewrites unprefixed math function calls (`sqrt(x)`, `abs(x)`, `pow(x, y)`,
+/// etc.) to evalexpr's `math::` namespace outside string literals and comments.
+fn translate_math_function_aliases(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let start = idx;
+            idx += 1;
+            let mut escaped = false;
+            while idx < bytes.len() {
+                let c = bytes[idx];
+                idx += 1;
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == quote {
+                    break;
+                }
+            }
+            out.push_str(&input[start..idx]);
+            continue;
+        }
+        if input[idx..].starts_with("//") {
+            let end = input[idx..]
+                .find('\n')
+                .map_or(bytes.len(), |off| idx + off);
+            out.push_str(&input[idx..end]);
+            idx = end;
+            continue;
+        }
+        if input[idx..].starts_with("/*") {
+            let end = input[idx + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |off| idx + 2 + off + 2);
+            out.push_str(&input[idx..end]);
+            idx = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let prev = idx.checked_sub(1).map(|i| bytes[i]);
+            let start = idx;
+            idx += 1;
+            while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            let ident = &input[start..idx];
+            let preceded_by_colon = prev == Some(b':');
+            let mut lookahead = idx;
+            while lookahead < bytes.len() && bytes[lookahead].is_ascii_whitespace() {
+                lookahead += 1;
+            }
+            let followed_by_paren = bytes.get(lookahead) == Some(&b'(');
+            if !preceded_by_colon
+                && followed_by_paren
+                && MATH_FUNCTION_ALIASES.contains(&ident)
+            {
+                out.push_str("math::");
+            }
+            out.push_str(ident);
+            continue;
+        }
+        let ch = input[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn is_known_evalexpr_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "math::ln"
+            | "math::log"
+            | "math::log2"
+            | "math::log10"
+            | "math::exp"
+            | "math::exp2"
+            | "math::pow"
+            | "math::cos"
+            | "math::acos"
+            | "math::cosh"
+            | "math::acosh"
+            | "math::sin"
+            | "math::asin"
+            | "math::sinh"
+            | "math::asinh"
+            | "math::tan"
+            | "math::atan"
+            | "math::tanh"
+            | "math::atanh"
+            | "math::atan2"
+            | "math::sqrt"
+            | "math::cbrt"
+            | "math::hypot"
+            | "math::is_nan"
+            | "math::is_finite"
+            | "math::is_infinite"
+            | "math::is_normal"
+            | "math::abs"
+            | "floor"
+            | "round"
+            | "ceil"
+            | "min"
+            | "max"
+            | "if"
+            | "typeof"
+            | "contains"
+            | "contains_any"
+            | "len"
+            | "str::to_lowercase"
+            | "str::to_uppercase"
+            | "str::trim"
+            | "str::from"
+            | "str::substring"
+            | "bitand"
+            | "bitor"
+            | "bitxor"
+            | "bitnot"
+            | "shl"
+            | "shr"
+    )
+}
+
+fn validate_expression_functions(tree: &evalexpr::Node) -> Result<(), ToolError> {
+    for func in tree.iter_function_identifiers() {
+        if !is_known_evalexpr_builtin(func) {
+            return Err(ToolError::Validation(format!(
+                "invalid expression: unknown function '{func}'. Available functions: \
+                 sqrt, abs, pow, ln, log, log2, log10, exp, exp2, sin, cos, tan, \
+                 asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, \
+                 hypot, cbrt, floor, ceil, round, min, max, if (math:: prefix also supported)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Rewrites a lone `=` (SQL/QGIS-style equality) to `==`. In evalexpr a single
@@ -622,6 +772,7 @@ fn parse_conditional_value_source(
     let expr = normalize_conditional_expression(s);
     let tree = build_operator_tree(&expr)
         .map_err(|e| ToolError::Validation(format!("invalid '{}' expression: {e}", key)))?;
+    validate_expression_functions(&tree)?;
     Ok(ConditionalValueSource::Expr(tree))
 }
 
@@ -5691,8 +5842,9 @@ impl Tool for ConditionalEvaluationTool {
             return Err(ToolError::Validation("statement must be non-empty".to_string()));
         }
         let normalized = normalize_conditional_expression(statement);
-        build_operator_tree(&normalized)
+        let tree = build_operator_tree(&normalized)
             .map_err(|e| ToolError::Validation(format!("invalid statement expression: {e}")))?;
+        validate_expression_functions(&tree)?;
         let _ = parse_optional_output_path(args, "output")?;
         Ok(())
     }
@@ -5720,6 +5872,7 @@ impl Tool for ConditionalEvaluationTool {
         let statement_contains_nodata = normalized_statement.contains("nodata");
         let condition_tree = build_operator_tree(&normalized_statement)
             .map_err(|e| ToolError::Validation(format!("invalid statement expression: {e}")))?;
+        validate_expression_functions(&condition_tree)?;
 
         let true_source = parse_conditional_value_source(args, "true", &input)?;
         let false_source = parse_conditional_value_source(args, "false", &input)?;
@@ -7904,7 +8057,7 @@ impl Tool for RasterCalculatorTool {
             params: vec![
                 ToolParamSpec {
                     name: "expression",
-                    description: "Math expression. Raster names are quoted: e.g. ('nir' - 'red') / ('nir' + 'red'). Uses evalexpr syntax.",
+                    description: "Math expression with quoted raster names, e.g. ('nir' - 'red') / ('nir' + 'red'). Supports evalexpr operators and functions: sqrt, abs, pow, ln, log, log2, log10, exp, exp2, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, hypot, cbrt, floor, ceil, round, min, max, if (with or without math:: prefix).",
                     required: true,
                 },
                 ToolParamSpec { name: "inputs", description: "Ordered list of input raster paths matching quoted names in the expression.", required: true },
@@ -7927,7 +8080,11 @@ impl Tool for RasterCalculatorTool {
             category: ToolCategory::Raster,
             license_tier: LicenseTier::Open,
             params: vec![
-                ToolParamDescriptor { name: "expression".to_string(), description: "Math expression with quoted raster variable names.".to_string(), required: true },
+                ToolParamDescriptor {
+                    name: "expression".to_string(),
+                    description: "Math expression with quoted raster variable names, e.g. ('nir' - 'red') / ('nir' + 'red'). Supports evalexpr operators and functions: sqrt, abs, pow, ln, log, log2, log10, exp, exp2, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, hypot, cbrt, floor, ceil, round, min, max, if (with or without math:: prefix).".to_string(),
+                    required: true,
+                },
                 ToolParamDescriptor { name: "inputs".to_string(), description: "Ordered input raster paths.".to_string(), required: true },
                 ToolParamDescriptor { name: "auto_reproject".to_string(), description: "If true (default), automatically reproject stack rasters to match inputs[0] when CRS differs.".to_string(), required: false },
                 ToolParamDescriptor { name: "auto_reproject_method".to_string(), description: "Optional reprojection resampling method override: nearest, bilinear, cubic, lanczos, average, min, max, mode, median, stddev.".to_string(), required: false },
@@ -7958,7 +8115,7 @@ impl Tool for RasterCalculatorTool {
         Ok(())
     }
 
-    fn run(&self, args: &ToolArgs, _ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
+    fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let expression = args.get("expression").and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::Validation("parameter 'expression' is required".to_string()))?.to_string();
         let input_paths = parse_raster_list_arg(args, "inputs")?;
@@ -8049,6 +8206,7 @@ impl Tool for RasterCalculatorTool {
         let normalized = normalize_conditional_expression(&stmt);
         let expr_tree = build_operator_tree(&normalized)
             .map_err(|e| ToolError::Validation(format!("invalid expression: {e}")))?;
+        validate_expression_functions(&expr_tree)?;
 
         let north = inputs[0].y_min + inputs[0].rows as f64 * inputs[0].cell_size_y;
         let south = inputs[0].y_min;
@@ -8066,7 +8224,7 @@ impl Tool for RasterCalculatorTool {
             ..Default::default()
         });
 
-        let row_results: Vec<Vec<f64>> = (0..rows)
+        let row_results: Vec<(Vec<f64>, usize)> = (0..rows)
             .into_par_iter()
             .map(|row| {
                 let mut row_context = HashMapContext::new();
@@ -8090,6 +8248,7 @@ impl Tool for RasterCalculatorTool {
                 let _ = row_context.set_value("rowy".to_string(), EvalValue::Float(inputs[0].row_center_y(row as isize)));
 
                 let mut row_vals = Vec::with_capacity(cols);
+                let mut row_eval_errors = 0usize;
                 for col in 0..cols {
                     let idx = row * cols + col;
                     let _ = row_context.set_value("column".to_string(), EvalValue::Float(col as f64));
@@ -8115,7 +8274,10 @@ impl Tool for RasterCalculatorTool {
                         Ok(EvalValue::Boolean(b)) => {
                             if b { 1.0 } else { 0.0 }
                         }
-                        _ => out_nodata,
+                        _ => {
+                            row_eval_errors += 1;
+                            out_nodata
+                        }
                     };
                     // A result equal to the input's NoData (any NaN when that is
                     // NaN) is stored as the output's NoData, which differs from it
@@ -8127,22 +8289,34 @@ impl Tool for RasterCalculatorTool {
                     };
                     row_vals.push(if is_input_nodata { out_nodata } else { out_val });
                 }
-                row_vals
+                (row_vals, row_eval_errors)
             })
             .collect();
 
+        let eval_errors: usize = row_results.iter().map(|(_, errs)| *errs).sum();
         let flat_results: Vec<f64> = row_results
             .into_par_iter()
-            .flat_map(|row_vals| row_vals)
+            .flat_map(|(row_vals, _)| row_vals)
             .collect();
 
         for (idx, &out_val) in flat_results.iter().enumerate() {
             output.data.set_f64(idx, out_val);
         }
 
+        if eval_errors > 0 {
+            ctx.progress.info(&format!(
+                "raster_calculator: {} of {} cell(s) failed expression evaluation and were written as NoData",
+                eval_errors,
+                rows * cols
+            ));
+        }
+
         let loc = write_or_store_output(output, output_path)?;
         let mut outputs = BTreeMap::new();
         outputs.insert("output".to_string(), typed_raster_output(loc));
+        if eval_errors > 0 {
+            outputs.insert("evaluation_errors".to_string(), json!(eval_errors));
+        }
         Ok(ToolRunResult { outputs })
     }
 }
@@ -8816,5 +8990,109 @@ mod tests {
         memory_store::remove_raster_by_path(&locator);
         let values: Vec<f64> = (0..4).map(|c| out.get(0, 0, c as isize)).collect();
         assert_eq!(values, vec![-9999.0, -1.0, 20.5, -3.0]);
+    }
+
+    fn run_raster_calculator_on_grid(
+        expression: &str,
+        rows: usize,
+        cols: usize,
+        cells: &[f64],
+    ) -> Result<(Raster, ToolRunResult), ToolError> {
+        let mut input = Raster::new(RasterConfig {
+            rows,
+            cols,
+            bands: 1,
+            nodata: -9999.0,
+            cell_size: 10.0,
+            data_type: DataType::F32,
+            ..Default::default()
+        });
+        for (idx, &v) in cells.iter().enumerate() {
+            input.data.set_f64(idx, v);
+        }
+        let id = memory_store::put_raster(input);
+        let mut args = ToolArgs::new();
+        args.insert("expression".to_string(), json!(expression));
+        args.insert(
+            "inputs".to_string(),
+            json!([memory_store::make_raster_memory_path(&id)]),
+        );
+        let run_res = RasterCalculatorTool.run(&args, &make_ctx());
+        memory_store::remove_raster_by_id(&id);
+        let result = run_res?;
+        let locator = result.outputs["output"]["path"].as_str().unwrap().to_string();
+        let out = memory_store::raster_path_to_id(&locator)
+            .and_then(memory_store::get_raster_by_id)
+            .expect("output raster should be in the memory store");
+        memory_store::remove_raster_by_path(&locator);
+        Ok((out, result))
+    }
+
+    #[test]
+    fn raster_calculator_plain_math_functions_match_prefixed() {
+        let v = [-4.0, -1.0, 0.0, 1.0, 4.0, 9.0, 16.0, 25.0, -9.0];
+        let pos = [4.0, 1.0, 0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 9.0];
+
+        let eval_cells = |expr: &str, data: &[f64]| -> (Vec<f64>, ToolRunResult) {
+            let (out, res) = run_raster_calculator_on_grid(expr, 3, 3, data).unwrap();
+            let vals = (0..9).map(|i| out.data.get_f64(i)).collect();
+            (vals, res)
+        };
+
+        let (plain_sqrt, res_sqrt) = eval_cells("sqrt('pos')", &pos);
+        let (prefixed_sqrt, _) = eval_cells("math::sqrt('pos')", &pos);
+        assert_eq!(plain_sqrt, vec![2.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 3.0]);
+        assert_eq!(plain_sqrt, prefixed_sqrt);
+        assert!(!res_sqrt.outputs.contains_key("evaluation_errors"));
+
+        let (plain_abs, _) = eval_cells("abs('v')", &v);
+        let (prefixed_abs, _) = eval_cells("math::abs('v')", &v);
+        assert_eq!(plain_abs, vec![4.0, 1.0, 0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 9.0]);
+        assert_eq!(plain_abs, prefixed_abs);
+
+        let (plain_pow, _) = eval_cells("pow('pos', 0.5)", &pos);
+        let (prefixed_pow, _) = eval_cells("math::pow('pos', 0.5)", &pos);
+        assert_eq!(plain_pow, vec![2.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 3.0]);
+        assert_eq!(plain_pow, prefixed_pow);
+
+        // Raster name matching a function name is still substituted cleanly.
+        let (named_sqrt, _) = eval_cells("sqrt('sqrt')", &pos);
+        assert_eq!(named_sqrt, plain_sqrt);
+
+        // Quoted strings and already-prefixed calls are untouched.
+        assert_eq!(
+            normalize_conditional_expression("math::sqrt(value0) + sqrt(value0)"),
+            "math::sqrt(value0) + math::sqrt(value0)"
+        );
+        assert_eq!(
+            normalize_conditional_expression("\"sqrt(value0)\""),
+            "\"sqrt(value0)\""
+        );
+    }
+
+    #[test]
+    fn raster_calculator_rejects_unknown_functions() {
+        let pos = [4.0, 1.0, 0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 9.0];
+        for (expr, name) in [
+            ("sqrtx('pos')", "sqrtx"),
+            ("int('pos')", "int"),
+            ("math::bogus('pos')", "math::bogus"),
+        ] {
+            let err = run_raster_calculator_on_grid(expr, 3, 3, &pos)
+                .expect_err(&format!("{expr} should be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("unknown function '{name}'")),
+                "unexpected error for {expr}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn raster_calculator_reports_cell_evaluation_errors() {
+        let pos = [4.0, 1.0, 0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 9.0];
+        let (out, res) = run_raster_calculator_on_grid("str::from('pos')", 3, 3, &pos).unwrap();
+        assert_eq!(res.outputs.get("evaluation_errors"), Some(&json!(9)));
+        assert!((0..9).all(|i| out.is_nodata(out.data.get_f64(i))));
     }
 }

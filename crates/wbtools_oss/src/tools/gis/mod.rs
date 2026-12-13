@@ -14501,18 +14501,22 @@ fn dissolve_polygon_group(
         return Ok(Vec::new());
     }
 
-    let max_input_area = polygons
-        .iter()
-        .map(wbtopology::algorithms::measurements::polygon_area)
-        .fold(0.0f64, f64::max);
-    let area_tol = (epsilon.abs().max(1.0e-9) * 10.0).max(max_input_area * 1.0e-6);
+    let mut max_input_area = 0.0f64;
+    let mut total_input_area = 0.0f64;
+    for p in polygons {
+        let a = wbtopology::algorithms::measurements::polygon_area(p);
+        max_input_area = max_input_area.max(a);
+        total_input_area += a;
+    }
+    let eps_floor = epsilon.abs().max(1.0e-12);
+    let area_tol = (max_input_area * 1.0e-6).max(1.0e-12);
 
     let mut parts: Vec<TopoPolygon> = polygon_unary_dissolve(polygons, epsilon)
         .into_iter()
         .map(|dissolved| dissolved.poly)
         .collect();
 
-    if max_input_area > 0.0 {
+    if max_input_area > eps_floor * eps_floor {
         let out_area: f64 = parts
             .iter()
             .map(wbtopology::algorithms::measurements::polygon_area)
@@ -14537,7 +14541,10 @@ fn dissolve_polygon_group(
                 .iter()
                 .map(wbtopology::algorithms::measurements::polygon_area)
                 .sum();
-            if !fallback.is_empty() && fallback_area >= out_area {
+            if !fallback.is_empty()
+                && fallback_area >= out_area
+                && fallback_area <= total_input_area + area_tol
+            {
                 parts = fallback;
             }
         }
@@ -36307,13 +36314,20 @@ mod tests {
             for cw in [false, true] {
                 let mut ab_layer = wbvector::Layer::new("ab".to_string());
                 ab_layer.geom_type = Some(wbvector::GeometryType::Polygon);
+                let mut ab_expected_polys = Vec::new();
                 for pts in [&a_pts, &b_pts] {
+                    let geom = make_geom(pts, ox, oy, cw);
+                    extract_polygons_from_geometry(&geom, &mut ab_expected_polys).unwrap();
                     ab_layer.push(wbvector::Feature {
                         fid: 0,
-                        geometry: Some(make_geom(pts, ox, oy, cw)),
+                        geometry: Some(geom),
                         attributes: Vec::new(),
                     });
                 }
+                let expected_ab_area: f64 = ab_expected_polys
+                    .iter()
+                    .map(wbtopology::algorithms::measurements::polygon_area)
+                    .sum();
                 let ab_path = vector_memory_store::make_vector_memory_path(
                     &vector_memory_store::put_vector(ab_layer),
                 );
@@ -36335,19 +36349,26 @@ mod tests {
                     .map(wbtopology::algorithms::measurements::polygon_area)
                     .sum();
                 assert!(
-                    (area - 199.05).abs() < 0.05,
-                    "{label} cw={cw}: unexpected A+B area {area}"
+                    (area - expected_ab_area).abs() < 1.0e-3,
+                    "{label} cw={cw}: unexpected A+B area {area} (expected {expected_ab_area})"
                 );
 
                 let mut abc_layer = wbvector::Layer::new("abc".to_string());
                 abc_layer.geom_type = Some(wbvector::GeometryType::Polygon);
+                let mut abc_expected_polys = Vec::new();
                 for pts in [&a_pts, &b_pts, &c_pts] {
+                    let geom = make_geom(pts, ox, oy, cw);
+                    extract_polygons_from_geometry(&geom, &mut abc_expected_polys).unwrap();
                     abc_layer.push(wbvector::Feature {
                         fid: 0,
-                        geometry: Some(make_geom(pts, ox, oy, cw)),
+                        geometry: Some(geom),
                         attributes: Vec::new(),
                     });
                 }
+                let expected_abc_area: f64 = abc_expected_polys
+                    .iter()
+                    .map(wbtopology::algorithms::measurements::polygon_area)
+                    .sum();
                 let abc_path = vector_memory_store::make_vector_memory_path(
                     &vector_memory_store::put_vector(abc_layer),
                 );
@@ -36369,8 +36390,8 @@ mod tests {
                     .map(wbtopology::algorithms::measurements::polygon_area)
                     .sum();
                 assert!(
-                    (area - 298.58).abs() < 0.05,
-                    "{label} cw={cw}: unexpected A+B+C area {area}"
+                    (area - expected_abc_area).abs() < 1.0e-3,
+                    "{label} cw={cw}: unexpected A+B+C area {area} (expected {expected_abc_area})"
                 );
             }
         }

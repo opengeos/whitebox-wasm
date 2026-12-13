@@ -8009,6 +8009,8 @@ impl Tool for TrendSurfaceVectorPointsTool {
 // RasterCalculatorTool
 // ─────────────────────────────────────────────────────────────────────────────
 
+const RASTER_CALCULATOR_EXPRESSION_DOC: &str = "Math expression with quoted raster names, e.g. ('nir' - 'red') / ('nir' + 'red'). Supports evalexpr operators, top-level functions (floor, ceil, round, min, max, if), and math functions (with or without math:: prefix): sqrt, abs, pow, ln, log(x, base), log2, log10, exp, exp2, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, hypot, cbrt, is_nan, is_finite, is_infinite, is_normal.";
+
 impl Tool for RasterCalculatorTool {
     fn metadata(&self) -> ToolMetadata {
         ToolMetadata {
@@ -8020,7 +8022,7 @@ impl Tool for RasterCalculatorTool {
             params: vec![
                 ToolParamSpec {
                     name: "expression",
-                    description: "Math expression with quoted raster names, e.g. ('nir' - 'red') / ('nir' + 'red'). Supports evalexpr operators and functions: sqrt, abs, pow, ln, log, log2, log10, exp, exp2, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, hypot, cbrt, floor, ceil, round, min, max, if (with or without math:: prefix).",
+                    description: RASTER_CALCULATOR_EXPRESSION_DOC,
                     required: true,
                 },
                 ToolParamSpec { name: "inputs", description: "Ordered list of input raster paths matching quoted names in the expression.", required: true },
@@ -8045,7 +8047,7 @@ impl Tool for RasterCalculatorTool {
             params: vec![
                 ToolParamDescriptor {
                     name: "expression".to_string(),
-                    description: "Math expression with quoted raster variable names, e.g. ('nir' - 'red') / ('nir' + 'red'). Supports evalexpr operators and functions: sqrt, abs, pow, ln, log, log2, log10, exp, exp2, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, hypot, cbrt, floor, ceil, round, min, max, if (with or without math:: prefix).".to_string(),
+                    description: RASTER_CALCULATOR_EXPRESSION_DOC.to_string(),
                     required: true,
                 },
                 ToolParamDescriptor { name: "inputs".to_string(), description: "Ordered input raster paths.".to_string(), required: true },
@@ -8269,17 +8271,18 @@ impl Tool for RasterCalculatorTool {
             })
             .collect();
 
-        let eval_errors: usize = row_results.iter().map(|(_, errs, _)| *errs).sum();
-        let first_error: Option<String> = row_results
-            .iter()
-            .find_map(|(_, _, err)| err.clone());
-        let flat_results: Vec<f64> = row_results
-            .into_par_iter()
-            .flat_map(|(row_vals, _, _)| row_vals)
-            .collect();
-
-        for (idx, &out_val) in flat_results.iter().enumerate() {
-            output.data.set_f64(idx, out_val);
+        let mut eval_errors = 0usize;
+        let mut first_error: Option<String> = None;
+        let mut idx = 0usize;
+        for (row_vals, row_errs, row_err) in row_results {
+            eval_errors += row_errs;
+            if first_error.is_none() {
+                first_error = row_err;
+            }
+            for out_val in row_vals {
+                output.data.set_f64(idx, out_val);
+                idx += 1;
+            }
         }
 
         if eval_errors > 0 {

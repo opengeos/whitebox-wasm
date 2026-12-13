@@ -85,8 +85,11 @@ pub fn node_linestrings(lines: &[LineString], epsilon: f64) -> Vec<LineString> {
     )
 }
 
-/// Split linestrings into noded fragments using explicit strategy options.
-pub fn node_linestrings_with_options(lines: &[LineString], options: NodingOptions) -> Vec<LineString> {
+/// Compute the effective tolerance and snap precision model used by [`node_linestrings_with_options`].
+pub(crate) fn effective_noding_precision(
+    lines: &[LineString],
+    options: NodingOptions,
+) -> (f64, Option<PrecisionModel>) {
     let max_abs = max_abs_coord_in_lines(lines);
     let coord_floor = (max_abs * 1.0e-12).max(1.0e-12);
     let eps = options.epsilon.abs().max(coord_floor);
@@ -101,6 +104,12 @@ pub fn node_linestrings_with_options(lines: &[LineString], options: NodingOption
         // For other strategies, only apply precision if explicitly provided.
         _ => options.precision,
     };
+    (eps, snap_precision)
+}
+
+/// Split linestrings into noded fragments using explicit strategy options.
+pub fn node_linestrings_with_options(lines: &[LineString], options: NodingOptions) -> Vec<LineString> {
+    let (eps, snap_precision) = effective_noding_precision(lines, options);
     let prepared_lines = if let Some(precision) = snap_precision {
         apply_precision_lines(lines, precision)
     } else {

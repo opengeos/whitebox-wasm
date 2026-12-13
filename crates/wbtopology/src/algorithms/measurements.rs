@@ -13,11 +13,16 @@ pub fn ring_signed_area(coords: &[Coord]) -> f64 {
     if n < 3 {
         return 0.0;
     }
+    let ox = coords[0].x;
+    let oy = coords[0].y;
     let mut sum = 0.0;
     for i in 0..n {
         let j = (i + 1) % n;
-        sum += coords[i].x * coords[j].y;
-        sum -= coords[j].x * coords[i].y;
+        let ax = coords[i].x - ox;
+        let ay = coords[i].y - oy;
+        let bx = coords[j].x - ox;
+        let by = coords[j].y - oy;
+        sum += ax * by - bx * ay;
     }
     sum * 0.5
 }
@@ -47,19 +52,29 @@ pub fn ring_centroid(coords: &[Coord]) -> Option<Coord> {
     if n < 3 {
         return None;
     }
-    let area2 = ring_signed_area(coords) * 2.0;
-    if area2.abs() < f64::EPSILON {
-        return None;
-    }
+    let ox = coords[0].x;
+    let oy = coords[0].y;
+    let mut area2 = 0.0f64;
     let mut cx = 0.0f64;
     let mut cy = 0.0f64;
     for i in 0..n {
         let j = (i + 1) % n;
-        let cross = coords[i].x * coords[j].y - coords[j].x * coords[i].y;
-        cx += (coords[i].x + coords[j].x) * cross;
-        cy += (coords[i].y + coords[j].y) * cross;
+        let ax = coords[i].x - ox;
+        let ay = coords[i].y - oy;
+        let bx = coords[j].x - ox;
+        let by = coords[j].y - oy;
+        let cross = ax * by - bx * ay;
+        area2 += cross;
+        cx += (ax + bx) * cross;
+        cy += (ay + by) * cross;
     }
-    Some(Coord::xy(cx / (3.0 * area2), cy / (3.0 * area2)))
+    if area2.abs() < f64::EPSILON {
+        return None;
+    }
+    Some(Coord::xy(
+        ox + cx / (3.0 * area2),
+        oy + cy / (3.0 * area2),
+    ))
 }
 
 /// Centroid of a polygon (exterior ring only; holes shift the result slightly

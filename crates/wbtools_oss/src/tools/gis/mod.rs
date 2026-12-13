@@ -85,7 +85,8 @@ use wbtopology::{
     delaunay_triangulation,
     PreparedSibsonInterpolator,
     polygonize_linework, PolygonizeOptions,
-    polygon_intersection, polygon_unary_dissolve, polygon_unary_union_with_options,
+    polygon_intersection, polygon_unary_dissolve, polygon_unary_dissolve_with_options,
+    polygon_unary_union_with_options,
     UnaryDissolveOptions, UnaryDissolveStrategy,
     NodingOptions, NodingStrategy,
     voronoi_diagram,
@@ -14464,10 +14465,7 @@ impl Tool for DissolveTool {
         if dissolve_field_index.is_some() {
             let total_groups = grouped_polygons.len().max(1);
             for (group_idx, (field_value, polygons)) in grouped_polygons.into_iter().enumerate() {
-                let parts: Vec<TopoPolygon> = polygon_unary_dissolve(&polygons, epsilon)
-                    .into_iter()
-                    .map(|dissolved| dissolved.poly)
-                    .collect();
+                let parts = dissolve_polygon_group(&polygons, epsilon, ctx)?;
                 if let Some(geometry) = polygons_to_wb_geometry(parts) {
                     output.push(wbvector::Feature {
                         fid: next_fid,
@@ -14479,10 +14477,7 @@ impl Tool for DissolveTool {
                 coalescer.emit_unit_fraction(ctx.progress, (group_idx + 1) as f64 / total_groups as f64);
             }
         } else {
-            let parts: Vec<TopoPolygon> = polygon_unary_dissolve(&all_polygons, epsilon)
-                .into_iter()
-                .map(|dissolved| dissolved.poly)
-                .collect();
+            let parts = dissolve_polygon_group(&all_polygons, epsilon, ctx)?;
             if let Some(geometry) = polygons_to_wb_geometry(parts) {
                 output.push(wbvector::Feature {
                     fid: next_fid,
@@ -14495,6 +14490,65 @@ impl Tool for DissolveTool {
         let output_locator = write_vector_output(&output, output_path.trim())?;
         Ok(build_vector_result(output_locator))
     }
+}
+
+fn dissolve_polygon_group(
+    polygons: &[TopoPolygon],
+    epsilon: f64,
+    ctx: &ToolContext,
+) -> Result<Vec<TopoPolygon>, ToolError> {
+    if polygons.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let max_input_area = polygons
+        .iter()
+        .map(wbtopology::algorithms::measurements::polygon_area)
+        .fold(0.0f64, f64::max);
+    let area_tol = (epsilon.abs().max(1.0e-9) * 10.0).max(max_input_area * 1.0e-6);
+
+    let mut parts: Vec<TopoPolygon> = polygon_unary_dissolve(polygons, epsilon)
+        .into_iter()
+        .map(|dissolved| dissolved.poly)
+        .collect();
+
+    if max_input_area > 0.0 {
+        let out_area: f64 = parts
+            .iter()
+            .map(wbtopology::algorithms::measurements::polygon_area)
+            .sum();
+        if parts.is_empty() || out_area + area_tol < max_input_area {
+            ctx.progress.info(&format!(
+                "dissolve: graph strategy produced insufficient area ({:.6} < {:.6}); falling back to cascaded dissolve",
+                out_area, max_input_area
+            ));
+            let fallback: Vec<TopoPolygon> = polygon_unary_dissolve_with_options(
+                polygons,
+                UnaryDissolveOptions {
+                    epsilon,
+                    strategy: UnaryDissolveStrategy::CascadedHeuristic,
+                    ..UnaryDissolveOptions::default()
+                },
+            )
+            .into_iter()
+            .map(|dissolved| dissolved.poly)
+            .collect();
+            let fallback_area: f64 = fallback
+                .iter()
+                .map(wbtopology::algorithms::measurements::polygon_area)
+                .sum();
+            if !fallback.is_empty() && fallback_area >= out_area {
+                parts = fallback;
+            }
+        }
+        if parts.is_empty() {
+            return Err(ToolError::Execution(
+                "dissolve produced an empty result from non-empty input polygons".to_string(),
+            ));
+        }
+    }
+
+    Ok(parts)
 }
 
 impl Tool for SymmetricalDifferenceTool {
@@ -36211,6 +36265,114 @@ mod tests {
         match output.features[0].geometry.as_ref().expect("geometry") {
             wbvector::Geometry::MultiPolygon(parts) => assert_eq!(parts.len(), 2),
             other => panic!("expected a MultiPolygon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dissolve_utm_adjacent_squares_preserves_area_both_orientations() {
+        let a_pts = [
+            (166031.45289074158, 0.0),
+            (166031.45289115002, 9.942800316698518),
+            (166021.44308094907, 9.942801139186042),
+            (166021.44308054057, 0.0),
+        ];
+        let b_pts = [
+            (166041.46270011464, 0.0),
+            (166041.46270052315, 9.942799494235743),
+            (166031.45289115002, 9.942800316698518),
+            (166031.45289074158, 0.0),
+        ];
+        let c_pts = [
+            (166131.5509472153, 0.0),
+            (166131.55094762368, 9.94279209318416),
+            (166121.54114570172, 9.942792915424254),
+            (166121.54114529333, 0.0),
+        ];
+        let make_geom = |pts: &[(f64, f64)], ox: f64, oy: f64, cw: bool| {
+            let mut ring: Vec<wbvector::Coord> = pts
+                .iter()
+                .map(|&(x, y)| wbvector::Coord::xy(x + ox, y + oy))
+                .collect();
+            ring.push(ring[0].clone());
+            if cw {
+                ring.reverse();
+            }
+            wbvector::Geometry::Polygon {
+                exterior: wbvector::Ring::new(ring),
+                interiors: Vec::new(),
+            }
+        };
+
+        for (label, ox, oy) in [("utm_equator", 0.0, 0.0), ("utm_midlat", 350_000.0, 5_000_000.0)] {
+            for cw in [false, true] {
+                let mut ab_layer = wbvector::Layer::new("ab".to_string());
+                ab_layer.geom_type = Some(wbvector::GeometryType::Polygon);
+                for pts in [&a_pts, &b_pts] {
+                    ab_layer.push(wbvector::Feature {
+                        fid: 0,
+                        geometry: Some(make_geom(pts, ox, oy, cw)),
+                        attributes: Vec::new(),
+                    });
+                }
+                let ab_path = vector_memory_store::make_vector_memory_path(
+                    &vector_memory_store::put_vector(ab_layer),
+                );
+                let mut args = ToolArgs::new();
+                args.insert("input".to_string(), json!(ab_path));
+                let result = run_vector_tool(&DissolveTool, &args).expect("dissolve AB");
+                let out_path = result.outputs["path"].as_str().expect("output path");
+                let out = vector_memory_store::get_vector_arc_by_path(out_path).expect("out");
+                assert_eq!(out.len(), 1, "{label} cw={cw}: expected 1 feature for A+B");
+                let mut out_polys = Vec::new();
+                extract_polygons_from_geometry(
+                    out.features[0].geometry.as_ref().expect("geom"),
+                    &mut out_polys,
+                )
+                .unwrap();
+                assert_eq!(out_polys.len(), 1, "{label} cw={cw}: expected 1 merged polygon for A+B");
+                let area: f64 = out_polys
+                    .iter()
+                    .map(wbtopology::algorithms::measurements::polygon_area)
+                    .sum();
+                assert!(
+                    (area - 199.05).abs() < 0.05,
+                    "{label} cw={cw}: unexpected A+B area {area}"
+                );
+
+                let mut abc_layer = wbvector::Layer::new("abc".to_string());
+                abc_layer.geom_type = Some(wbvector::GeometryType::Polygon);
+                for pts in [&a_pts, &b_pts, &c_pts] {
+                    abc_layer.push(wbvector::Feature {
+                        fid: 0,
+                        geometry: Some(make_geom(pts, ox, oy, cw)),
+                        attributes: Vec::new(),
+                    });
+                }
+                let abc_path = vector_memory_store::make_vector_memory_path(
+                    &vector_memory_store::put_vector(abc_layer),
+                );
+                let mut args = ToolArgs::new();
+                args.insert("input".to_string(), json!(abc_path));
+                let result = run_vector_tool(&DissolveTool, &args).expect("dissolve ABC");
+                let out_path = result.outputs["path"].as_str().expect("output path");
+                let out = vector_memory_store::get_vector_arc_by_path(out_path).expect("out");
+                assert_eq!(out.len(), 1, "{label} cw={cw}: expected 1 feature for A+B+C");
+                let mut out_polys = Vec::new();
+                extract_polygons_from_geometry(
+                    out.features[0].geometry.as_ref().expect("geom"),
+                    &mut out_polys,
+                )
+                .unwrap();
+                assert_eq!(out_polys.len(), 2, "{label} cw={cw}: expected 2 parts for A+B+C");
+                let area: f64 = out_polys
+                    .iter()
+                    .map(wbtopology::algorithms::measurements::polygon_area)
+                    .sum();
+                assert!(
+                    (area - 298.58).abs() < 0.05,
+                    "{label} cw={cw}: unexpected A+B+C area {area}"
+                );
+            }
         }
     }
 

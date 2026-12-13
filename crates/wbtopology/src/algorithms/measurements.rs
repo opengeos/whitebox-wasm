@@ -13,8 +13,7 @@ pub fn ring_signed_area(coords: &[Coord]) -> f64 {
     if n < 3 {
         return 0.0;
     }
-    let ox = coords[0].x;
-    let oy = coords[0].y;
+    let (ox, oy) = ring_local_origin(coords);
     let mut sum = 0.0;
     for i in 0..n {
         let j = (i + 1) % n;
@@ -25,6 +24,15 @@ pub fn ring_signed_area(coords: &[Coord]) -> f64 {
         sum += ax * by - bx * ay;
     }
     sum * 0.5
+}
+
+fn ring_local_origin(coords: &[Coord]) -> (f64, f64) {
+    coords
+        .iter()
+        .filter(|c| c.x.is_finite() && c.y.is_finite())
+        .min_by(|a, b| (a.x.abs() + a.y.abs()).total_cmp(&(b.x.abs() + b.y.abs())))
+        .map(|c| (c.x, c.y))
+        .unwrap_or((0.0, 0.0))
 }
 
 /// Absolute (unsigned) area of a closed ring.
@@ -52,8 +60,7 @@ pub fn ring_centroid(coords: &[Coord]) -> Option<Coord> {
     if n < 3 {
         return None;
     }
-    let ox = coords[0].x;
-    let oy = coords[0].y;
+    let (ox, oy) = ring_local_origin(coords);
     let mut area2 = 0.0f64;
     let mut cx = 0.0f64;
     let mut cy = 0.0f64;

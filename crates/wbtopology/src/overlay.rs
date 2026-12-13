@@ -166,18 +166,18 @@ fn classify_overlay_faces(a: &Polygon, b: &Polygon, eps: f64) -> ClassifiedFaces
         precision: None,
     };
     let (noding_eps, snap_precision) = effective_noding_precision(&boundaries, noding_opts);
-    let snap_step = snap_precision.map(|p| p.epsilon() * 2.0).unwrap_or(0.0);
-    let graph_eps = noding_eps.max(snap_step);
+    let topo_eps = noding_eps;
+    let delta_eps = noding_eps.max(snap_precision.map(|p| p.epsilon() * 0.8).unwrap_or(0.0));
 
     let noded = node_linestrings_with_options(&boundaries, noding_opts);
-    let noded_segments = segmentize_noded_lines(&noded, graph_eps);
+    let noded_segments = segmentize_noded_lines(&noded, topo_eps);
     let dedupe_for_shell_only = local_a.holes.is_empty() && local_b.holes.is_empty();
     let noded = if dedupe_for_shell_only {
-        dedupe_noded_segments(&noded_segments, graph_eps)
+        dedupe_noded_segments(&noded_segments, topo_eps)
     } else {
         noded_segments
     };
-    let graph = TopologyGraph::from_noded_linestrings(&noded, graph_eps);
+    let graph = TopologyGraph::from_noded_linestrings(&noded, topo_eps);
 
     let delta_a = match snap_precision {
         Some(prec) => prec.apply_polygon(&local_a),
@@ -193,9 +193,9 @@ fn classify_overlay_faces(a: &Polygon, b: &Polygon, eps: f64) -> ClassifiedFaces
     // For hole-bearing overlays, classify extracted arrangement faces by representative
     // point containment. For shell-only overlays, keep BFS depth propagation for parity.
     let (rings_with_edges, in_a, in_b) = if hole_bearing {
-        let rings_with_edges = extract_faces_without_exterior_cycle(&graph, graph_eps);
-        let state_a = classify_hole_bearing_face_states(&graph, &rings_with_edges, &delta_a, graph_eps);
-        let state_b = classify_hole_bearing_face_states(&graph, &rings_with_edges, &delta_b, graph_eps);
+        let rings_with_edges = extract_faces_without_exterior_cycle(&graph, topo_eps);
+        let state_a = classify_hole_bearing_face_states(&graph, &rings_with_edges, &delta_a, delta_eps);
+        let state_b = classify_hole_bearing_face_states(&graph, &rings_with_edges, &delta_b, delta_eps);
         let in_a: Vec<bool> = state_a.iter().map(|s| state_is_inside(*s)).collect();
         let in_b: Vec<bool> = state_b.iter().map(|s| state_is_inside(*s)).collect();
 
@@ -215,7 +215,7 @@ fn classify_overlay_faces(a: &Polygon, b: &Polygon, eps: f64) -> ClassifiedFaces
         // rings (outer boundary / hole inner-boundary cycles) are NOT mapped, so
         // their `sym` edges report `edge_to_face[sym] == MAX` — that is the signal
         // used by the BFS to identify faces adjacent to the exterior.
-        let rings_with_edges = extract_bounded_faces_with_edges(&graph, graph_eps);
+        let rings_with_edges = extract_bounded_faces_with_edges(&graph, topo_eps);
         let n_edges = graph.edges.len();
 
         // Map edge id → face index.
@@ -235,7 +235,7 @@ fn classify_overlay_faces(a: &Polygon, b: &Polygon, eps: f64) -> ClassifiedFaces
             &edge_to_face,
             &delta_a,
             n_edges,
-            graph_eps,
+            delta_eps,
             false,
         );
         let depth_b = classify_overlay_faces_depth(
@@ -244,7 +244,7 @@ fn classify_overlay_faces(a: &Polygon, b: &Polygon, eps: f64) -> ClassifiedFaces
             &edge_to_face,
             &delta_b,
             n_edges,
-            graph_eps,
+            delta_eps,
             false,
         );
 
@@ -573,10 +573,19 @@ fn extract_faces_without_exterior_cycle(
     // Some arrangements can emit the same face cycle multiple times with
     // different start vertices and/or opposite winding. Deduplicate by a
     // canonical quantized ring key before selecting bounded faces.
+    // Use one shared quantization scale across all faces in the arrangement
+    // so distinct rings at different coordinate magnitudes never collide.
+    let max_abs = raw_faces
+        .iter()
+        .flat_map(|(ring, _)| ring.coords.iter())
+        .filter(|c| c.x.is_finite() && c.y.is_finite())
+        .fold(0.0f64, |acc, c| acc.max(c.x.abs()).max(c.y.abs()));
+    let key_scale = quantization_scale(max_abs, eps);
+
     let mut seen = HashSet::<String>::new();
     let mut faces = Vec::<(LineString, Vec<usize>)>::new();
     for (ring, edges) in raw_faces.drain(..) {
-        let key = canonical_oriented_ring_key(&ring.coords, eps);
+        let key = canonical_oriented_ring_key_with_scale(&ring.coords, key_scale);
         if seen.insert(key) {
             faces.push((ring, edges));
         }
@@ -612,10 +621,17 @@ fn extract_bounded_faces_with_edges(
         .filter(|(ring, _)| ring_signed_area(&ring.coords).abs() > area_min)
         .collect();
 
+    let max_abs = raw_faces
+        .iter()
+        .flat_map(|(ring, _)| ring.coords.iter())
+        .filter(|c| c.x.is_finite() && c.y.is_finite())
+        .fold(0.0f64, |acc, c| acc.max(c.x.abs()).max(c.y.abs()));
+    let key_scale = quantization_scale(max_abs, eps);
+
     let mut seen = HashSet::<String>::new();
     let mut faces = Vec::<(LineString, Vec<usize>)>::new();
     for (ring, edges) in raw_faces.drain(..) {
-        let key = canonical_ring_key(&ring.coords, eps);
+        let key = canonical_ring_key_with_scale(&ring.coords, key_scale);
         if seen.insert(key) {
             faces.push((ring, edges));
         }
@@ -627,16 +643,11 @@ fn quantization_scale(max_abs: f64, eps: f64) -> f64 {
     eps.max((max_abs * 1.0e-12).max(1.0e-12))
 }
 
-fn canonical_ring_key(coords: &[Coord], eps: f64) -> String {
+fn canonical_ring_key_with_scale(coords: &[Coord], scale: f64) -> String {
     if coords.len() < 2 {
         return String::new();
     }
 
-    let max_abs = coords
-        .iter()
-        .filter(|c| c.x.is_finite() && c.y.is_finite())
-        .fold(0.0f64, |acc, c| acc.max(c.x.abs()).max(c.y.abs()));
-    let scale = quantization_scale(max_abs, eps);
     let mut pts = Vec::<(i64, i64)>::new();
     for c in coords.iter().take(coords.len().saturating_sub(1)) {
         let qx = (c.x / scale).round() as i64;
@@ -661,16 +672,11 @@ fn canonical_ring_key(coords: &[Coord], eps: f64) -> String {
         .join(";")
 }
 
-fn canonical_oriented_ring_key(coords: &[Coord], eps: f64) -> String {
+fn canonical_oriented_ring_key_with_scale(coords: &[Coord], scale: f64) -> String {
     if coords.len() < 2 {
         return String::new();
     }
 
-    let max_abs = coords
-        .iter()
-        .filter(|c| c.x.is_finite() && c.y.is_finite())
-        .fold(0.0f64, |acc, c| acc.max(c.x.abs()).max(c.y.abs()));
-    let scale = quantization_scale(max_abs, eps);
     let mut pts = Vec::<(i64, i64)>::new();
     for c in coords.iter().take(coords.len().saturating_sub(1)) {
         let qx = (c.x / scale).round() as i64;
@@ -691,6 +697,13 @@ fn canonical_oriented_ring_key(coords: &[Coord], eps: f64) -> String {
 }
 
 fn dedupe_noded_segments(lines: &[LineString], eps: f64) -> Vec<LineString> {
+    let max_abs = lines
+        .iter()
+        .flat_map(|ls| ls.coords.iter())
+        .filter(|c| c.x.is_finite() && c.y.is_finite())
+        .fold(0.0f64, |acc, c| acc.max(c.x.abs()).max(c.y.abs()));
+    let key_scale = quantization_scale(max_abs, eps);
+
     let mut seen = HashSet::<String>::new();
     let mut out = Vec::<LineString>::new();
 
@@ -704,7 +717,7 @@ fn dedupe_noded_segments(lines: &[LineString], eps: f64) -> Vec<LineString> {
             continue;
         }
 
-        let key = canonical_segment_key(a, b, eps);
+        let key = canonical_segment_key_with_scale(a, b, key_scale);
         if seen.insert(key) {
             out.push(ls.clone());
         }
@@ -738,9 +751,7 @@ fn segmentize_noded_lines(lines: &[LineString], eps: f64) -> Vec<LineString> {
     out
 }
 
-fn canonical_segment_key(a: Coord, b: Coord, eps: f64) -> String {
-    let max_abs = a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
-    let scale = quantization_scale(max_abs, eps);
+fn canonical_segment_key_with_scale(a: Coord, b: Coord, scale: f64) -> String {
     let qa = ((a.x / scale).round() as i64, (a.y / scale).round() as i64);
     let qb = ((b.x / scale).round() as i64, (b.y / scale).round() as i64);
     let (u, v) = if qa <= qb { (qa, qb) } else { (qb, qa) };
@@ -843,24 +854,26 @@ pub fn polygon_sym_diff_faces(a: &Polygon, b: &Polygon, epsilon: f64) -> Vec<Pol
 /// This merges adjacent selected faces by canceling shared interior boundaries.
 pub fn polygon_overlay(a: &Polygon, b: &Polygon, operation: OverlayOp, epsilon: f64) -> Vec<Polygon> {
     let eps = normalized_eps(epsilon);
+    // Run the containment fast path on the original inputs so a small contained
+    // polygon is returned verbatim without any translation roundoff.
+    if let Some(result) = containment_overlay(a, b, operation, eps) {
+        return normalize_polygons(result, eps);
+    }
+
     let origin = local_origin_for_pair(a, b);
     let local_a = translate_polygon(a, -origin.x, -origin.y);
     let local_b = translate_polygon(b, -origin.x, -origin.y);
 
-    let local_result = if let Some(result) = containment_overlay(&local_a, &local_b, operation, eps) {
-        result
+    let hole_result = if !local_a.holes.is_empty() || !local_b.holes.is_empty() {
+        overlay_hole_bearing_by_edge_labels(&local_a, &local_b, operation, eps)
     } else {
-        let hole_result = if !local_a.holes.is_empty() || !local_b.holes.is_empty() {
-            overlay_hole_bearing_by_edge_labels(&local_a, &local_b, operation, eps)
-        } else {
-            None
-        };
-        match hole_result {
-            Some(result) => result,
-            None => {
-                let faces = polygon_overlay_faces(&local_a, &local_b, operation, eps);
-                dissolve_faces(&faces, eps)
-            }
+        None
+    };
+    let local_result = match hole_result {
+        Some(result) => result,
+        None => {
+            let faces = polygon_overlay_faces(&local_a, &local_b, operation, eps);
+            dissolve_faces(&faces, eps)
         }
     };
 
@@ -1693,7 +1706,8 @@ struct LocalUnaryArrangement {
     origin: Coord,
     local_polys: Vec<Polygon>,
     delta_polys: Vec<Polygon>,
-    graph_eps: f64,
+    topo_eps: f64,
+    delta_eps: f64,
     max_input_area: f64,
     total_input_area: f64,
     area_tol: f64,
@@ -1722,15 +1736,20 @@ fn build_local_unary_arrangement(
         ..noding
     };
     let (noding_eps, snap_precision) = effective_noding_precision(&boundaries, noding_opts);
-    let snap_step = snap_precision.map(|p| p.epsilon() * 2.0).unwrap_or(0.0);
-    let graph_eps = noding_eps.max(snap_step);
+    // Keep edge/face rejection at `topo_eps` (strictly below the grid step for
+    // explicit Fixed precision so 1-cell grid polygons are preserved), while
+    // allowing source-edge midpoint matching within `0.4 * grid_step` (`0.8 *
+    // precision.epsilon()`), which covers snapped intersection midpoints
+    // without crossing to an adjacent grid line.
+    let topo_eps = noding_eps;
+    let delta_eps = noding_eps.max(snap_precision.map(|p| p.epsilon() * 0.8).unwrap_or(0.0));
 
     let noded = node_linestrings_with_options(&boundaries, noding_opts);
-    let noded_segments = segmentize_noded_lines(&noded, graph_eps);
-    let noded = dedupe_noded_segments(&noded_segments, graph_eps);
-    let graph = TopologyGraph::from_noded_linestrings(&noded, graph_eps);
+    let noded_segments = segmentize_noded_lines(&noded, topo_eps);
+    let noded = dedupe_noded_segments(&noded_segments, topo_eps);
+    let graph = TopologyGraph::from_noded_linestrings(&noded, topo_eps);
 
-    let face_rings = extract_faces_without_exterior_cycle(&graph, graph_eps);
+    let face_rings = extract_faces_without_exterior_cycle(&graph, topo_eps);
     let mut max_input_area = 0.0f64;
     let mut total_input_area = 0.0f64;
     for p in &local_polys {
@@ -1741,7 +1760,7 @@ fn build_local_unary_arrangement(
     let area_tol = (max_input_area * 1.0e-6).max(1.0e-12);
 
     // Use source rings snapped to the same precision grid as the noded graph
-    // so edge midpoints match their originating segments within `graph_eps`.
+    // so edge midpoints match their originating segments within `delta_eps`.
     let delta_polys: Vec<Polygon> = match snap_precision {
         Some(prec) => local_polys.iter().map(|p| prec.apply_polygon(p)).collect(),
         None => local_polys.clone(),
@@ -1751,7 +1770,7 @@ fn build_local_unary_arrangement(
         Vec::new()
     } else {
         let mut edge_delta = vec![0i32; graph.edges.len()];
-        compute_unary_edge_deltas(&graph, &delta_polys, graph_eps, &mut edge_delta);
+        compute_unary_edge_deltas(&graph, &delta_polys, delta_eps, &mut edge_delta);
         let included = classify_faces_by_depth(&graph, &face_rings, &edge_delta);
         face_rings
             .into_iter()
@@ -1770,7 +1789,8 @@ fn build_local_unary_arrangement(
         origin,
         local_polys,
         delta_polys,
-        graph_eps,
+        topo_eps,
+        delta_eps,
         max_input_area,
         total_input_area,
         area_tol,
@@ -1788,6 +1808,10 @@ fn unary_dissolve_graph_component(
         return Vec::new();
     }
 
+    // `extract_faces_without_exterior_cycle` extracts flat single-ring faces and
+    // does not punch disconnected interior hole rings out of their enclosing
+    // shell face; route hole-bearing components through the local-origin
+    // cascaded path which delegates to `polygon_overlay`'s hole-aware resolver.
     if polys.iter().any(|p| !p.holes.is_empty()) {
         let origin = local_origin_for_polygons(polys, noding.precision.or(preferred_precision));
         let local_polys: Vec<Polygon> = polys
@@ -1827,16 +1851,16 @@ fn unary_dissolve_graph_component(
             let mut source_indices = Vec::<usize>::new();
             if let Some(env) = poly.envelope() {
                 let padded = Envelope {
-                    min_x: env.min_x - arr.graph_eps,
-                    min_y: env.min_y - arr.graph_eps,
-                    max_x: env.max_x + arr.graph_eps,
-                    max_y: env.max_y + arr.graph_eps,
+                    min_x: env.min_x - arr.delta_eps,
+                    min_y: env.min_y - arr.delta_eps,
+                    max_x: env.max_x + arr.delta_eps,
+                    max_y: env.max_y + arr.delta_eps,
                 };
                 for idx in source_index.query_envelope(padded) {
                     if idx >= arr.delta_polys.len() {
                         continue;
                     }
-                    if polygons_overlap_fast(&poly, &arr.delta_polys[idx], arr.graph_eps) {
+                    if polygons_overlap_fast(&poly, &arr.delta_polys[idx], arr.delta_eps) {
                         source_indices.push(idx);
                     }
                 }
@@ -1846,11 +1870,14 @@ fn unary_dissolve_graph_component(
             candidate_groups.push(UnaryDissolveGroup { poly, source_indices });
         }
 
-        dissolve_pre_grouped_cascaded(candidate_groups, arr.graph_eps, preferred_precision)
+        dissolve_pre_grouped_cascaded(candidate_groups, arr.topo_eps, preferred_precision)
     };
 
+    // Conservative lower-bound check: a valid union cannot be smaller than the
+    // largest input polygon (exact union area is unknown ahead of time when
+    // inputs overlap).
     let out_area: f64 = local_out.iter().map(|g| polygon_abs_area(&g.poly)).sum();
-    if arr.max_input_area > arr.graph_eps * arr.graph_eps
+    if arr.max_input_area > arr.topo_eps * arr.topo_eps
         && (local_out.is_empty() || out_area + arr.area_tol < arr.max_input_area)
     {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1862,7 +1889,7 @@ fn unary_dissolve_graph_component(
         let fallback = dissolve_component_cascaded(
             &arr.local_polys,
             &all_indices,
-            arr.graph_eps,
+            arr.topo_eps,
             preferred_precision,
         );
         let fallback_area: f64 = fallback.iter().map(|g| polygon_abs_area(&g.poly)).sum();
@@ -1890,6 +1917,8 @@ fn unary_union_graph_component(
         return Vec::new();
     }
 
+    // See comment in `unary_dissolve_graph_component`: preserve disconnected
+    // interior holes via the local-origin cascaded hole-aware overlay path.
     if polys.iter().any(|p| !p.holes.is_empty()) {
         let origin = local_origin_for_polygons(polys, noding.precision.or(preferred_precision));
         let local_polys: Vec<Polygon> = polys
@@ -1917,11 +1946,11 @@ fn unary_union_graph_component(
         // Graph-driven union already computes included bounded faces from a single
         // noded arrangement. Cancel shared interior edges between adjacent faces and
         // assemble shells/holes directly in O(E) without pairwise overlay union.
-        dissolve_faces(&arr.included_faces, arr.graph_eps)
+        dissolve_faces(&arr.included_faces, arr.topo_eps)
     };
 
     let out_area: f64 = local_out.iter().map(polygon_abs_area).sum();
-    if arr.max_input_area > arr.graph_eps * arr.graph_eps
+    if arr.max_input_area > arr.topo_eps * arr.topo_eps
         && (local_out.is_empty() || out_area + arr.area_tol < arr.max_input_area)
     {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1933,7 +1962,7 @@ fn unary_union_graph_component(
         let fallback = union_component_cascaded(
             &arr.local_polys,
             &all_indices,
-            arr.graph_eps,
+            arr.topo_eps,
             preferred_precision,
         );
         let fallback_area: f64 = fallback.iter().map(polygon_abs_area).sum();
@@ -3229,34 +3258,12 @@ fn classify_point_in_polygon_eps(p: Coord, poly: &Polygon, eps: f64) -> PointInR
     PointInRing::Inside
 }
 
+#[inline]
 fn ring_centroid(coords: &[Coord]) -> Option<Coord> {
     if coords.len() < 4 {
         return None;
     }
-
-    let ox = coords[0].x;
-    let oy = coords[0].y;
-    let mut a2 = 0.0;
-    let mut cx = 0.0;
-    let mut cy = 0.0;
-
-    for i in 0..(coords.len() - 1) {
-        let px = coords[i].x - ox;
-        let py = coords[i].y - oy;
-        let qx = coords[i + 1].x - ox;
-        let qy = coords[i + 1].y - oy;
-        let cross = px * qy - qx * py;
-        a2 += cross;
-        cx += (px + qx) * cross;
-        cy += (py + qy) * cross;
-    }
-
-    if a2.abs() <= 1.0e-18 {
-        return None;
-    }
-
-    let inv = 1.0 / (3.0 * a2);
-    Some(Coord::xy(ox + cx * inv, oy + cy * inv))
+    crate::algorithms::measurements::ring_centroid(coords)
 }
 
 fn representative_point_for_face_ring(coords: &[Coord], eps: f64) -> Option<Coord> {
@@ -3810,21 +3817,12 @@ fn nearly_eq(a: Coord, b: Coord, eps: f64) -> bool {
     (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps
 }
 
+#[inline]
 fn ring_signed_area(coords: &[Coord]) -> f64 {
     if coords.len() < 4 {
         return 0.0;
     }
-    let ox = coords[0].x;
-    let oy = coords[0].y;
-    let mut s = 0.0;
-    for i in 0..(coords.len() - 1) {
-        let ax = coords[i].x - ox;
-        let ay = coords[i].y - oy;
-        let bx = coords[i + 1].x - ox;
-        let by = coords[i + 1].y - oy;
-        s += ax * by - bx * ay;
-    }
-    0.5 * s
+    crate::algorithms::measurements::ring_signed_area(coords)
 }
 
 fn normalize_polygons(mut polys: Vec<Polygon>, eps: f64) -> Vec<Polygon> {
@@ -4228,5 +4226,122 @@ mod tests {
         let area: f64 = out.iter().map(|g| polygon_area(&g.poly)).sum();
         assert!((area - 164.0).abs() <= 1.0e-3, "unexpected hole-bearing dissolve area: {area}");
         assert_eq!(out[0].poly.holes.len(), 1, "hole should be preserved after UTM dissolve");
+    }
+
+    #[test]
+    fn fixed_precision_one_cell_grid_polygons_survive_unary_ops() {
+        let sq = |x0: f64, y0: f64| {
+            Polygon::new(
+                LinearRing::new(vec![
+                    Coord::xy(x0, y0),
+                    Coord::xy(x0 + 1.0, y0),
+                    Coord::xy(x0 + 1.0, y0 + 1.0),
+                    Coord::xy(x0, y0 + 1.0),
+                    Coord::xy(x0, y0),
+                ]),
+                vec![],
+            )
+        };
+        let polys = vec![sq(0.0, 0.0), sq(3.0, 0.0)];
+        let opts = UnaryDissolveOptions {
+            epsilon: 1.0e-9,
+            noding: NodingOptions {
+                epsilon: 1.0e-9,
+                strategy: NodingStrategy::SnapRounding,
+                precision: Some(PrecisionModel::Fixed { scale: 1.0 }),
+            },
+            preferred_union_precision: Some(PrecisionModel::Fixed { scale: 1.0 }),
+            ..UnaryDissolveOptions::default()
+        };
+
+        let dissolved = polygon_unary_dissolve_with_options(&polys, opts);
+        assert_eq!(dissolved.len(), 2, "both 1-cell fixed-precision squares should survive dissolve");
+        let unioned = polygon_unary_union_with_options(&polys, opts);
+        assert_eq!(unioned.len(), 2, "both 1-cell fixed-precision squares should survive union");
+    }
+
+    #[test]
+    fn shared_segment_key_scale_preserves_power_of_two_holes() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64, cw: bool| {
+            let mut pts = vec![
+                Coord::xy(x0, y0),
+                Coord::xy(x1, y0),
+                Coord::xy(x1, y1),
+                Coord::xy(x0, y1),
+                Coord::xy(x0, y0),
+            ];
+            if cw {
+                pts.reverse();
+            }
+            LinearRing::new(pts)
+        };
+        let a = Polygon::new(
+            rect(0.0, 0.0, 10_000.0, 10_000.0, false),
+            vec![
+                rect(2048.0, 2048.0, 3072.0, 3072.0, true),
+                rect(4096.0, 4096.0, 6144.0, 6144.0, true),
+            ],
+        );
+        let b = Polygon::new(rect(12_000.0, 0.0, 16_384.0, 1024.0, false), vec![]);
+
+        let out = polygon_union(&a, &b, 1.0e-9);
+        let expected = polygon_area(&a) + polygon_area(&b);
+        let got: f64 = out.iter().map(polygon_area).sum();
+        assert!(
+            (got - expected).abs() <= 1.0e-3,
+            "union should retain both holes (got area {got}, expected {expected})"
+        );
+    }
+
+    #[test]
+    fn containment_fast_path_preserves_tiny_contained_polygon() {
+        let big = Polygon::new(
+            LinearRing::new(vec![
+                Coord::xy(-(16_777_216.0), -10.0),
+                Coord::xy(10.0, -10.0),
+                Coord::xy(10.0, 10.0),
+                Coord::xy(-(16_777_216.0), 10.0),
+                Coord::xy(-(16_777_216.0), -10.0),
+            ]),
+            vec![],
+        );
+        let w = 2.0f64.powi(-30);
+        let tiny = Polygon::new(
+            LinearRing::new(vec![
+                Coord::xy(0.0, 0.0),
+                Coord::xy(w, 0.0),
+                Coord::xy(w, 1.0),
+                Coord::xy(0.0, 1.0),
+                Coord::xy(0.0, 0.0),
+            ]),
+            vec![],
+        );
+        let inter = polygon_intersection(&big, &tiny, 1.0e-12);
+        assert_eq!(inter.len(), 1);
+        assert!((polygon_area(&inter[0]) - w).abs() <= w * 1.0e-6);
+    }
+
+    #[test]
+    fn mixed_scale_ring_area_and_centroid_are_rotation_invariant() {
+        let big = -16_777_216.0f64;
+        let tiny = 2.0f64.powi(-30);
+        let r1 = vec![
+            Coord::xy(big, big),
+            Coord::xy(0.0, 0.0),
+            Coord::xy(0.0, tiny),
+            Coord::xy(big, big),
+        ];
+        let r2 = vec![
+            Coord::xy(0.0, 0.0),
+            Coord::xy(0.0, tiny),
+            Coord::xy(big, big),
+            Coord::xy(0.0, 0.0),
+        ];
+        let a1 = crate::algorithms::measurements::ring_area(&r1);
+        let a2 = crate::algorithms::measurements::ring_area(&r2);
+        assert!((a1 - 0.0078125).abs() <= 1.0e-9, "a1={a1}");
+        assert!((a2 - 0.0078125).abs() <= 1.0e-9, "a2={a2}");
+        assert!(crate::algorithms::measurements::ring_centroid(&r1).is_some());
+        assert!(crate::algorithms::measurements::ring_centroid(&r2).is_some());
     }
 }

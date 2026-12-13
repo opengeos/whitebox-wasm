@@ -14521,6 +14521,9 @@ fn dissolve_polygon_group(
             .iter()
             .map(wbtopology::algorithms::measurements::polygon_area)
             .sum();
+        // Conservative lower-bound check: a valid union cannot be smaller than
+        // the largest input polygon (exact union area is unknown when inputs
+        // overlap).
         if parts.is_empty() || out_area + area_tol < max_input_area {
             ctx.progress.info(&format!(
                 "dissolve: graph strategy produced insufficient area ({:.6} < {:.6}); falling back to cascaded dissolve",
@@ -14548,11 +14551,12 @@ fn dissolve_polygon_group(
                 parts = fallback;
             }
         }
-        if parts.is_empty() {
-            return Err(ToolError::Execution(
-                "dissolve produced an empty result from non-empty input polygons".to_string(),
-            ));
-        }
+    }
+
+    if parts.is_empty() {
+        return Err(ToolError::Execution(
+            "dissolve produced an empty result from non-empty input polygons".to_string(),
+        ));
     }
 
     Ok(parts)

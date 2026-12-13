@@ -461,69 +461,32 @@ fn translate_math_function_aliases(input: &str) -> String {
     out
 }
 
+const NON_PREFIXED_MATH_BUILTINS: &[&str] = &["floor", "ceil", "round", "min", "max", "if"];
+
 fn is_known_evalexpr_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "math::ln"
-            | "math::log"
-            | "math::log2"
-            | "math::log10"
-            | "math::exp"
-            | "math::exp2"
-            | "math::pow"
-            | "math::cos"
-            | "math::acos"
-            | "math::cosh"
-            | "math::acosh"
-            | "math::sin"
-            | "math::asin"
-            | "math::sinh"
-            | "math::asinh"
-            | "math::tan"
-            | "math::atan"
-            | "math::tanh"
-            | "math::atanh"
-            | "math::atan2"
-            | "math::sqrt"
-            | "math::cbrt"
-            | "math::hypot"
-            | "math::is_nan"
-            | "math::is_finite"
-            | "math::is_infinite"
-            | "math::is_normal"
-            | "math::abs"
-            | "floor"
-            | "round"
-            | "ceil"
-            | "min"
-            | "max"
-            | "if"
-            | "typeof"
-            | "contains"
-            | "contains_any"
-            | "len"
-            | "str::to_lowercase"
-            | "str::to_uppercase"
-            | "str::trim"
-            | "str::from"
-            | "str::substring"
-            | "bitand"
-            | "bitor"
-            | "bitxor"
-            | "bitnot"
-            | "shl"
-            | "shr"
+    let probe = format!("{name}()");
+    !matches!(
+        evalexpr::eval(&probe),
+        Err(evalexpr::EvalexprError::FunctionIdentifierNotFound(_))
+            | Err(evalexpr::EvalexprError::VariableIdentifierNotFound(_))
     )
+}
+
+fn format_available_functions() -> String {
+    let mut names: Vec<&str> = Vec::with_capacity(
+        MATH_FUNCTION_ALIASES.len() + NON_PREFIXED_MATH_BUILTINS.len(),
+    );
+    names.extend_from_slice(MATH_FUNCTION_ALIASES);
+    names.extend_from_slice(NON_PREFIXED_MATH_BUILTINS);
+    names.join(", ")
 }
 
 fn validate_expression_functions(tree: &evalexpr::Node) -> Result<(), ToolError> {
     for func in tree.iter_function_identifiers() {
         if !is_known_evalexpr_builtin(func) {
             return Err(ToolError::Validation(format!(
-                "invalid expression: unknown function '{func}'. Available functions: \
-                 sqrt, abs, pow, ln, log, log2, log10, exp, exp2, sin, cos, tan, \
-                 asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, \
-                 hypot, cbrt, floor, ceil, round, min, max, if (math:: prefix also supported)"
+                "invalid expression: unknown function '{func}'. Available functions: {} (math:: prefix and other evalexpr builtins also supported)",
+                format_available_functions()
             )));
         }
     }
@@ -8224,7 +8187,7 @@ impl Tool for RasterCalculatorTool {
             ..Default::default()
         });
 
-        let row_results: Vec<(Vec<f64>, usize)> = (0..rows)
+        let row_results: Vec<(Vec<f64>, usize, Option<String>)> = (0..rows)
             .into_par_iter()
             .map(|row| {
                 let mut row_context = HashMapContext::new();
@@ -8249,6 +8212,7 @@ impl Tool for RasterCalculatorTool {
 
                 let mut row_vals = Vec::with_capacity(cols);
                 let mut row_eval_errors = 0usize;
+                let mut first_error: Option<String> = None;
                 for col in 0..cols {
                     let idx = row * cols + col;
                     let _ = row_context.set_value("column".to_string(), EvalValue::Float(col as f64));
@@ -8274,8 +8238,20 @@ impl Tool for RasterCalculatorTool {
                         Ok(EvalValue::Boolean(b)) => {
                             if b { 1.0 } else { 0.0 }
                         }
-                        _ => {
+                        Ok(other) => {
                             row_eval_errors += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!(
+                                    "expression returned non-numeric value: {other:?}"
+                                ));
+                            }
+                            out_nodata
+                        }
+                        Err(err) => {
+                            row_eval_errors += 1;
+                            if first_error.is_none() {
+                                first_error = Some(err.to_string());
+                            }
                             out_nodata
                         }
                     };
@@ -8289,14 +8265,17 @@ impl Tool for RasterCalculatorTool {
                     };
                     row_vals.push(if is_input_nodata { out_nodata } else { out_val });
                 }
-                (row_vals, row_eval_errors)
+                (row_vals, row_eval_errors, first_error)
             })
             .collect();
 
-        let eval_errors: usize = row_results.iter().map(|(_, errs)| *errs).sum();
+        let eval_errors: usize = row_results.iter().map(|(_, errs, _)| *errs).sum();
+        let first_error: Option<String> = row_results
+            .iter()
+            .find_map(|(_, _, err)| err.clone());
         let flat_results: Vec<f64> = row_results
             .into_par_iter()
-            .flat_map(|(row_vals, _)| row_vals)
+            .flat_map(|(row_vals, _, _)| row_vals)
             .collect();
 
         for (idx, &out_val) in flat_results.iter().enumerate() {
@@ -8304,10 +8283,14 @@ impl Tool for RasterCalculatorTool {
         }
 
         if eval_errors > 0 {
+            let detail = first_error
+                .map(|msg| format!(" (first error: {msg})"))
+                .unwrap_or_default();
             ctx.progress.info(&format!(
-                "raster_calculator: {} of {} cell(s) failed expression evaluation and were written as NoData",
+                "raster_calculator: {} of {} cell(s) failed expression evaluation and were written as NoData{}",
                 eval_errors,
-                rows * cols
+                rows * cols,
+                detail
             ));
         }
 

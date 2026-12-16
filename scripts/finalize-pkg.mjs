@@ -11,6 +11,11 @@ copyFileSync("LICENSE-MIT", `${PKG}/LICENSE-MIT`);
 copyFileSync("LICENSE-APACHE", `${PKG}/LICENSE-APACHE`);
 copyFileSync("target/THIRD-PARTY-NOTICES.txt", `${PKG}/THIRD-PARTY-NOTICES.txt`);
 const p = JSON.parse(readFileSync(`${PKG}/package.json`, "utf8"));
+// wasm-pack copies Cargo's bare https repository URL; normalize it to the
+// git+https form so `npm publish` no longer auto-corrects package.json.
+if (p.repository?.url && !p.repository.url.startsWith("git+")) {
+  p.repository.url = `git+${p.repository.url.replace(/\/$/, "").replace(/(\.git)?$/, ".git")}`;
+}
 p.dependencies = { ...(p.dependencies || {}), "@bjorn3/browser_wasi_shim": "^0.4.2" };
 const extra = [
   "whitebox-cli.wasm", "tools.mjs", "tools.d.ts",

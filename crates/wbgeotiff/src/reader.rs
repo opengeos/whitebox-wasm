@@ -253,11 +253,15 @@ impl GeoTiff {
             .unwrap_or(1) as u16;
 
         // JPEGTables (347): GDAL and libtiff store the quantization/Huffman
-        // tables here once and leave them out of each JPEG strip/tile.
+        // tables here once and leave them out of each JPEG strip/tile. Every
+        // table JPEG allows fits in 4 KiB; ignore an oversized tag, since it is
+        // copied for each chunk.
+        const MAX_JPEG_TABLES: usize = 64 * 1024;
         let jpeg_tables = ifd
             .get(tag::JPEGTables)
             .filter(|_| compression == Compression::Jpeg)
             .and_then(|e| e.value.as_bytes())
+            .filter(|t| t.len() <= MAX_JPEG_TABLES)
             .map(<[u8]>::to_vec);
 
         let photometric = ifd

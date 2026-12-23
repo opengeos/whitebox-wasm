@@ -334,15 +334,26 @@ pub fn decompress_jpegxl(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 
 /// Decompress one JPEG strip/tile chunk.
 pub fn decompress_jpeg(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    use jpeg_decoder::Decoder;
+    use jpeg_decoder::{ColorTransform, Decoder, PixelFormat};
 
+    let jpeg_err = |e: jpeg_decoder::Error| GeoTiffError::CompressionError {
+        codec: "JPEG",
+        message: e.to_string(),
+    };
     let mut decoder = Decoder::new(Cursor::new(input));
-    let mut output = decoder
-        .decode()
-        .map_err(|e| GeoTiffError::CompressionError {
-            codec: "JPEG",
-            message: e.to_string(),
-        })?;
+    decoder.read_info().map_err(jpeg_err)?;
+    // The decoder takes four components for CMYK and inverts them. A TIFF
+    // stores four bands (RGB + infrared, RGBA, CMYK) as they are, like libtiff,
+    // so undo that. `ColorTransform::None` is no way around it: it returns each
+    // row band by band rather than pixel-interleaved.
+    let four_bands = decoder.info().is_some_and(|i| i.pixel_format == PixelFormat::CMYK32);
+    if four_bands {
+        decoder.set_color_transform(ColorTransform::CMYK);
+    }
+    let mut output = decoder.decode().map_err(jpeg_err)?;
+    if four_bands {
+        output.iter_mut().for_each(|v| *v = 255 - *v);
+    }
 
     if expected_len > 0 {
         if output.len() < expected_len {
@@ -361,6 +372,48 @@ pub fn decompress_jpeg(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     }
 
     Ok(output)
+}
+
+/// Join a TIFF `JPEGTables` stream (tag 347) and one abbreviated strip/tile into
+/// a JPEG stream a decoder can read on its own.
+///
+/// Per TIFF Technical Note 2 the tag holds an abbreviated table-specification
+/// stream: SOI, the shared quantization/Huffman tables, EOI. The tables go right
+/// after the chunk's own SOI, so a table the chunk defines itself still wins.
+/// Returns `None` when there is nothing to add or either part is not a JPEG
+/// stream; the chunk is then decoded as it is.
+fn splice_jpeg_tables(tables: &[u8], chunk: &[u8]) -> Option<Vec<u8>> {
+    const SOI: [u8; 2] = [0xFF, 0xD8];
+    const EOI: [u8; 2] = [0xFF, 0xD9];
+
+    let tables = tables.strip_prefix(&SOI)?;
+    let tables = tables.strip_suffix(&EOI).unwrap_or(tables);
+    let body = chunk.strip_prefix(&SOI)?;
+    if tables.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(SOI.len() + tables.len() + body.len());
+    out.extend_from_slice(&SOI);
+    out.extend_from_slice(tables);
+    out.extend_from_slice(body);
+    Some(out)
+}
+
+/// Like [`decompress`], for a strip/tile of a file that may keep its JPEG tables
+/// in the `JPEGTables` tag, as GDAL and libtiff do by default. `jpeg_tables` is
+/// that tag's value; it is ignored for every codec but JPEG (7).
+pub fn decompress_with_jpeg_tables(
+    codec: Compression,
+    jpeg_tables: Option<&[u8]>,
+    input: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>> {
+    if codec == Compression::Jpeg {
+        if let Some(full) = jpeg_tables.and_then(|t| splice_jpeg_tables(t, input)) {
+            return decompress_jpeg(&full, expected_len);
+        }
+    }
+    decompress(codec, input, expected_len)
 }
 
 /// Decompress `input` bytes using the given codec.
@@ -912,6 +965,37 @@ mod codec_tests {
         let compressed = compress(codec, data).unwrap();
         let decompressed = decompress(codec, &compressed, data.len()).unwrap();
         assert_eq!(data, decompressed.as_slice(), "roundtrip failed for {:?}", codec);
+    }
+
+    #[test]
+    fn jpeg_tables_splice_between_soi_and_chunk_body() {
+        let chunk = [0xFF, 0xD8, 9, 9];
+        let joined = Some(vec![0xFF, 0xD8, 1, 2, 9, 9]);
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 1, 2, 0xFF, 0xD9], &chunk), joined);
+        // A table stream without its EOI is still usable.
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 1, 2], &chunk), joined);
+        // Nothing to add, or not JPEG streams: leave the chunk alone.
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 0xFF, 0xD9], &chunk), None);
+        assert_eq!(splice_jpeg_tables(&[], &chunk), None);
+        assert_eq!(splice_jpeg_tables(&[1, 2, 3], &chunk), None);
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 1, 2, 0xFF, 0xD9], &[]), None);
+    }
+
+    #[test]
+    fn jpeg_four_bands_are_returned_as_stored() {
+        // The encoder's `Cmyk` mode stores 255 - v, so hand it the inverse.
+        let bands = [40u8, 90, 160, 220];
+        let inverted: Vec<u8> = bands.iter().map(|v| 255 - v).cycle().take(16 * 16 * 4).collect();
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 95)
+            .encode(&inverted, 16, 16, jpeg_encoder::ColorType::Cmyk)
+            .unwrap();
+        let got = decompress(Compression::Jpeg, &jpeg, 16 * 16 * 4).unwrap();
+        for px in got.chunks_exact(4) {
+            for (g, b) in px.iter().zip(&bands) {
+                assert!(g.abs_diff(*b) <= 2, "got {px:?}, stored {bands:?}");
+            }
+        }
     }
 
     #[test]

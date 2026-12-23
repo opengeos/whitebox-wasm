@@ -980,38 +980,77 @@ fn build_record_payload(values: &[SqlVal]) -> Vec<u8> {
 // SQL helpers
 // ══════════════════════════════════════════════════════════════════════════════
 
-pub(crate) fn extract_table_name(sql: &str) -> Option<String> {
-    // Match: CREATE TABLE [IF NOT EXISTS] <name> (
+/// Quotes a table or column name so that any text is safe to use in SQL.
+pub(crate) fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Splits a quoted identifier (`"a"`, `` `a` `` or `[a]`) at the start of `s`
+/// from the text after it. Returns `None` when `s` does not start with one.
+fn split_quoted_identifier(s: &str) -> Option<(String, &str)> {
+    let close = match s.chars().next()? {
+        '[' => ']',
+        c @ ('"' | '`') => c,
+        _ => return None,
+    };
+    let mut name = String::new();
+    let mut rest = &s[1..];
+    loop {
+        let (part, after) = rest.split_once(close)?;
+        name.push_str(part);
+        // A doubled quote stands for the quote itself. Brackets have no escape.
+        match after.strip_prefix(close) {
+            Some(r) if close != ']' => { name.push(close); rest = r; }
+            _ => return Some((name, after)),
+        }
+    }
+}
+
+/// Splits `CREATE TABLE [IF NOT EXISTS] <name> (...)` into the table name and
+/// the text after it.
+fn split_table_name(sql: &str) -> Option<(String, &str)> {
     let lower = sql.to_ascii_lowercase();
     let after_create = lower.find("create table")?;
     let rest = sql[after_create + 12..].trim_start();
     let rest = if rest.to_ascii_lowercase().starts_with("if not exists") {
         rest[13..].trim_start()
     } else { rest };
+    if let Some(quoted) = split_quoted_identifier(rest) { return Some(quoted); }
     let end = rest.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(rest.len());
-    Some(rest[..end].trim_matches('"').to_owned())
+    Some((rest[..end].trim_matches('"').to_owned(), &rest[end..]))
+}
+
+pub(crate) fn extract_table_name(sql: &str) -> Option<String> {
+    split_table_name(sql).map(|(name, _)| name)
 }
 
 pub(crate) fn extract_column_names(sql: &str) -> Vec<String> {
+    // Skip the table name, which may itself contain a parenthesis.
+    let sql   = split_table_name(sql).map_or(sql, |(_, rest)| rest);
     let start = sql.find('(').map(|i| i + 1).unwrap_or(0);
     let end   = sql.rfind(')').unwrap_or(sql.len());
     if start >= end { return Vec::new(); }
 
-    sql[start..end]
-        .split(',')
-        .filter_map(|col| {
-            let t = col.trim();
-            if t.is_empty() { return None; }
-            let first = t.split_whitespace().next()?;
-            let name  = first.trim_matches(|c| matches!(c, '"' | '[' | ']' | '`'));
-            // Skip table-level constraints
-            let low = name.to_ascii_lowercase();
-            if ["constraint","primary","unique","check","foreign"].contains(&low.as_str()) {
-                return None;
-            }
-            Some(name.to_owned())
-        })
-        .collect()
+    let mut names = Vec::new();
+    let mut rest  = sql[start..end].trim_start();
+    while !rest.is_empty() {
+        let quoted = split_quoted_identifier(rest);
+        let unparsed = quoted.as_ref().map_or(rest, |(_, after)| *after);
+        let (col, next) = unparsed.split_once(',').unwrap_or((unparsed, ""));
+        rest = next.trim_start();
+        // A quoted name is never the keyword of a table-level constraint.
+        if let Some((name, _)) = quoted {
+            names.push(name);
+            continue;
+        }
+        let Some(first) = col.split_whitespace().next() else { continue };
+        let name = first.trim_matches(|c| matches!(c, '"' | '[' | ']' | '`'));
+        let low  = name.to_ascii_lowercase();
+        if !["constraint","primary","unique","check","foreign"].contains(&low.as_str()) {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -1195,5 +1234,19 @@ mod tests {
     fn extract_cols_strips_bracket_quotes() {
         let cols = extract_column_names("CREATE TABLE [Parcel] ([FID] INTEGER PRIMARY KEY, [SHAPE] MULTIPOLYGON, [GIS_AREA] DOUBLE)");
         assert_eq!(cols, vec!["FID", "SHAPE", "GIS_AREA"]);
+    }
+
+    #[test]
+    fn extract_quoted_names() {
+        let sql = r#"CREATE TABLE "my ""big"" (layer)"("fid" INTEGER PRIMARY KEY, "Land Use" TEXT, "x, y"REAL, `a``b` TEXT, [c d] TEXT, "check" TEXT, plain TEXT, UNIQUE ("fid"))"#;
+        assert_eq!(extract_table_name(sql), Some(r#"my "big" (layer)"#.into()));
+        assert_eq!(extract_column_names(sql), vec!["fid", "Land Use", "x, y", "a`b", "c d", "check", "plain"]);
+    }
+
+    #[test]
+    fn extract_cols_reads_unquoted_names_as_before() {
+        // Written by earlier versions of this crate; SQLite itself refuses it.
+        let cols = extract_column_names("CREATE TABLE t (\n  fid INTEGER PRIMARY KEY,\n  order TEXT,\n  Land Use TEXT,\n  Owner's TEXT,\n  \"open TEXT,\n  last TEXT\n)");
+        assert_eq!(cols, vec!["fid", "order", "Land", "Owner's", "open", "last"]);
     }
 }

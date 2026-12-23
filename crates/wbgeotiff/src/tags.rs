@@ -35,6 +35,9 @@ pub mod tag {
     pub const TileOffsets: u16 = 324;
     pub const TileByteCounts: u16 = 325;
 
+    // JPEG-in-TIFF (TIFF Technical Note 2)
+    pub const JPEGTables: u16 = 347;
+
     // GeoTIFF / GDAL
     pub const ModelPixelScaleTag: u16 = 33550;
     pub const ModelTiepointTag: u16 = 33922;

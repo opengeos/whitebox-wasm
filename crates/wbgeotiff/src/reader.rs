@@ -44,6 +44,8 @@ struct ImageInfo {
     compression: Compression,
     /// TIFF `Predictor` tag (317); 1 = none, 2 = horizontal, 3 = floating point.
     predictor: u16,
+    /// `JPEGTables` tag (347): tables shared by every JPEG strip/tile, if any.
+    jpeg_tables: Option<Vec<u8>>,
     photometric: PhotometricInterpretation,
     planar_config: PlanarConfig,
     no_data: Option<f64>,
@@ -250,6 +252,18 @@ impl GeoTiff {
             .and_then(|e| e.value.as_u64())
             .unwrap_or(1) as u16;
 
+        // JPEGTables (347): GDAL and libtiff store the quantization/Huffman
+        // tables here once and leave them out of each JPEG strip/tile. Every
+        // table JPEG allows fits in 4 KiB; ignore an oversized tag, since it is
+        // copied for each chunk.
+        const MAX_JPEG_TABLES: usize = 64 * 1024;
+        let jpeg_tables = ifd
+            .get(tag::JPEGTables)
+            .filter(|_| compression == Compression::Jpeg)
+            .and_then(|e| e.value.as_bytes())
+            .filter(|t| t.len() <= MAX_JPEG_TABLES)
+            .map(<[u8]>::to_vec);
+
         let photometric = ifd
             .get(tag::PhotometricInterpretation)
             .and_then(|e| e.value.as_u64())
@@ -354,6 +368,7 @@ impl GeoTiff {
             sample_format,
             compression,
             predictor,
+            jpeg_tables,
             photometric,
             planar_config,
             no_data,
@@ -831,7 +846,12 @@ impl GeoTiff {
                         message: "strip byte size overflow".into(),
                     })?;
                     let mut decompressed =
-                        compression::decompress(self.info.compression, compressed, expected_strip)?;
+                        compression::decompress_with_jpeg_tables(
+                            self.info.compression,
+                            self.info.jpeg_tables.as_deref(),
+                            compressed,
+                            expected_strip,
+                        )?;
                     compression::undo_predictor(
                         &mut decompressed,
                         self.info.predictor,
@@ -920,7 +940,12 @@ impl GeoTiff {
                         let (off, end) = tile_ranges[idx];
                         let compressed = &self.data[off..end];
                         let mut decompressed =
-                            compression::decompress(self.info.compression, compressed, tile_bytes_raw)?;
+                            compression::decompress_with_jpeg_tables(
+                                self.info.compression,
+                                self.info.jpeg_tables.as_deref(),
+                                compressed,
+                                tile_bytes_raw,
+                            )?;
                         compression::undo_predictor(
                             &mut decompressed,
                             self.info.predictor,
@@ -1015,6 +1040,9 @@ pub struct CogLevel {
     /// The file's declared byte order, which its tile samples are stored in.
     /// Private for the same reason as `predictor`.
     byte_order: ByteOrder,
+    /// `JPEGTables` tag (347): tables shared by every JPEG tile of this level.
+    /// Private for the same reason as `predictor`.
+    jpeg_tables: Option<Vec<u8>>,
 }
 
 impl CogLevel {
@@ -1050,7 +1078,12 @@ impl CogLevel {
                 location: "tile".into(),
                 message: "tile byte size overflow".into(),
             })?;
-        let mut decompressed = compression::decompress(self.compression, tile_bytes, raw)?;
+        let mut decompressed = compression::decompress_with_jpeg_tables(
+            self.compression,
+            self.jpeg_tables.as_deref(),
+            tile_bytes,
+            raw,
+        )?;
         // Undo any TIFF predictor across each full tile row before reading samples.
         compression::undo_predictor(
             &mut decompressed,
@@ -1234,6 +1267,7 @@ impl GeoTiff {
                         compression: info.compression,
                         predictor: info.predictor,
                         byte_order: tiff.byte_order,
+                        jpeg_tables: info.jpeg_tables.clone(),
                     });
                 }
                 ImageLayout::Stripped { .. } => {
@@ -1413,6 +1447,112 @@ mod tests {
         assert_eq!(tiff.compression(), Compression::Jpeg);
         let read_back = tiff.read_band_u8(0).unwrap();
         assert_eq!(read_back.len(), data.len());
+    }
+
+    /// Split a complete JPEG into (`JPEGTables` stream, abbreviated chunk) the way
+    /// libtiff does, moving every segment whose marker is in `shared`.
+    fn split_jpeg(jpeg: &[u8], shared: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (mut tables, mut chunk) = (vec![0xFF, 0xD8], vec![0xFF, 0xD8]);
+        let mut p = 2;
+        loop {
+            assert_eq!(jpeg[p], 0xFF);
+            let marker = jpeg[p + 1];
+            if marker == 0xDA {
+                chunk.extend_from_slice(&jpeg[p..]);
+                break;
+            }
+            let end = p + 2 + u16::from_be_bytes([jpeg[p + 2], jpeg[p + 3]]) as usize;
+            let out = if shared.contains(&marker) { &mut tables } else { &mut chunk };
+            out.extend_from_slice(&jpeg[p..end]);
+            p = end;
+        }
+        tables.extend_from_slice(&[0xFF, 0xD9]);
+        (tables, chunk)
+    }
+
+    /// A 16x32 single-band classic TIFF of two 16x16 JPEG chunks (tiles or
+    /// strips) sharing one `JPEGTables` tag, plus the values each chunk decodes
+    /// to when it carries its own tables.
+    fn shared_tables_tiff(tiled: bool, shared: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut chunks = Vec::new();
+        let mut tables = Vec::new();
+        let mut expected = Vec::new();
+        for k in 0..2usize {
+            let px: Vec<u8> = (0..256).map(|i| (i % 16 * 9 + i / 16 * 4 + k * 40) as u8).collect();
+            let mut jpeg = Vec::new();
+            jpeg_encoder::Encoder::new(&mut jpeg, 80)
+                .encode(&px, 16, 16, jpeg_encoder::ColorType::Luma)
+                .unwrap();
+            expected.extend(compression::decompress_jpeg(&jpeg, 256).unwrap());
+            let (t, c) = split_jpeg(&jpeg, shared);
+            tables = t;
+            chunks.push(c);
+        }
+
+        let mut buf = b"II*\0\0\0\0\0".to_vec();
+        let mut put = |bytes: &[u8]| {
+            let at = buf.len() as u32;
+            buf.extend_from_slice(bytes);
+            at
+        };
+        let offs: Vec<u32> = chunks.iter().map(|c| put(c)).collect();
+        let lens: Vec<u32> = chunks.iter().map(|c| c.len() as u32).collect();
+        let le = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (offs_at, lens_at, tables_at) = (put(&le(&offs)), put(&le(&lens)), put(&tables));
+
+        // (tag, type, count, value); type 3 = SHORT, 4 = LONG, 7 = UNDEFINED.
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 3, 1, 16), (257, 3, 1, 32), (258, 3, 1, 8), (259, 3, 1, 7), (262, 3, 1, 1),
+            (277, 3, 1, 1), (347, 7, tables.len() as u32, tables_at),
+        ];
+        if tiled {
+            entries.extend([(322, 3, 1, 16), (323, 3, 1, 16), (324, 4, 2, offs_at), (325, 4, 2, lens_at)]);
+        } else {
+            entries.extend([(273, 4, 2, offs_at), (278, 3, 1, 16), (279, 4, 2, lens_at)]);
+        }
+        entries.sort_by_key(|e| e.0);
+        let ifd_at = buf.len() as u32;
+        buf[4..8].copy_from_slice(&ifd_at.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, value) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        buf.extend_from_slice(&[0; 4]);
+        (buf, expected)
+    }
+
+    // GDAL's JPEGTABLESMODE: 1 shares DQT (0xDB), 2 shares DHT (0xC4), 3 both,
+    // 0 neither, which leaves an empty table stream here.
+    const JPEG_TABLE_MODES: [&[u8]; 4] = [&[], &[0xDB], &[0xC4], &[0xDB, 0xC4]];
+
+    #[test]
+    fn jpeg_shared_tables_decode_when_streaming_tiles() {
+        for shared in JPEG_TABLE_MODES {
+            let (buf, expected) = shared_tables_tiff(true, shared);
+            let layout = GeoTiff::parse_cog_layout(&buf).unwrap();
+            let mut got = Vec::new();
+            for row in 0..2 {
+                let (off, len) = layout.levels[0].tile_range(0, row).unwrap();
+                let tile = &buf[off as usize..(off + len) as usize];
+                got.extend(layout.levels[0].decode_tile_f64(tile).unwrap());
+            }
+            let expected: Vec<f64> = expected.iter().map(|&v| v as f64).collect();
+            assert_eq!(got, expected, "shared markers {shared:x?}");
+        }
+    }
+
+    #[test]
+    fn jpeg_shared_tables_decode_whole_file() {
+        for tiled in [true, false] {
+            for shared in JPEG_TABLE_MODES {
+                let (buf, expected) = shared_tables_tiff(tiled, shared);
+                let got = GeoTiff::from_bytes(&buf).unwrap().read_band_u8(0).unwrap();
+                assert_eq!(got, expected, "tiled {tiled}, shared markers {shared:x?}");
+            }
+        }
     }
 
     #[test]

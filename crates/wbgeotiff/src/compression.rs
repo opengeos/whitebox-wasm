@@ -334,15 +334,30 @@ pub fn decompress_jpegxl(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 
 /// Decompress one JPEG strip/tile chunk.
 pub fn decompress_jpeg(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    use jpeg_decoder::Decoder;
+    use jpeg_decoder::{CodingProcess, ColorTransform, Decoder, PixelFormat};
 
+    let jpeg_err = |e: jpeg_decoder::Error| GeoTiffError::CompressionError {
+        codec: "JPEG",
+        message: e.to_string(),
+    };
     let mut decoder = Decoder::new(Cursor::new(input));
-    let mut output = decoder
-        .decode()
-        .map_err(|e| GeoTiffError::CompressionError {
-            codec: "JPEG",
-            message: e.to_string(),
-        })?;
+    decoder.read_info().map_err(jpeg_err)?;
+    // The decoder takes four components for CMYK and inverts them. A TIFF
+    // stores four bands (RGB + infrared, RGBA, CMYK) as they are, and libtiff
+    // hands them back in the JPEG's own color space whatever an Adobe marker
+    // says, so undo that. `ColorTransform::None` is no way around it: it returns
+    // each row band by band rather than pixel-interleaved. Lossless JPEGs skip
+    // the decoder's color step, so there is nothing to undo.
+    let inverted = decoder.info().is_some_and(|i| {
+        i.pixel_format == PixelFormat::CMYK32 && i.coding_process != CodingProcess::Lossless
+    });
+    if inverted {
+        decoder.set_color_transform(ColorTransform::CMYK);
+    }
+    let mut output = decoder.decode().map_err(jpeg_err)?;
+    if inverted {
+        output.iter_mut().for_each(|v| *v = 255 - *v);
+    }
 
     if expected_len > 0 {
         if output.len() < expected_len {
@@ -361,6 +376,50 @@ pub fn decompress_jpeg(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     }
 
     Ok(output)
+}
+
+/// Join a TIFF `JPEGTables` stream (tag 347) and one abbreviated strip/tile into
+/// a JPEG stream a decoder can read on its own.
+///
+/// Per TIFF Technical Note 2 the tag holds an abbreviated table-specification
+/// stream: SOI, the shared quantization/Huffman tables, EOI. The tables go right
+/// after the chunk's own SOI, so a table the chunk defines itself still wins.
+/// Returns `None` when there is nothing to add or either part is not a JPEG
+/// stream; the chunk is then decoded as it is.
+fn splice_jpeg_tables(tables: &[u8], chunk: &[u8]) -> Option<Vec<u8>> {
+    const SOI: [u8; 2] = [0xFF, 0xD8];
+    const EOI: [u8; 2] = [0xFF, 0xD9];
+
+    let tables = tables.strip_prefix(&SOI)?;
+    let tables = tables.strip_suffix(&EOI).unwrap_or(tables);
+    let body = chunk.strip_prefix(&SOI)?;
+    if tables.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(SOI.len() + tables.len() + body.len());
+    out.extend_from_slice(&SOI);
+    out.extend_from_slice(tables);
+    out.extend_from_slice(body);
+    Some(out)
+}
+
+/// Like [`decompress`], for a strip/tile of a file that may keep its JPEG tables
+/// in the `JPEGTables` tag, as GDAL and libtiff do by default. `jpeg_tables` is
+/// that tag's value; it is ignored for every codec but JPEG (7).
+pub fn decompress_with_jpeg_tables(
+    codec: Compression,
+    jpeg_tables: Option<&[u8]>,
+    input: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>> {
+    if codec == Compression::Jpeg {
+        if let Some(full) = jpeg_tables.and_then(|t| splice_jpeg_tables(t, input)) {
+            // A chunk with its own tables stays readable when the tag is corrupt.
+            return decompress_jpeg(&full, expected_len)
+                .or_else(|e| decompress_jpeg(input, expected_len).map_err(|_| e));
+        }
+    }
+    decompress(codec, input, expected_len)
 }
 
 /// Decompress `input` bytes using the given codec.
@@ -912,6 +971,89 @@ mod codec_tests {
         let compressed = compress(codec, data).unwrap();
         let decompressed = decompress(codec, &compressed, data.len()).unwrap();
         assert_eq!(data, decompressed.as_slice(), "roundtrip failed for {:?}", codec);
+    }
+
+    #[test]
+    fn jpeg_tables_splice_between_soi_and_chunk_body() {
+        let chunk = [0xFF, 0xD8, 9, 9];
+        let joined = Some(vec![0xFF, 0xD8, 1, 2, 9, 9]);
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 1, 2, 0xFF, 0xD9], &chunk), joined);
+        // A table stream without its EOI is still usable.
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 1, 2], &chunk), joined);
+        // Nothing to add, or not JPEG streams: leave the chunk alone.
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 0xFF, 0xD9], &chunk), None);
+        assert_eq!(splice_jpeg_tables(&[], &chunk), None);
+        assert_eq!(splice_jpeg_tables(&[1, 2, 3], &chunk), None);
+        assert_eq!(splice_jpeg_tables(&[0xFF, 0xD8, 1, 2, 0xFF, 0xD9], &[]), None);
+    }
+
+    #[test]
+    fn jpeg_four_bands_are_returned_as_stored() {
+        // The encoder's `Cmyk` mode stores 255 - v, so hand it the inverse.
+        let bands = [40u8, 90, 160, 220];
+        let inverted: Vec<u8> = bands.iter().map(|v| 255 - v).cycle().take(16 * 16 * 4).collect();
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 95)
+            .encode(&inverted, 16, 16, jpeg_encoder::ColorType::Cmyk)
+            .unwrap();
+        let got = decompress(Compression::Jpeg, &jpeg, 16 * 16 * 4).unwrap();
+        for px in got.chunks_exact(4) {
+            for (g, b) in px.iter().zip(&bands) {
+                assert!(g.abs_diff(*b) <= 2, "got {px:?}, stored {bands:?}");
+            }
+        }
+    }
+
+    /// A 4x4 lossless (SOF3) JPEG with four constant components, written by hand
+    /// because the encoder has no lossless mode.
+    fn lossless_four_band_jpeg(bands: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC3, 0, 20, 8, 0, 4, 0, 4, 4];
+        (1..=4).for_each(|id| out.extend_from_slice(&[id, 0x11, 0]));
+        // One 4-bit Huffman code per difference category 0..=7.
+        out.extend_from_slice(&[0xFF, 0xC4, 0, 27, 0, 0, 0, 0, 8]);
+        out.extend_from_slice(&[0; 12]);
+        out.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        out.extend_from_slice(&[0xFF, 0xDA, 0, 14, 4]);
+        (1..=4).for_each(|id| out.extend_from_slice(&[id, 0]));
+        out.extend_from_slice(&[1, 0, 0]); // predictor 1: the pixel to the left
+
+        // The first pixel is coded against 128; every other difference is zero.
+        let mut bits = String::new();
+        for v in bands {
+            let diff = v as i32 - 128;
+            let n = (32 - diff.unsigned_abs().leading_zeros()) as usize;
+            let extra = if diff < 0 { diff + (1 << n) - 1 } else { diff };
+            bits += &format!("{n:04b}{extra:0n$b}");
+        }
+        bits += &"0000".repeat(15 * 4);
+        while bits.len() % 8 != 0 {
+            bits.push('1');
+        }
+        for byte in bits.as_bytes().chunks(8) {
+            let b = byte.iter().fold(0u8, |acc, c| acc << 1 | (c - b'0'));
+            out.push(b);
+            if b == 0xFF {
+                out.push(0);
+            }
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn jpeg_lossless_four_bands_are_not_inverted() {
+        let bands = [40u8, 90, 160, 220];
+        let got = decompress(Compression::Jpeg, &lossless_four_band_jpeg(bands), 64).unwrap();
+        assert_eq!(got, bands.repeat(16));
+    }
+
+    #[test]
+    fn jpeg_corrupt_tables_do_not_block_a_self_contained_chunk() {
+        let jpeg = compress_jpeg(&[100; 256], 16, 16, 1, 80).unwrap();
+        // A quantization table that claims more bytes than the tag has.
+        let corrupt = [0xFF, 0xD8, 0xFF, 0xDB, 0xFF, 0xFF, 0, 0xFF, 0xD9];
+        let got = decompress_with_jpeg_tables(Compression::Jpeg, Some(&corrupt), &jpeg, 256);
+        assert_eq!(got.unwrap(), decompress_jpeg(&jpeg, 256).unwrap());
     }
 
     #[test]

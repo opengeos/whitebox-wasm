@@ -1031,14 +1031,18 @@ fn definition_len(s: &str, by_line: bool) -> usize {
     const SPANS: [(&str, &str); 6] =
         [("'", "'"), ("\"", "\""), ("`", "`"), ("[", "]"), ("--", "\n"), ("/*", "*/")];
     let mut depth = 0;
-    let mut close = None;
+    let mut close: Option<&str> = None;
+    let mut next = 0;
     for (i, c) in s.char_indices() {
+        // The rest of a `/*` or `*/`.
+        if i < next { continue; }
         if by_line && s[i..].starts_with(",\n  ") { return i; }
         if let Some(end) = close {
             // A doubled quote ends the span and starts it again.
-            if s[i..].starts_with(end) { close = None; }
-        } else if let Some((_, end)) = SPANS.iter().find(|(open, _)| s[i..].starts_with(open)) {
+            if s[i..].starts_with(end) { close = None; next = i + end.len(); }
+        } else if let Some((open, end)) = SPANS.iter().find(|(open, _)| s[i..].starts_with(open)) {
             close = Some(*end);
+            next = i + open.len();
         } else {
             match c {
                 '(' => depth += 1,
@@ -1291,5 +1295,11 @@ mod tests {
         let sql = r#"CREATE TABLE "t" ("a" DECIMAL(10,2), "b" TEXT DEFAULT 'x,y', c TEXT CHECK (c IN ('(', 'it''s', ',')), d INTEGER -- the owner's, or 0
             , e TEXT /* isn't used, yet */, UNIQUE ("a", "b"), CONSTRAINT k FOREIGN KEY (c, d) REFERENCES o (c, d))"#;
         assert_eq!(extract_column_names(sql), vec!["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn extract_cols_reads_comments_to_their_end() {
+        let sql = r#"CREATE TABLE "t" (a INTEGER CHECK (a/*x*/*2 > 0), b TEXT /*/ or, c */, d TEXT)"#;
+        assert_eq!(extract_column_names(sql), vec!["a", "b", "d"]);
     }
 }

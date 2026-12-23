@@ -1024,7 +1024,35 @@ pub(crate) fn extract_table_name(sql: &str) -> Option<String> {
     split_table_name(sql).map(|(name, _)| name)
 }
 
+/// Returns the length of the definition at the start of `s`, which ends at the
+/// first comma outside parentheses, strings, quoted names and comments. With
+/// `by_line` a comma at the end of the line always ends it.
+fn definition_len(s: &str, by_line: bool) -> usize {
+    const SPANS: [(&str, &str); 6] =
+        [("'", "'"), ("\"", "\""), ("`", "`"), ("[", "]"), ("--", "\n"), ("/*", "*/")];
+    let mut depth = 0;
+    let mut close = None;
+    for (i, c) in s.char_indices() {
+        if by_line && s[i..].starts_with(",\n  ") { return i; }
+        if let Some(end) = close {
+            // A doubled quote ends the span and starts it again.
+            if s[i..].starts_with(end) { close = None; }
+        } else if let Some((_, end)) = SPANS.iter().find(|(open, _)| s[i..].starts_with(open)) {
+            close = Some(*end);
+        } else {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => return i,
+                _ => {}
+            }
+        }
+    }
+    s.len()
+}
+
 pub(crate) fn extract_column_names(sql: &str) -> Vec<String> {
+    let quoted_table = sql.starts_with("CREATE TABLE \"");
     // Skip the table name, which may itself contain a parenthesis.
     let sql   = split_table_name(sql).map_or(sql, |(_, rest)| rest);
     let start = sql.find('(').map(|i| i + 1).unwrap_or(0);
@@ -1032,14 +1060,16 @@ pub(crate) fn extract_column_names(sql: &str) -> Vec<String> {
     if start >= end { return Vec::new(); }
 
     let mut names = Vec::new();
-    let mut rest  = sql[start..end].trim_start();
+    let mut rest  = &sql[start..end];
+    // Earlier versions of this crate did not quote names, so a quote or a
+    // parenthesis in one may have no partner. They wrote one column per line.
+    let by_line = !quoted_table && rest.starts_with("\n  fid INTEGER PRIMARY KEY,\n  geom BLOB");
     while !rest.is_empty() {
-        let quoted = split_quoted_identifier(rest);
-        let unparsed = quoted.as_ref().map_or(rest, |(_, after)| *after);
-        let (col, next) = unparsed.split_once(',').unwrap_or((unparsed, ""));
-        rest = next.trim_start();
+        let len = definition_len(rest, by_line);
+        let col = rest[..len].trim_start();
+        rest = rest.get(len + 1..).unwrap_or("");
         // A quoted name is never the keyword of a table-level constraint.
-        if let Some((name, _)) = quoted {
+        if let Some((name, _)) = split_quoted_identifier(col) {
             names.push(name);
             continue;
         }
@@ -1246,7 +1276,20 @@ mod tests {
     #[test]
     fn extract_cols_reads_unquoted_names_as_before() {
         // Written by earlier versions of this crate; SQLite itself refuses it.
-        let cols = extract_column_names("CREATE TABLE t (\n  fid INTEGER PRIMARY KEY,\n  order TEXT,\n  Land Use TEXT,\n  Owner's TEXT,\n  \"open TEXT,\n  last TEXT\n)");
-        assert_eq!(cols, vec!["fid", "order", "Land", "Owner's", "open", "last"]);
+        let cols = extract_column_names("CREATE TABLE t (\n  fid INTEGER PRIMARY KEY,\n  geom BLOB,\n  order TEXT,\n  Land Use TEXT,\n  Owner's TEXT,\n  \"open TEXT,\n  last TEXT\n)");
+        assert_eq!(cols, vec!["fid", "geom", "order", "Land", "Owner's", "open", "last"]);
+    }
+
+    #[test]
+    fn extract_cols_does_not_pair_quotes_of_unquoted_names() {
+        let cols = extract_column_names("CREATE TABLE t (\n  fid INTEGER PRIMARY KEY,\n  geom BLOB,\n  \"first INTEGER,\n  \"second INTEGER,\n  Owner's INTEGER,\n  Driver's INTEGER,\n  Size (m INTEGER,\n  last INTEGER\n)");
+        assert_eq!(cols, vec!["fid", "geom", "first", "second", "Owner's", "Driver's", "Size", "last"]);
+    }
+
+    #[test]
+    fn extract_cols_splits_only_at_top_level_commas() {
+        let sql = r#"CREATE TABLE "t" ("a" DECIMAL(10,2), "b" TEXT DEFAULT 'x,y', c TEXT CHECK (c IN ('(', 'it''s', ',')), d INTEGER -- the owner's, or 0
+            , e TEXT /* isn't used, yet */, UNIQUE ("a", "b"), CONSTRAINT k FOREIGN KEY (c, d) REFERENCES o (c, d))"#;
+        assert_eq!(extract_column_names(sql), vec!["a", "b", "c", "d", "e"]);
     }
 }

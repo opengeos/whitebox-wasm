@@ -652,7 +652,7 @@ mod tests {
         let dir   = tempfile::tempdir().unwrap();
         let path  = dir.path().join("names.gpkg");
         let table = r#"Land (cover), "2024""#;
-        let names = ["order", "primary", "Land Use", "x, y", r#"5" pipe"#, "area (m2)", "[a]", "", "last"];
+        let names = ["order", "primary", "Land Use", "x, y", r#"5" pipe"#, "area (m2)", "[a]", "", "a,\n  b", "last"];
         write(&layer_with_fields(table, &names), &path).unwrap();
 
         // SQLite refuses the whole file when a reserved word is not quoted.

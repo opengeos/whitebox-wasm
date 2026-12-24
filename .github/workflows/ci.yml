@@ -34,6 +34,8 @@ jobs:
         run: cargo test -p wbtools_oss --lib expression
       - name: cargo test (raster filters)
         run: cargo test -p wbtools_oss --lib phase3_filters
+      - name: cargo test (HTML reports)
+        run: cargo test -p wbtools_oss --lib rendering
       - name: wasm-pack build
         run: wasm-pack build crates/whitebox-wasm --release --target web --out-dir pkg
       - name: Node smoke test

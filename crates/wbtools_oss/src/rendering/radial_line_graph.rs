@@ -1,3 +1,5 @@
+use super::{js_string, js_string_array};
+
 pub struct RadialLineGraph {
     pub parent_id: String,
     pub width: f64,
@@ -20,7 +22,7 @@ impl RadialLineGraph {
     pub fn get_svg(&self) -> String {
         let data_x2 = format!("{:?}", self.data_x);
         let data_y2 = format!("{:?}", self.data_y);
-        let series_labels2 = format!("{:?}", self.series_labels);
+        let series_labels2 = js_string_array(&self.series_labels);
         let mut s = String::new();
         s.push_str(&format!(
             "
@@ -29,10 +31,10 @@ impl RadialLineGraph {
         dataX: {},
         dataY: {},
         seriesLabels: {},
-        xAxisLabel: \"{}\",
-        xSymbol: \"{}\",
-        yAxisLabel: \"{}\",
-        ySymbol: \"{}\",
+        xAxisLabel: {},
+        xSymbol: {},
+        yAxisLabel: {},
+        ySymbol: {},
         width: {},
         height: {},
         drawPoints: {},
@@ -40,15 +42,15 @@ impl RadialLineGraph {
         drawLegend: {},
         drawGreyBackground: {},
         fillPolygons: {},
-        parentId: \"{}\"
+        parentId: {}
       }};",
             data_x2,
             data_y2,
             series_labels2,
-            self.x_axis_label,
-            self.x_symbol,
-            self.y_axis_label,
-            self.y_symbol,
+            js_string(&self.x_axis_label),
+            js_string(&self.x_symbol),
+            js_string(&self.y_axis_label),
+            js_string(&self.y_symbol),
             self.width,
             self.height,
             self.draw_points,
@@ -56,7 +58,7 @@ impl RadialLineGraph {
             self.draw_legend,
             self.draw_grey_background,
             self.fill_polygons,
-            self.parent_id
+            js_string(&self.parent_id)
         ));
 
         s.push_str(&r#"

@@ -1,3 +1,5 @@
+use super::{js_string, js_string_array};
+
 pub struct BoxAndWhiskerPlot {
     pub parent_id: String,
     pub width: f64,
@@ -16,7 +18,7 @@ pub struct BoxAndWhiskerPlot {
 impl BoxAndWhiskerPlot {
     pub fn get_svg(&self) -> String {
         let data = format!("{:?}", self.data);
-        let series_labels2 = format!("{:?}", self.series_labels);
+        let series_labels2 = js_string_array(&self.series_labels);
         let mut s = String::new();
         s.push_str(&format!(
             "
@@ -24,28 +26,28 @@ impl BoxAndWhiskerPlot {
       var plot = {{
         data: {},
         seriesLabels: {},
-        xAxisLabel: \"{}\",
+        xAxisLabel: {},
         width: {},
         drawGridlines: {},
         drawLegend: {},
         drawGreyBackground: {},
-        parentId: \"{}\",
+        parentId: {},
         barWidth: {},
         barGap: {},
-        title: \"{}\",
+        title: {},
         showTitle: {}
       }};",
             data,
             series_labels2,
-            self.x_axis_label,
+            js_string(&self.x_axis_label),
             self.width,
             self.draw_gridlines,
             self.draw_legend,
             self.draw_grey_background,
-            self.parent_id,
+            js_string(&self.parent_id),
             self.bar_width,
             self.bar_gap,
-            self.title,
+            js_string(&self.title),
             self.show_title,
         ));
 

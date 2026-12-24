@@ -103,6 +103,8 @@ pub fn list_layers<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
 /// SQLite compares names without regard to ASCII case, so a field that clashes
 /// with an earlier one, or with the geometry column `geom`, gets a numeric
 /// suffix (`name`, `Name` become `name`, `Name_2`).
+///
+/// A layer or field name that contains a NUL character is an error.
 pub fn write<P: AsRef<Path>>(layer: &Layer, path: P) -> Result<()> {
     let db = layers_to_db(&[layer])?;
     std::fs::write(path, db.to_bytes()).map_err(GeoError::Io)
@@ -303,6 +305,14 @@ fn parse_geom_type_name(s: &str) -> Option<GeometryType> {
 // ══════════════════════════════════════════════════════════════════════════════
 
 fn layers_to_db(layers: &[&Layer]) -> Result<Db> {
+    // SQLite refuses a file whose schema has a NUL in it.
+    for layer in layers {
+        let fields = layer.schema.fields().iter().map(|fd| &fd.name);
+        if let Some(name) = std::iter::once(&layer.name).chain(fields).find(|n| n.contains('\0')) {
+            return Err(GeoError::GpkgSchema(format!("name {name:?} contains a NUL character")));
+        }
+    }
+
     let mut db = Db::new_empty();
 
     // Create mandatory GeoPackage tables
@@ -314,7 +324,10 @@ fn layers_to_db(layers: &[&Layer]) -> Result<Db> {
     seed_srs(&mut db)?;
 
     let names: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
-    let tables = unique_names(&names, &db.table_names());
+    let mut reserved = db.table_names();
+    // SQLite's own names for its catalog tables.
+    reserved.extend(["sqlite_master", "sqlite_schema", "sqlite_temp_master"]);
+    let tables = unique_names(&names, &reserved);
     for (layer, table) in layers.iter().zip(&tables) { write_layer(&mut db, layer, table)?; }
 
     Ok(db)
@@ -685,6 +698,28 @@ mod tests {
         assert_eq!(list_layers(&path).unwrap(), ["roads", "Roads_2", "gpkg_contents_2"]);
         assert_fields(&read_layer(&path, "Roads_2").unwrap(), &["b"]);
         assert_fields(&read_layer(&path, "gpkg_contents_2").unwrap(), &["c"]);
+    }
+
+    #[test]
+    fn a_layer_does_not_take_the_name_of_the_sqlite_catalog() {
+        let dir  = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.gpkg");
+        write(&layer_with_fields("SQLite_master", &["a"]), &path).unwrap();
+        assert_eq!(list_layers(&path).unwrap(), ["SQLite_master_2"]);
+        assert_fields(&read(&path).unwrap(), &["a"]);
+    }
+
+    #[test]
+    fn a_nul_in_a_name_is_an_error_and_keeps_the_old_file() {
+        let dir  = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nul.gpkg");
+        let good = layer_with_fields("good", &["a"]);
+        write(&good, &path).unwrap();
+        for bad in [layer_with_fields("my\0 layer", &["a"]), layer_with_fields("t", &["a", "b\0"])] {
+            assert!(matches!(write(&bad, &path), Err(GeoError::GpkgSchema(_))));
+            assert!(matches!(write_layers(&[&good, &bad], &path), Err(GeoError::GpkgSchema(_))));
+        }
+        assert_eq!(list_layers(&path).unwrap(), ["good"]);
     }
 
     #[test]

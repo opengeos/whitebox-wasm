@@ -379,7 +379,7 @@ impl BoxAndWhiskerPlot {
             xLabel.setAttribute('text-anchor', 'middle');
             xLabel.setAttribute('dominant-baseline', 'hanging');
             xLabel.setAttribute('class', 'axisLabel');
-            xLabel.innerHTML = plot.xAxisLabel;
+            xLabel.textContent = plot.xAxisLabel;
             g.appendChild(xLabel);
 
             // title
@@ -390,7 +390,7 @@ impl BoxAndWhiskerPlot {
               xLabel.setAttribute('text-anchor', 'middle');
               xLabel.setAttribute('dominant-baseline', 'hanging');
               xLabel.setAttribute('class', 'plotTitle');
-              xLabel.innerHTML = plot.title;
+              xLabel.textContent = plot.title;
               g.appendChild(xLabel);
             }
     
@@ -483,7 +483,7 @@ impl BoxAndWhiskerPlot {
                 legendLabel.setAttribute('text-anchor', 'left');
                 legendLabel.setAttribute('dominant-baseline', 'middle');
                 legendLabel.setAttribute('class', 'xTickLabel');
-                legendLabel.innerHTML = plot.seriesLabels[s];
+                legendLabel.textContent = plot.seriesLabels[s];
                 legend.appendChild(legendLabel);
               }
             }

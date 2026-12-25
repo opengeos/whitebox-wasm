@@ -337,7 +337,7 @@ impl Histogram {
         xAxislabel.setAttribute('text-anchor', 'middle');
         xAxislabel.setAttribute('dominant-baseline', 'hanging');
         xAxislabel.setAttribute('class', 'axisLabel');
-        xAxislabel.innerHTML = xAxisLabel;
+        xAxislabel.textContent = xAxisLabel;
         g.appendChild(xAxislabel);
 
         var yAxislabel = document.createElementNS(svgns, "text");

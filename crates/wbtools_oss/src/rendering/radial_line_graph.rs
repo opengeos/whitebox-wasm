@@ -639,7 +639,7 @@ impl RadialLineGraph {
             // legendLabel.setAttribute('text-anchor', 'middle');
             legendLabel.setAttribute('dominant-baseline', 'middle');
             legendLabel.setAttribute('class', 'xTickLabel');
-            legendLabel.innerHTML = plt.seriesLabels[s];
+            legendLabel.textContent = plt.seriesLabels[s];
             legend.appendChild(legendLabel);
           }
         }

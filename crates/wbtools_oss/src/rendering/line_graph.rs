@@ -474,7 +474,7 @@ impl LineGraph {
         xLabel.setAttribute('text-anchor', 'middle');
         xLabel.setAttribute('dominant-baseline', 'hanging');
         xLabel.setAttribute('class', 'axisLabel');
-        xLabel.innerHTML = plot.xAxisLabel;
+        xLabel.textContent = plot.xAxisLabel;
         g.appendChild(xLabel);
 
         var yLabel = document.createElementNS(svgns, "text");
@@ -483,7 +483,7 @@ impl LineGraph {
         yLabel.setAttribute('y', 0);
         yLabel.setAttribute('text-anchor', 'middle');
         yLabel.setAttribute('class', 'axisLabel');
-        yLabel.innerHTML = plot.yAxisLabel;
+        yLabel.textContent = plot.yAxisLabel;
         g.appendChild(yLabel);
 
         // text to show values when hover over
@@ -640,7 +640,7 @@ impl LineGraph {
             // legendLabel.setAttribute('text-anchor', 'middle');
             legendLabel.setAttribute('dominant-baseline', 'middle');
             legendLabel.setAttribute('class', 'xTickLabel');
-            legendLabel.innerHTML = plot.seriesLabels[s];
+            legendLabel.textContent = plot.seriesLabels[s];
             legend.appendChild(legendLabel);
           }
         }

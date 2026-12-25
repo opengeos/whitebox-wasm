@@ -84,4 +84,16 @@ mod tests {
             assert_eq!(script.matches("</script>").count(), 1);
         }
     }
+
+    #[test]
+    fn report_labels_are_shown_as_text() {
+        // `innerHTML` would turn markup in a field name into live HTML.
+        let histo = histogram("Value");
+        assert!(histo.contains("xAxislabel.textContent = xAxisLabel;"));
+
+        let scatter = scattergram("Value");
+        for label in ["xAxisLabel", "yAxisLabel", "seriesLabels[s]"] {
+            assert!(scatter.contains(&format!(".textContent = plot.{label};")));
+        }
+    }
 }

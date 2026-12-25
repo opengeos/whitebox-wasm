@@ -880,6 +880,14 @@ impl GeoTiff {
                             compressed,
                             expected_strip,
                         )?;
+                    self.check_block_len(&mut decompressed, expected_strip, "strip", i)?;
+                    if decompressed.len() < expected_strip {
+                        // Every later strip would land in the wrong rows.
+                        return Err(GeoTiffError::CorruptData {
+                            location: format!("strip {i}"),
+                            message: format!("decoded to {} bytes, expected {expected_strip}", decompressed.len()),
+                        });
+                    }
                     compression::undo_predictor(
                         &mut decompressed,
                         self.info.predictor,
@@ -976,6 +984,7 @@ impl GeoTiff {
                                 compressed,
                                 tile_bytes_raw,
                             )?;
+                        self.check_block_len(&mut decompressed, tile_bytes_raw, "tile", idx)?;
                         compression::undo_predictor(
                             &mut decompressed,
                             self.info.predictor,
@@ -1006,6 +1015,22 @@ impl GeoTiff {
                 Ok(out)
             }
         }
+    }
+
+    /// Check that an uncompressed strip or tile holds all its bytes. An empty
+    /// block is one that a sparse file never wrote, and it reads as zeros.
+    fn check_block_len(&self, block: &mut Vec<u8>, expected: usize, kind: &str, index: usize) -> Result<()> {
+        if self.info.compression != Compression::None || block.len() >= expected {
+            return Ok(());
+        }
+        if !block.is_empty() {
+            return Err(GeoTiffError::CorruptData {
+                location: format!("{kind} {index}"),
+                message: format!("holds {} bytes, expected {expected}", block.len()),
+            });
+        }
+        block.resize(expected, 0u8);
+        Ok(())
     }
 
     /// Extract a single band from an interleaved byte buffer.
@@ -2114,6 +2139,63 @@ mod tests {
         assert_eq!(reader.read_band_i16(1).unwrap(), bands[1]);
         assert!(reader.read_band_i16(2).is_err());
         assert!(reader.read_all_f64().is_err());
+    }
+
+    /// Overwrite the stored byte count of one strip or tile.
+    fn set_block_byte_count(tiff: &mut [u8], code: u16, index: usize, count: u32) {
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let ifd = u32_at(tiff, 4);
+        let n = u16::from_le_bytes([tiff[ifd], tiff[ifd + 1]]) as usize;
+        let entry = (0..n)
+            .map(|i| ifd + 2 + i * 12)
+            .find(|&e| u16::from_le_bytes([tiff[e], tiff[e + 1]]) == code)
+            .unwrap();
+        let at = u32_at(tiff, entry + 8) + index * 4;
+        tiff[at..at + 4].copy_from_slice(&count.to_le_bytes());
+    }
+
+    #[test]
+    fn short_uncompressed_blocks_are_an_error_and_empty_ones_read_as_zeros() {
+        let bands: Vec<Vec<i16>> = (1..4i16).map(|b| vec![b; 16 * 16]).collect();
+        for (block, tiled, code) in [
+            ((16, 8), false, tag::StripByteCounts),
+            ((16, 16), true, tag::TileByteCounts),
+        ] {
+            let tiff = make_planar_tiff(16, 16, block, tiled, 1, &bands);
+            // The first block of band 1.
+            let index = if tiled { 1 } else { 2 };
+
+            let mut short = tiff.clone();
+            set_block_byte_count(&mut short, code, index, 100);
+            let reader = GeoTiff::from_bytes(&short).unwrap();
+            assert!(reader.read_band_i16(1).is_err(), "tiled={tiled}");
+            assert!(reader.read_all_f64().is_err(), "tiled={tiled}");
+            assert_eq!(reader.read_band_i16(2).unwrap(), bands[2], "tiled={tiled}");
+
+            // `SPARSE_OK` files store unwritten blocks with a byte count of 0.
+            let mut sparse = tiff;
+            set_block_byte_count(&mut sparse, code, index, 0);
+            let reader = GeoTiff::from_bytes(&sparse).unwrap();
+            let band = reader.read_band_i16(1).unwrap();
+            assert_eq!(band.len(), 256);
+            assert_eq!((band[0], band[255]), (0, if tiled { 0 } else { 2 }));
+        }
+    }
+
+    #[test]
+    fn short_strip_of_an_interleaved_file_is_an_error() {
+        // Relabelling a planar file as interleaved leaves its only strip row with
+        // a third of the bytes it needs. This used to panic.
+        let mut tiff = make_planar_tiff(6, 1, (6, 1), false, 1, &[vec![0; 6], vec![0; 6], vec![0; 6]]);
+        let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes([tiff[ifd], tiff[ifd + 1]]) as usize;
+        let planar = (0..n)
+            .map(|i| ifd + 2 + i * 12)
+            .find(|&e| u16::from_le_bytes([tiff[e], tiff[e + 1]]) == tag::PlanarConfiguration)
+            .unwrap();
+        tiff[planar + 8] = 1;
+        let reader = GeoTiff::from_bytes(&tiff).unwrap();
+        assert!(reader.read_band_i16(2).is_err());
     }
 
     #[test]

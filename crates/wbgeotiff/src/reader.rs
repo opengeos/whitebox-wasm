@@ -633,10 +633,13 @@ impl GeoTiff {
             });
         }
 
+        if self.info.planar_config == PlanarConfig::Planar {
+            return self.decode_plane(band, 1);
+        }
         let raw = self.decode_all_pixels()?;
         // Fast path for the common DEM case: one-band chunky storage means
         // decode_all_pixels already returned the requested band bytes directly.
-        if self.info.samples_per_pixel == 1 && self.info.planar_config == PlanarConfig::Chunky {
+        if self.info.samples_per_pixel == 1 {
             return Ok(raw);
         }
         self.extract_band_bytes(&raw, band)
@@ -768,9 +771,38 @@ impl GeoTiff {
     /// Decode all strips or tiles into one contiguous byte buffer
     /// (full-image, row-major, all bands interleaved).
     fn decode_all_pixels(&self) -> Result<Vec<u8>> {
+        let spp = self.info.samples_per_pixel as usize;
+        if spp == 1 || self.info.planar_config == PlanarConfig::Chunky {
+            return self.decode_plane(0, spp);
+        }
+
+        let bps = self.info.bytes_per_sample();
+        let mut out = Vec::new();
+        for band in 0..spp {
+            let plane = self.decode_plane(band, 1)?;
+            if band == 0 {
+                let total = plane.len().saturating_mul(spp);
+                out.try_reserve_exact(total).map_err(|e| GeoTiffError::CorruptData {
+                    location: "image".into(),
+                    message: format!("cannot allocate {total} bytes for decoded raster: {e}"),
+                })?;
+                out.resize(total, 0u8);
+            }
+            for (pixel, sample) in out.chunks_exact_mut(spp * bps).zip(plane.chunks_exact(bps)) {
+                pixel[band * bps..(band + 1) * bps].copy_from_slice(sample);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode the strips or tiles of one plane into a contiguous row-major
+    /// buffer. `spp` is the number of samples stored per pixel in each strip or
+    /// tile: every band for a chunky file, which has a single plane, and 1 for a
+    /// planar file, which stores all strips or tiles of band 0, then of band 1,
+    /// and so on.
+    fn decode_plane(&self, plane: usize, spp: usize) -> Result<Vec<u8>> {
         let w = self.info.width as usize;
         let h = self.info.height as usize;
-        let spp = self.info.samples_per_pixel as usize;
         let bps = self.info.bytes_per_sample();
         let row_bytes = w
             .checked_mul(spp)
@@ -784,19 +816,14 @@ impl GeoTiff {
             message: "image total byte size overflow".into(),
         })?;
 
-        // Predictor stride: chunky rows interleave all bands (stride = spp),
-        // while each planar strip/tile holds a single band (stride = 1).
-        let pred_spp = match self.info.planar_config {
-            PlanarConfig::Chunky => spp,
-            PlanarConfig::Planar => 1,
-        };
-
         match &self.info.layout {
             ImageLayout::Stripped { rows_per_strip, offsets, byte_counts } => {
                 // Validate strip count and ranges before allocating the output buffer so
                 // tiny hostile files claiming huge dimensions fail immediately.
                 let rps = *rows_per_strip as usize;
-                let expected_strips = h.div_ceil(rps);
+                let strips_per_plane = h.div_ceil(rps);
+                let first_strip = plane.saturating_mul(strips_per_plane);
+                let expected_strips = first_strip.saturating_add(strips_per_plane);
                 if offsets.len() < expected_strips || byte_counts.len() < expected_strips {
                     return Err(GeoTiffError::CorruptData {
                         location: "strips".into(),
@@ -809,8 +836,9 @@ impl GeoTiff {
                         ),
                     });
                 }
-                let mut strip_ranges = Vec::with_capacity(expected_strips);
-                for (i, (&off, &bc)) in offsets.iter().zip(byte_counts.iter()).take(expected_strips).enumerate() {
+                let mut strip_ranges = Vec::with_capacity(strips_per_plane);
+                for i in first_strip..expected_strips {
+                    let (off, bc) = (offsets[i], byte_counts[i]);
                     let start = usize::try_from(off).map_err(|_| GeoTiffError::CorruptData {
                         location: format!("strip {}", i),
                         message: format!("offset {} exceeds addressable memory", off),
@@ -857,7 +885,7 @@ impl GeoTiff {
                         self.info.predictor,
                         w,
                         strip_rows,
-                        pred_spp,
+                        spp,
                         bps,
                         self.byte_order,
                     )?;
@@ -882,10 +910,12 @@ impl GeoTiff {
                         message: "tile byte size overflow".into(),
                     })?;
 
-                let total_tiles = tiles_x.checked_mul(tiles_y).ok_or_else(|| GeoTiffError::CorruptData {
+                let tiles_per_plane = tiles_x.checked_mul(tiles_y).ok_or_else(|| GeoTiffError::CorruptData {
                     location: "tile".into(),
                     message: "tile grid count overflow".into(),
                 })?;
+                let first_tile = plane.saturating_mul(tiles_per_plane);
+                let total_tiles = first_tile.saturating_add(tiles_per_plane);
                 if offsets.len() < total_tiles || byte_counts.len() < total_tiles {
                     return Err(GeoTiffError::CorruptData {
                         location: "tile".into(),
@@ -899,10 +929,10 @@ impl GeoTiff {
                 }
 
                 // Validate all tile ranges before allocating the full output buffer.
-                let mut tile_ranges = Vec::with_capacity(total_tiles);
+                let mut tile_ranges = Vec::with_capacity(tiles_per_plane);
                 for ty in 0..tiles_y {
                     for tx in 0..tiles_x {
-                        let idx = ty * tiles_x + tx;
+                        let idx = first_tile + ty * tiles_x + tx;
                         let off_u64 = offsets[idx];
                         let bc_u64 = byte_counts[idx];
                         let off = usize::try_from(off_u64).map_err(|_| GeoTiffError::CorruptData {
@@ -951,7 +981,7 @@ impl GeoTiff {
                             self.info.predictor,
                             tw,
                             th,
-                            pred_spp,
+                            spp,
                             bps,
                             self.byte_order,
                         )?;
@@ -978,25 +1008,16 @@ impl GeoTiff {
         }
     }
 
-    /// Extract a single band from a chunky (interleaved) or planar byte buffer.
+    /// Extract a single band from an interleaved byte buffer.
     fn extract_band_bytes(&self, all_bytes: &[u8], band: usize) -> Result<Vec<u8>> {
         let npix = (self.info.width * self.info.height) as usize;
         let bps = self.info.bytes_per_sample();
         let spp = self.info.samples_per_pixel as usize;
         let mut out = Vec::with_capacity(npix * bps);
 
-        match self.info.planar_config {
-            PlanarConfig::Chunky => {
-                for p in 0..npix {
-                    let off = (p * spp + band) * bps;
-                    out.extend_from_slice(&all_bytes[off..off + bps]);
-                }
-            }
-            PlanarConfig::Planar => {
-                let plane_bytes = npix * bps;
-                let start = band * plane_bytes;
-                out.extend_from_slice(&all_bytes[start..start + plane_bytes]);
-            }
+        for p in 0..npix {
+            let off = (p * spp + band) * bps;
+            out.extend_from_slice(&all_bytes[off..off + bps]);
         }
         Ok(out)
     }
@@ -1253,6 +1274,12 @@ impl GeoTiff {
             if i == 0 { no_data = info.no_data; }
             match &info.layout {
                 ImageLayout::Tiled { tile_width, tile_height, offsets, byte_counts } => {
+                    if info.planar_config == PlanarConfig::Planar && info.samples_per_pixel > 1 {
+                        return Err(GeoTiffError::CorruptData {
+                            location: "layout".into(),
+                            message: "bands are stored one after another (INTERLEAVE=BAND); tile range streaming requires pixel-interleaved tiles".into(),
+                        });
+                    }
                     let tiles_x = (info.width + tile_width - 1) / tile_width;
                     let tiles_y = (info.height + tile_height - 1) / tile_height;
                     levels.push(CogLevel {
@@ -1968,6 +1995,135 @@ mod tests {
         }
         out.extend_from_slice(&0u32.to_be_bytes()); // no next IFD
         out
+    }
+
+    /// A little-endian, uncompressed, 3-band Int16 GeoTIFF stored the way GDAL
+    /// writes `INTERLEAVE=BAND`: every block of band 0, then band 1, then band 2.
+    /// `block` is the strip or tile size; tiles are padded to full size.
+    fn make_planar_tiff(w: usize, h: usize, block: (usize, usize), tiled: bool, predictor: u16, bands: &[Vec<i16>]) -> Vec<u8> {
+        let (bw, bh) = block;
+        let mut out = b"II\x2a\x00\x00\x00\x00\x00".to_vec();
+        let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+        for band in bands {
+            for y0 in (0..h).step_by(bh) {
+                for x0 in (0..w).step_by(bw) {
+                    offsets.push(out.len() as u32);
+                    let rows = if tiled { bh } else { bh.min(h - y0) };
+                    for y in y0..y0 + rows {
+                        let mut prev = 0i16;
+                        for x in x0..x0 + bw {
+                            let v = if x < w && y < h { band[y * w + x] } else { 0 };
+                            let stored = if predictor == 2 { v.wrapping_sub(prev) } else { v };
+                            out.extend_from_slice(&stored.to_le_bytes());
+                            prev = v;
+                        }
+                    }
+                    counts.push(out.len() as u32 - offsets[offsets.len() - 1]);
+                }
+            }
+        }
+
+        let mut array = |values: &[u32]| {
+            let at = out.len() as u32;
+            for v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            at
+        };
+        let (offsets_at, counts_at) = (array(&offsets), array(&counts));
+        let bits_at = array(&[16 | 16 << 16, 16]); // three SHORTs, padded
+        let format_at = array(&[2 | 2 << 16, 2]);
+
+        let n = offsets.len() as u32;
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        // Entries must be written in ascending tag order.
+        let mut entries = vec![
+            (tag::ImageWidth, LONG, 1, w as u32),
+            (tag::ImageLength, LONG, 1, h as u32),
+            (tag::BitsPerSample, SHORT, 3, bits_at),
+            (tag::Compression, SHORT, 1, 1),
+            (tag::PhotometricInterpretation, SHORT, 1, 1),
+        ];
+        if !tiled {
+            entries.push((tag::StripOffsets, LONG, n, offsets_at));
+        }
+        entries.push((tag::SamplesPerPixel, SHORT, 1, 3));
+        if !tiled {
+            entries.push((tag::RowsPerStrip, LONG, 1, bh as u32));
+            entries.push((tag::StripByteCounts, LONG, n, counts_at));
+        }
+        entries.push((tag::PlanarConfiguration, SHORT, 1, 2));
+        entries.push((tag::Predictor, SHORT, 1, predictor as u32));
+        if tiled {
+            entries.push((tag::TileWidth, LONG, 1, bw as u32));
+            entries.push((tag::TileLength, LONG, 1, bh as u32));
+            entries.push((tag::TileOffsets, LONG, n, offsets_at));
+            entries.push((tag::TileByteCounts, LONG, n, counts_at));
+        }
+        entries.push((tag::SampleFormat, SHORT, 3, format_at));
+
+        let ifd_at = out.len() as u32;
+        out[4..8].copy_from_slice(&ifd_at.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (code, kind, count, value) in entries {
+            out.extend_from_slice(&code.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+        out
+    }
+
+    #[test]
+    fn planar_bands_are_read_from_their_own_strips_and_tiles() {
+        // 20 x 21 is not a multiple of either block size, so both the short last
+        // strip and the padded edge tiles are exercised.
+        let (w, h) = (20usize, 21usize);
+        let bands: Vec<Vec<i16>> = (0..3i16)
+            .map(|b| (0..(w * h) as i16).map(|i| (b + 1) * 1000 - i * (b + 1)).collect())
+            .collect();
+        let interleaved: Vec<f64> =
+            (0..w * h).flat_map(|p| bands.iter().map(move |b| b[p] as f64)).collect();
+
+        for (block, tiled) in [((w, 8), false), ((16, 16), true)] {
+            for predictor in [1, 2] {
+                let tiff = make_planar_tiff(w, h, block, tiled, predictor, &bands);
+                let reader = GeoTiff::from_bytes(&tiff).unwrap();
+                for (i, band) in bands.iter().enumerate() {
+                    assert_eq!(
+                        &reader.read_band_i16(i).unwrap(), band,
+                        "band {i}, tiled={tiled}, predictor={predictor}"
+                    );
+                }
+                assert_eq!(
+                    reader.read_all_f64().unwrap(), interleaved,
+                    "tiled={tiled}, predictor={predictor}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn planar_file_missing_a_plane_is_an_error() {
+        // Header says 3 bands but the strip arrays only cover two of them.
+        let bands = vec![vec![1i16; 16], vec![2i16; 16]];
+        let tiff = make_planar_tiff(4, 4, (4, 2), false, 1, &bands);
+        let reader = GeoTiff::from_bytes(&tiff).unwrap();
+        assert_eq!(reader.read_band_i16(1).unwrap(), bands[1]);
+        assert!(reader.read_band_i16(2).is_err());
+        assert!(reader.read_all_f64().is_err());
+    }
+
+    #[test]
+    fn planar_tiles_are_rejected_for_range_streaming() {
+        // `CogLevel` addresses one tile per grid cell, which holds a single band
+        // here, so streaming it as pixel-interleaved would mix up the pixels.
+        let bands = vec![vec![7i16; 16 * 16]; 3];
+        let tiff = make_planar_tiff(16, 16, (16, 16), true, 1, &bands);
+        let err = GeoTiff::parse_cog_layout(&tiff).unwrap_err().to_string();
+        assert!(err.contains("INTERLEAVE=BAND"), "{err}");
     }
 
     #[test]

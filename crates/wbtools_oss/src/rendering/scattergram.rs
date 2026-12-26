@@ -1,3 +1,5 @@
+use super::{js_string, js_string_array};
+
 pub struct Scattergram {
     pub parent_id: String,
     pub width: f64,
@@ -17,7 +19,7 @@ impl Scattergram {
     pub fn get_svg(&self) -> String {
         let data_x2 = format!("{:?}", self.data_x);
         let data_y2 = format!("{:?}", self.data_y);
-        let series_labels2 = format!("{:?}", self.series_labels);
+        let series_labels2 = js_string_array(&self.series_labels);
         let mut s = String::new();
         s.push_str(&format!(
             "
@@ -26,28 +28,28 @@ impl Scattergram {
         dataX: {},
         dataY: {},
         seriesLabels: {},
-        xAxisLabel: \"{}\",
-        yAxisLabel: \"{}\",
+        xAxisLabel: {},
+        yAxisLabel: {},
         width: {},
         height: {},
         drawTrendline: {},
         drawGridlines: {},
         drawLegend: {},
         drawGreyBackground: {},
-        parentId: \"{}\"
+        parentId: {}
       }};",
             data_x2,
             data_y2,
             series_labels2,
-            self.x_axis_label,
-            self.y_axis_label,
+            js_string(&self.x_axis_label),
+            js_string(&self.y_axis_label),
             self.width,
             self.height,
             self.draw_trendline,
             self.draw_gridlines,
             self.draw_legend,
             self.draw_grey_background,
-            self.parent_id
+            js_string(&self.parent_id)
         ));
 
         s.push_str(&r#"
@@ -87,7 +89,7 @@ impl Scattergram {
         if (plot.drawGreyBackground) {
           trendlineColor = 'DimGray';
         }
-        var showValueClr = \"black\";
+        var showValueClr = "black";
         // if (plot.drawGreyBackground) {
         //   showValueClr = '#FFF';
         // }
@@ -108,15 +110,15 @@ impl Scattergram {
         var deselectedOpacity = 0.10;
 
         // create the svg element
-        var svgns = \"http://www.w3.org/2000/svg\";
+        var svgns = "http://www.w3.org/2000/svg";
         if (svg == null) {
-          svg = document.createElementNS(svgns, \"svg\");
+          svg = document.createElementNS(svgns, "svg");
         } else {
           while (svg.lastChild) {
               svg.removeChild(svg.lastChild);
           }
         }
-        svg.id = \"plotSvg\";
+        svg.id = "plotSvg";
         svg.setAttribute('width', `${plot.width}`);
         svg.setAttribute('height', `${plot.height}`);
         var div = document.getElementById(plot.parentId);
@@ -124,14 +126,14 @@ impl Scattergram {
           div.appendChild(svg);
         } else {
           // add it to the body of the document
-          document.querySelector(\"body\").appendChild(svg);
+          document.querySelector("body").appendChild(svg);
         }
 
         // how many series are there?
         var numSeries = plot.dataY.length;
 
         // style
-        var style = document.createElement(\"style\");
+        var style = document.createElement("style");
         let styleString = `
         text {
           font-family:Sans,Arial;
@@ -255,27 +257,27 @@ impl Scattergram {
         svg.appendChild(style);
 
         // background
-        var background = document.createElementNS(svgns, \"rect\");
+        var background = document.createElementNS(svgns, "rect");
         background.setAttribute('width', plot.width);
         background.setAttribute('height', plot.height);
         background.style.fill = chartBackgroundColor;
         svg.appendChild(background);
 
         // translate the origin point
-        var g = document.createElementNS(svgns, \"g\");
+        var g = document.createElementNS(svgns, "g");
         g.setAttribute('id', 'transform');
         g.setAttribute('transform', `translate(${originX},${originY})`);
         svg.appendChild(g);
 
         // white plot background
-        var plotBackground = document.createElementNS(svgns, \"rect\");
+        var plotBackground = document.createElementNS(svgns, "rect");
         plotBackground.setAttribute('id', 'plotBackground');
         plotBackground.setAttribute('x', 0.0);
         plotBackground.setAttribute('y', -plotHeight);
         plotBackground.setAttribute('width', plotWidth);
         plotBackground.setAttribute('height', plotHeight);
         plotBackground.style.fill = plotBackgroundColor;
-        plotBackground.style.stroke = \"none\";
+        plotBackground.style.stroke = "none";
         g.appendChild(plotBackground);
 
         // what are the min/max values?
@@ -291,11 +293,11 @@ impl Scattergram {
           if (numPoints > maxNumPoints) { maxNumPoints = maxNumPoints; }
           totalNumPoints += numPoints;
           if (numPoints < 2) {
-            alert(\"Too few points for line graph\");
+            alert("Too few points for line graph");
             return;
           }
           if (plot.dataX[s].length != plot.dataY[s].length) {
-            alert(\"The x and y data arrays are unequal in length.\");
+            alert("The x and y data arrays are unequal in length.");
           }
           for (a = 0; a < numPoints; a++) {
               val = plot.dataX[s][a];
@@ -341,7 +343,7 @@ impl Scattergram {
             if (plot.drawGridlines) {
               if (xAxisNumTicks <= 10 || a % 2 == dominantTick) {
                 if (a > 0 && a < xAxisNumTicks) {
-                  var line = document.createElementNS(svgns, \"line\");
+                  var line = document.createElementNS(svgns, "line");
                   line.setAttribute('x1', (a * xAxisTickSpacing) / xRange * plotWidth);
                   line.setAttribute('y1', 0);
                   line.setAttribute('x2', (a * xAxisTickSpacing) / xRange * plotWidth);
@@ -352,7 +354,7 @@ impl Scattergram {
               }
             }
             // tick mark
-            var line = document.createElementNS(svgns, \"line\");
+            var line = document.createElementNS(svgns, "line");
             line.setAttribute('x1', (a * xAxisTickSpacing) / xRange * plotWidth);
             line.setAttribute('y1', 0);
             line.setAttribute('x2', (a * xAxisTickSpacing) / xRange * plotWidth);
@@ -366,7 +368,7 @@ impl Scattergram {
 
             // labels
             if (xAxisNumTicks <= 10 || a % 2 == dominantTick) {
-                var label = document.createElementNS(svgns, \"text\");
+                var label = document.createElementNS(svgns, "text");
                 label.setAttribute('x', (a * xAxisTickSpacing) / xRange * plotWidth);
                 label.setAttribute('y', tickLen + 5);
                 label.setAttribute('text-anchor', 'middle');
@@ -405,7 +407,7 @@ impl Scattergram {
           if (plot.drawGridlines) {
             if (yAxisNumTicks <= 10 || a % 2 == dominantTick) {
               if (a > 0 && a < yAxisNumTicks) {
-                var line = document.createElementNS(svgns, \"line\");
+                var line = document.createElementNS(svgns, "line");
                 line.setAttribute('x1', 0);
                 line.setAttribute('y1', -(a * yAxisTickSpacing) / yRange * plotHeight);
                 line.setAttribute('x2', plotWidth);
@@ -416,7 +418,7 @@ impl Scattergram {
             }
           }
             // tick mark
-            var line = document.createElementNS(svgns, \"line\");
+            var line = document.createElementNS(svgns, "line");
             line.setAttribute('x1', 0);
             line.setAttribute('y1', -(a * yAxisTickSpacing) / yRange * plotHeight);
             if (yAxisNumTicks <= 6 || a % 2 == dominantTick) {
@@ -430,7 +432,7 @@ impl Scattergram {
 
             // labels
             if (yAxisNumTicks <= 6 || a % 2 == dominantTick) {
-                var label = document.createElementNS(svgns, \"text\");
+                var label = document.createElementNS(svgns, "text");
                 label.setAttribute('transform', `translate(${-tickLen - 5},${-(a * yAxisTickSpacing) / yRange * plotHeight}), rotate(270)`);
                 label.setAttribute('x', 0);
                 label.setAttribute('y', 0);
@@ -443,31 +445,31 @@ impl Scattergram {
         }
 
         // axis labels
-        var xLabel = document.createElementNS(svgns, \"text\");
+        var xLabel = document.createElementNS(svgns, "text");
         xLabel.setAttribute('x', plotWidth / 2.0);
         xLabel.setAttribute('y', tickLen + 25.0);
         xLabel.setAttribute('text-anchor', 'middle');
         xLabel.setAttribute('dominant-baseline', 'hanging');
         xLabel.setAttribute('class', 'axisLabel');
-        xLabel.innerHTML = plot.xAxisLabel;
+        xLabel.textContent = plot.xAxisLabel;
         g.appendChild(xLabel);
 
-        var yLabel = document.createElementNS(svgns, \"text\");
+        var yLabel = document.createElementNS(svgns, "text");
         yLabel.setAttribute('transform', `translate(${-tickLen - 28.0},${-plotHeight / 2.0}), rotate(270)`);
         yLabel.setAttribute('x', 0);
         yLabel.setAttribute('y', 0);
         yLabel.setAttribute('text-anchor', 'middle');
         yLabel.setAttribute('class', 'axisLabel');
-        yLabel.innerHTML = plot.yAxisLabel;
+        yLabel.textContent = plot.yAxisLabel;
         g.appendChild(yLabel);
 
         // text to show values when hover over
-        var showValue = document.createElementNS(svgns, \"text\");
+        var showValue = document.createElementNS(svgns, "text");
         showValue.setAttribute('x', 10);
         showValue.setAttribute('text-anchor', 'start');
 
         // draw the data
-        var g2 = document.createElementNS(svgns, \"g\");
+        var g2 = document.createElementNS(svgns, "g");
         g2.setAttribute('id', 'lines');
         g.appendChild(g2);
 
@@ -480,7 +482,7 @@ impl Scattergram {
           var numPoints = Math.min(plot.dataX[s].length, plot.dataY[s].length);
           // draw the data points
           for (let a = 0; a < numPoints; a++) {
-            let c = document.createElementNS(svgns, \"circle\");
+            let c = document.createElementNS(svgns, "circle");
             c.setAttribute('cx', (plot.dataX[s][a] - xMin) / xRange * plotWidth);
             c.setAttribute('cy', -(plot.dataY[s][a] - yMin) / yRange * plotHeight);
             c.setAttribute('r', radius);
@@ -519,7 +521,7 @@ impl Scattergram {
                   }
                 }
               }
-              showValue.innerHTML = \"\";
+              showValue.innerHTML = "";
             }, false);
             g2.appendChild(c);
           }
@@ -557,7 +559,7 @@ impl Scattergram {
             var yMean = sumY / n;
             var xMean = sumX / n;
 
-            var line = document.createElementNS(svgns, \"line\");
+            var line = document.createElementNS(svgns, "line");
             line.setAttribute('x1', (minX - xMin) / xRange * plotWidth);
             var yHat = -(((slope * minX + intercept) - yMin) / yRange * plotHeight);
             line.setAttribute('y1', yHat);
@@ -593,7 +595,7 @@ impl Scattergram {
                   }
                 }
               }
-              showValue.innerHTML = \"\";
+              showValue.innerHTML = "";
             }, false);
 
             g2.appendChild(line);
@@ -606,38 +608,38 @@ impl Scattergram {
         g.appendChild(showValue);
 
         // plot border
-        var plotBorder = document.createElementNS(svgns, \"rect\");
+        var plotBorder = document.createElementNS(svgns, "rect");
         plotBorder.setAttribute('x', 0);
         plotBorder.setAttribute('y', -plotHeight);
         plotBorder.setAttribute('width', plotWidth);
         plotBorder.setAttribute('height', plotHeight);
-        plotBorder.id = \"plotBorder\";
+        plotBorder.id = "plotBorder";
         g.appendChild(plotBorder);
 
         // add a legend
         if (plot.seriesLabels.length > 0 && plot.drawLegend) {
           radius = 3.0;
           if (totalNumPoints > 15) { radius = 2.5; }
-          var legend = document.createElementNS(svgns, \"g\");
+          var legend = document.createElementNS(svgns, "g");
           legend.setAttribute('id', 'legend');
           g.appendChild(legend);
           for (let s = 0; s < numSeries; s++) {
             var y = -(plotHeight - 35 - 23 * (s+1));
 
-            var c = document.createElementNS(svgns, \"circle\");
+            var c = document.createElementNS(svgns, "circle");
             c.setAttribute('cx', plotWidth+25);
             c.setAttribute('cy', y);
             c.setAttribute('r', radius);
             c.setAttribute('class', `dataPoint${s}`);
             legend.appendChild(c);
 
-            var legendLabel = document.createElementNS(svgns, \"text\");
+            var legendLabel = document.createElementNS(svgns, "text");
             legendLabel.setAttribute('x', plotWidth + 48);
             legendLabel.setAttribute('y', y);
             legendLabel.setAttribute('text-anchor', 'left');
             legendLabel.setAttribute('dominant-baseline', 'middle');
             legendLabel.setAttribute('class', 'xTickLabel');
-            legendLabel.innerHTML = plot.seriesLabels[s];
+            legendLabel.textContent = plot.seriesLabels[s];
             legend.appendChild(legendLabel);
           }
         }
@@ -648,62 +650,62 @@ impl Scattergram {
         cm.className = 'context-menu';
         var list = document.createElement('ul');
 
-        var copyBtn = document.createElement(\"li\");
-        copyBtn.innerHTML = \"Copy\";
+        var copyBtn = document.createElement("li");
+        copyBtn.innerHTML = "Copy";
         copyBtn.addEventListener('click', function() {
           var content = `<svg xmlns='${svgns}' width='${plot.width}' height='${plot.height}'>\n${svg.innerHTML}\n</svg>`;
-          var aux = document.createElement(\"input\");
-          aux.setAttribute(\"value\", content);
+          var aux = document.createElement("input");
+          aux.setAttribute("value", content);
           document.body.appendChild(aux);
           aux.select();
-          document.execCommand(\"copy\");
+          document.execCommand("copy");
           document.body.removeChild(aux);
-          alert(\"The plot's SVG content has been copied to the clipboard.\");
+          alert("The plot's SVG content has been copied to the clipboard.");
         }, false);
         list.appendChild(copyBtn);
 
-        var gridlineBtn = document.createElement(\"li\");
-        var verb = plot.drawGridlines ? \"Hide \" : \"Show \";
-        gridlineBtn.innerHTML = verb + \"Gridlines\";
+        var gridlineBtn = document.createElement("li");
+        var verb = plot.drawGridlines ? "Hide " : "Show ";
+        gridlineBtn.innerHTML = verb + "Gridlines";
         gridlineBtn.addEventListener('click', function() {
           plot.drawGridlines = !plot.drawGridlines;
-          var verb = plot.drawGridlines ? \"Hide \" : \"Show \";
-          gridlineBtn.innerHTML = verb + \"Gridlines\";
+          var verb = plot.drawGridlines ? "Hide " : "Show ";
+          gridlineBtn.innerHTML = verb + "Gridlines";
           update(svg);
         }, false);
         list.appendChild(gridlineBtn);
 
-        var legendBtn = document.createElement(\"li\");
-        var verb = plot.drawLegend ? \"Hide \" : \"Show \";
-        legendBtn.innerHTML = verb + \"Legend\";
+        var legendBtn = document.createElement("li");
+        var verb = plot.drawLegend ? "Hide " : "Show ";
+        legendBtn.innerHTML = verb + "Legend";
         legendBtn.addEventListener('click', function() {
           plot.drawLegend = !plot.drawLegend;
-          var verb = plot.drawLegend ? \"Hide \" : \"Show \";
-          legendBtn.innerHTML = verb + \"Legend\";
+          var verb = plot.drawLegend ? "Hide " : "Show ";
+          legendBtn.innerHTML = verb + "Legend";
           update(svg);
         }, false);
         list.appendChild(legendBtn);
 
-        var trendlineBtn = document.createElement(\"li\");
-        var verb = plot.drawTrendline ? \"Hide \" : \"Show \";
-        var suffix = (numSeries > 1) ? \"s\" : \"\";
-        trendlineBtn.innerHTML = verb + \"Trendline\" + suffix;
+        var trendlineBtn = document.createElement("li");
+        var verb = plot.drawTrendline ? "Hide " : "Show ";
+        var suffix = (numSeries > 1) ? "s" : "";
+        trendlineBtn.innerHTML = verb + "Trendline" + suffix;
         trendlineBtn.addEventListener('click', function() {
           plot.drawTrendline = !plot.drawTrendline;
-          var verb = plot.drawTrendline ? \"Hide \" : \"Show \";
-          var suffix = (numSeries > 1) ? \"s\" : \"\";
-          trendlineBtn.innerHTML = verb + \"Trendline\" + suffix;
+          var verb = plot.drawTrendline ? "Hide " : "Show ";
+          var suffix = (numSeries > 1) ? "s" : "";
+          trendlineBtn.innerHTML = verb + "Trendline" + suffix;
           update(svg);
         }, false);
         list.appendChild(trendlineBtn);
 
-        var backgroundColorBtn = document.createElement(\"li\");
-        var verb = plot.drawGreyBackground ? \"Light \" : \"Dark \";
-        backgroundColorBtn.innerHTML = verb + \"Background\";
+        var backgroundColorBtn = document.createElement("li");
+        var verb = plot.drawGreyBackground ? "Light " : "Dark ";
+        backgroundColorBtn.innerHTML = verb + "Background";
         backgroundColorBtn.addEventListener('click', function() {
           plot.drawGreyBackground = !plot.drawGreyBackground;
-          var verb = plot.drawGreyBackground ? \"Light \" : \"Dark \";
-          backgroundColorBtn.innerHTML = verb + \"Background\";
+          var verb = plot.drawGreyBackground ? "Light " : "Dark ";
+          backgroundColorBtn.innerHTML = verb + "Background";
           update(svg);
         }, false);
         list.appendChild(backgroundColorBtn);
@@ -723,7 +725,7 @@ impl Scattergram {
             menu.style.left = posnX + 'px';
             menu.style.top = posnY + 'px';
             menu.style.display = 'block';
-            if (typeof evt.preventDefault != \"undefined\") {
+            if (typeof evt.preventDefault != "undefined") {
                 evt.preventDefault();
             } else {
                 evt.returnValue = false;

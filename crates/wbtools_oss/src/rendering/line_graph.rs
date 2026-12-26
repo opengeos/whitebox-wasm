@@ -1,3 +1,5 @@
+use super::{js_string, js_string_array};
+
 pub struct LineGraph {
     pub parent_id: String,
     pub width: f64,
@@ -17,7 +19,7 @@ impl LineGraph {
     pub fn get_svg(&self) -> String {
         let data_x2 = format!("{:?}", self.data_x);
         let data_y2 = format!("{:?}", self.data_y);
-        let series_labels2 = format!("{:?}", self.series_labels);
+        let series_labels2 = js_string_array(&self.series_labels);
         let mut s = String::new();
         s.push_str(&format!(
             "
@@ -26,28 +28,28 @@ impl LineGraph {
         dataX: {},
         dataY: {},
         seriesLabels: {},
-        xAxisLabel: \"{}\",
-        yAxisLabel: \"{}\",
+        xAxisLabel: {},
+        yAxisLabel: {},
         width: {},
         height: {},
         drawPoints: {},
         drawGridlines: {},
         drawLegend: {},
         drawGreyBackground: {},
-        parentId: \"{}\"
+        parentId: {}
       }};",
             data_x2,
             data_y2,
             series_labels2,
-            self.x_axis_label,
-            self.y_axis_label,
+            js_string(&self.x_axis_label),
+            js_string(&self.y_axis_label),
             self.width,
             self.height,
             self.draw_points,
             self.draw_gridlines,
             self.draw_legend,
             self.draw_grey_background,
-            self.parent_id
+            js_string(&self.parent_id)
         ));
 
         s.push_str(&r#"
@@ -472,7 +474,7 @@ impl LineGraph {
         xLabel.setAttribute('text-anchor', 'middle');
         xLabel.setAttribute('dominant-baseline', 'hanging');
         xLabel.setAttribute('class', 'axisLabel');
-        xLabel.innerHTML = plot.xAxisLabel;
+        xLabel.textContent = plot.xAxisLabel;
         g.appendChild(xLabel);
 
         var yLabel = document.createElementNS(svgns, "text");
@@ -481,7 +483,7 @@ impl LineGraph {
         yLabel.setAttribute('y', 0);
         yLabel.setAttribute('text-anchor', 'middle');
         yLabel.setAttribute('class', 'axisLabel');
-        yLabel.innerHTML = plot.yAxisLabel;
+        yLabel.textContent = plot.yAxisLabel;
         g.appendChild(yLabel);
 
         // text to show values when hover over
@@ -638,7 +640,7 @@ impl LineGraph {
             // legendLabel.setAttribute('text-anchor', 'middle');
             legendLabel.setAttribute('dominant-baseline', 'middle');
             legendLabel.setAttribute('class', 'xTickLabel');
-            legendLabel.innerHTML = plot.seriesLabels[s];
+            legendLabel.textContent = plot.seriesLabels[s];
             legend.appendChild(legendLabel);
           }
         }

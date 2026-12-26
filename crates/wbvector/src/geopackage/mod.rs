@@ -113,6 +113,8 @@ pub fn write<P: AsRef<Path>>(layer: &Layer, path: P) -> Result<()> {
 /// Write multiple layers to a GeoPackage file.
 ///
 /// Clashing layer names get a numeric suffix, as field names do in [`write`].
+/// A layer name with a prefix that SQLite or the GeoPackage format keeps for its
+/// own tables (`sqlite_`, `gpkg_` or `gpkgext_`) gets a leading underscore.
 pub fn write_layers<P: AsRef<Path>>(layers: &[&Layer], path: P) -> Result<()> {
     let db = layers_to_db(layers)?;
     std::fs::write(path, db.to_bytes()).map_err(GeoError::Io)
@@ -304,6 +306,12 @@ fn parse_geom_type_name(s: &str) -> Option<GeometryType> {
 // Layer → DB
 // ══════════════════════════════════════════════════════════════════════════════
 
+/// Prefixes of the tables that belong to SQLite and to the GeoPackage format.
+/// SQLite can't read a layer called `sqlite_master` and won't drop or alter any
+/// `sqlite_` table. GDAL can't open a file with a layer called `gpkg_extensions`
+/// or `gpkgext_relations` and won't copy any `gpkg_` layer.
+const RESERVED_TABLE_PREFIXES: [&str; 3] = ["sqlite_", "gpkg_", "gpkgext_"];
+
 fn layers_to_db(layers: &[&Layer]) -> Result<Db> {
     // SQLite refuses a file whose schema has a NUL in it.
     for layer in layers {
@@ -323,11 +331,13 @@ fn layers_to_db(layers: &[&Layer]) -> Result<Db> {
     // Insert standard SRS rows required by the spec
     seed_srs(&mut db)?;
 
-    let names: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
-    let mut reserved = db.table_names();
-    // SQLite's own names for its catalog tables.
-    reserved.extend(["sqlite_master", "sqlite_schema", "sqlite_temp_master"]);
-    let tables = unique_names(&names, &reserved);
+    let names: Vec<String> = layers.iter().map(|l| {
+        let lower = l.name.to_ascii_lowercase();
+        let is_reserved = RESERVED_TABLE_PREFIXES.iter().any(|p| lower.starts_with(p));
+        if is_reserved { format!("_{}", l.name) } else { l.name.clone() }
+    }).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let tables = unique_names(&names, &db.table_names());
     for (layer, table) in layers.iter().zip(&tables) { write_layer(&mut db, layer, table)?; }
 
     Ok(db)
@@ -695,18 +705,27 @@ mod tests {
         let b = layer_with_fields("Roads", &["b"]);
         let c = layer_with_fields("gpkg_contents", &["c"]);
         write_layers(&[&a, &b, &c], &path).unwrap();
-        assert_eq!(list_layers(&path).unwrap(), ["roads", "Roads_2", "gpkg_contents_2"]);
+        assert_eq!(list_layers(&path).unwrap(), ["roads", "Roads_2", "_gpkg_contents"]);
         assert_fields(&read_layer(&path, "Roads_2").unwrap(), &["b"]);
-        assert_fields(&read_layer(&path, "gpkg_contents_2").unwrap(), &["c"]);
+        assert_fields(&read_layer(&path, "_gpkg_contents").unwrap(), &["c"]);
     }
 
     #[test]
-    fn a_layer_does_not_take_the_name_of_the_sqlite_catalog() {
+    fn reserved_layer_name_prefixes_get_an_underscore() {
         let dir  = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.gpkg");
-        write(&layer_with_fields("SQLite_master", &["a"]), &path).unwrap();
-        assert_eq!(list_layers(&path).unwrap(), ["SQLite_master_2"]);
-        assert_fields(&read(&path).unwrap(), &["a"]);
+        let path = dir.path().join("internal.gpkg");
+        let a = layer_with_fields("SQLite_master", &["a"]);
+        let b = layer_with_fields("sqlite_stat1", &["b"]);
+        let c = layer_with_fields("_sqlite_stat1", &["c"]);
+        let d = layer_with_fields("sqlite", &["d"]);
+        let e = layer_with_fields("GPKG_extensions", &["e"]);
+        let f = layer_with_fields("gpkgext_relations", &["f"]);
+        write_layers(&[&a, &b, &c, &d, &e, &f], &path).unwrap();
+        assert_eq!(list_layers(&path).unwrap(), [
+            "_SQLite_master", "_sqlite_stat1", "_sqlite_stat1_2", "sqlite", "_GPKG_extensions", "_gpkgext_relations",
+        ]);
+        assert_fields(&read_layer(&path, "_SQLite_master").unwrap(), &["a"]);
+        assert_fields(&read_layer(&path, "_sqlite_stat1_2").unwrap(), &["c"]);
     }
 
     #[test]

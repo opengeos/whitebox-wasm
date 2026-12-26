@@ -288,7 +288,8 @@ impl Histogram {
         xMin = Math.floor(xMin / xAxisTickSpacing) * xAxisTickSpacing;
         xAxisNumTicks = Math.ceil((xMax - xMin) / xAxisTickSpacing);
         xRange = xAxisTickSpacing * xAxisNumTicks;
-        sigDig = Math.round(0.1 / xAxisTickSpacing);
+        // decimals needed to tell neighbouring ticks apart; toFixed throws above 100
+        var sigDig = Math.max(0, Math.ceil(-Math.log10(xAxisTickSpacing) - 1e-9));
         for (a = 0; a < xAxisNumTicks+1; a++) {
             // grid line
             if (xAxisNumTicks <= 10 || a % 2 == 0) {

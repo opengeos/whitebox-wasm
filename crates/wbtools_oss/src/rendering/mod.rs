@@ -96,4 +96,13 @@ mod tests {
             assert!(scatter.contains(&format!(".textContent = plot.{label};")));
         }
     }
+
+    #[test]
+    fn histogram_tick_labels_keep_a_valid_precision() {
+        // `Math.round(0.1 / spacing)` asked `toFixed` for 1000 decimals when the
+        // values span about 0.001, which throws before any bar is drawn.
+        let histo = histogram("Value");
+        assert!(!histo.contains("0.1 / xAxisTickSpacing"));
+        assert!(histo.contains("Math.ceil(-Math.log10(xAxisTickSpacing) - 1e-9)"));
+    }
 }

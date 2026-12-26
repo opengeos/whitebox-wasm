@@ -22,12 +22,13 @@
 
 mod sqlite;
 
+use std::collections::HashSet;
 use std::path::Path;
 use crate::crs;
 use crate::error::{GeoError, Result};
 use crate::feature::{FieldDef, FieldType, FieldValue, Feature, Layer};
 use crate::geometry::{Geometry, GeometryType};
-use sqlite::{Db, SqlVal, Row};
+use sqlite::{quote_identifier, Db, SqlVal, Row};
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Required GeoPackage table DDL
@@ -98,12 +99,22 @@ pub fn list_layers<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
 }
 
 /// Write a single [`Layer`] to a GeoPackage file.
+///
+/// SQLite compares names without regard to ASCII case, so a field that clashes
+/// with an earlier one, or with the geometry column `geom`, gets a numeric
+/// suffix (`name`, `Name` become `name`, `Name_2`).
+///
+/// A layer or field name that contains a NUL character is an error.
 pub fn write<P: AsRef<Path>>(layer: &Layer, path: P) -> Result<()> {
     let db = layers_to_db(&[layer])?;
     std::fs::write(path, db.to_bytes()).map_err(GeoError::Io)
 }
 
 /// Write multiple layers to a GeoPackage file.
+///
+/// Clashing layer names get a numeric suffix, as field names do in [`write`].
+/// A layer name with a prefix that SQLite or the GeoPackage format keeps for its
+/// own tables (`sqlite_`, `gpkg_` or `gpkgext_`) gets a leading underscore.
 pub fn write_layers<P: AsRef<Path>>(layers: &[&Layer], path: P) -> Result<()> {
     let db = layers_to_db(layers)?;
     std::fs::write(path, db.to_bytes()).map_err(GeoError::Io)
@@ -295,7 +306,21 @@ fn parse_geom_type_name(s: &str) -> Option<GeometryType> {
 // Layer → DB
 // ══════════════════════════════════════════════════════════════════════════════
 
+/// Prefixes of the tables that belong to SQLite and to the GeoPackage format.
+/// SQLite can't read a layer called `sqlite_master` and won't drop or alter any
+/// `sqlite_` table. GDAL can't open a file with a layer called `gpkg_extensions`
+/// or `gpkgext_relations` and won't copy any `gpkg_` layer.
+const RESERVED_TABLE_PREFIXES: [&str; 3] = ["sqlite_", "gpkg_", "gpkgext_"];
+
 fn layers_to_db(layers: &[&Layer]) -> Result<Db> {
+    // SQLite refuses a file whose schema has a NUL in it.
+    for layer in layers {
+        let fields = layer.schema.fields().iter().map(|fd| &fd.name);
+        if let Some(name) = std::iter::once(&layer.name).chain(fields).find(|n| n.contains('\0')) {
+            return Err(GeoError::GpkgSchema(format!("name {name:?} contains a NUL character")));
+        }
+    }
+
     let mut db = Db::new_empty();
 
     // Create mandatory GeoPackage tables
@@ -306,7 +331,14 @@ fn layers_to_db(layers: &[&Layer]) -> Result<Db> {
     // Insert standard SRS rows required by the spec
     seed_srs(&mut db)?;
 
-    for layer in layers { write_layer(&mut db, layer)?; }
+    let names: Vec<String> = layers.iter().map(|l| {
+        let lower = l.name.to_ascii_lowercase();
+        let is_reserved = RESERVED_TABLE_PREFIXES.iter().any(|p| lower.starts_with(p));
+        if is_reserved { format!("_{}", l.name) } else { l.name.clone() }
+    }).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let tables = unique_names(&names, &db.table_names());
+    for (layer, table) in layers.iter().zip(&tables) { write_layer(&mut db, layer, table)?; }
 
     Ok(db)
 }
@@ -342,8 +374,25 @@ fn seed_srs(db: &mut Db) -> Result<()> {
     Ok(())
 }
 
-fn write_layer(db: &mut Db, layer: &Layer) -> Result<()> {
-    let table   = &layer.name;
+/// Returns `names` with a numeric suffix added to each one that SQLite would
+/// take for an earlier name or for one in `reserved`.
+fn unique_names(names: &[&str], reserved: &[&str]) -> Vec<String> {
+    let originals: HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut used: HashSet<String> = reserved.iter().map(|n| n.to_ascii_lowercase()).collect();
+    names.iter().map(|name| {
+        if used.insert(name.to_ascii_lowercase()) { return name.to_string(); }
+        let mut suffix = 2;
+        loop {
+            let unique = format!("{name}_{suffix}");
+            let key    = unique.to_ascii_lowercase();
+            // Leave the name of a later field or layer to its owner.
+            if !originals.contains(&key) && used.insert(key) { return unique; }
+            suffix += 1;
+        }
+    }).collect()
+}
+
+fn write_layer(db: &mut Db, layer: &Layer, table: &str) -> Result<()> {
     let geom_col = "geom";
     let srs_id  = layer.crs_epsg().unwrap_or(4326) as i64;
     let gt_name = layer.geom_type.map(|g| g.as_str().to_ascii_uppercase())
@@ -361,10 +410,12 @@ fn write_layer(db: &mut Db, layer: &Layer) -> Result<()> {
         .enumerate()
         .filter(|(_, fd)| !fd.name.eq_ignore_ascii_case("fid"))
         .collect();
+    let field_names: Vec<&str> = schema_fields.iter().map(|(_, fd)| fd.name.as_str()).collect();
+    let columns = unique_names(&field_names, &[geom_col]);
 
     // CREATE TABLE for this layer
     let mut col_defs = format!("  fid INTEGER PRIMARY KEY,\n  {geom_col} BLOB");
-    for (_idx, fd) in &schema_fields {
+    for ((_idx, fd), column) in schema_fields.iter().zip(&columns) {
         let sql_type = match fd.field_type {
             FieldType::Integer  => "INTEGER",
             FieldType::Float    => "REAL",
@@ -372,14 +423,14 @@ fn write_layer(db: &mut Db, layer: &Layer) -> Result<()> {
             FieldType::Blob     => "BLOB",
             _                   => "TEXT",
         };
-        col_defs.push_str(&format!(",\n  {} {}", fd.name, sql_type));
+        col_defs.push_str(&format!(",\n  {} {}", quote_identifier(column), sql_type));
     }
-    let create_sql = format!("CREATE TABLE {table} (\n{col_defs}\n)");
+    let create_sql = format!("CREATE TABLE {} (\n{col_defs}\n)", quote_identifier(table));
     db.create_table(&create_sql)?;
 
     // Register in gpkg_geometry_columns
     db.insert("gpkg_geometry_columns", vec![
-        SqlVal::Text(table.clone()),
+        SqlVal::Text(table.to_owned()),
         SqlVal::Text(geom_col.into()),
         SqlVal::Text(gt_name),
         SqlVal::Int(srs_id),
@@ -398,9 +449,9 @@ fn write_layer(db: &mut Db, layer: &Layer) -> Result<()> {
     }
 
     db.insert("gpkg_contents", vec![
-        SqlVal::Text(table.clone()),
+        SqlVal::Text(table.to_owned()),
         SqlVal::Text("features".into()),
-        SqlVal::Text(table.clone()),
+        SqlVal::Text(table.to_owned()),
         SqlVal::Text(String::new()),
         SqlVal::Text("2024-01-01T00:00:00Z".into()),
         bb_vals[0].clone(), bb_vals[1].clone(), bb_vals[2].clone(), bb_vals[3].clone(),
@@ -595,6 +646,99 @@ mod tests {
         write_layers(&[&point_layer(), &polygon_layer()], &path).unwrap();
         let l = read_layer(&path, "regions").unwrap();
         assert_eq!(l.len(), 1);
+    }
+
+    /// A one-point layer whose fields hold their own position as the value.
+    fn layer_with_fields(layer_name: &str, field_names: &[&str]) -> Layer {
+        let mut l = Layer::new(layer_name).with_geom_type(GeometryType::Point).with_epsg(4326);
+        for name in field_names {
+            l.add_field(FieldDef::new(*name, FieldType::Integer));
+        }
+        l.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::point(1.0, 2.0)),
+            attributes: (0..field_names.len()).map(|i| FieldValue::Integer(i as i64)).collect(),
+        });
+        l
+    }
+
+    fn assert_fields(l: &Layer, expected: &[&str]) {
+        let names: Vec<&str> = l.schema.fields().iter().map(|fd| fd.name.as_str()).collect();
+        assert_eq!(names, expected);
+        let values: Vec<Option<i64>> = l[0].attributes.iter().map(|v| v.as_i64()).collect();
+        assert_eq!(values, (0..expected.len()).map(|i| Some(i as i64)).collect::<Vec<_>>());
+        assert!(matches!(l[0].geometry, Some(Geometry::Point(_))));
+    }
+
+    #[test]
+    fn names_are_written_as_quoted_identifiers() {
+        let dir   = tempfile::tempdir().unwrap();
+        let path  = dir.path().join("names.gpkg");
+        let table = r#"Land (cover), "2024""#;
+        let names = ["order", "primary", "Land Use", "x, y", r#"5" pipe"#, "area (m2)", "[a]", "", "a,\n  b", "last"];
+        write(&layer_with_fields(table, &names), &path).unwrap();
+
+        // SQLite refuses the whole file when a reserved word is not quoted.
+        let bytes = std::fs::read(&path).unwrap();
+        let text  = String::from_utf8_lossy(&bytes);
+        assert!(text.contains(r#"CREATE TABLE "Land (cover), ""2024""" ("#));
+        assert!(text.contains(r#""order" INTEGER"#));
+        assert!(text.contains(r#""5"" pipe" INTEGER"#));
+
+        assert_eq!(list_layers(&path).unwrap(), [table]);
+        assert_fields(&read(&path).unwrap(), &names);
+    }
+
+    #[test]
+    fn clashing_field_names_are_made_unique() {
+        let dir   = tempfile::tempdir().unwrap();
+        let path  = dir.path().join("fields.gpkg");
+        write(&layer_with_fields("t", &["name", "Name", "NAME", "name_2", "Geom"]), &path).unwrap();
+        assert_fields(&read(&path).unwrap(), &["name", "Name_3", "NAME_4", "name_2", "Geom_2"]);
+    }
+
+    #[test]
+    fn clashing_layer_names_are_made_unique() {
+        let dir  = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layers.gpkg");
+        let a = layer_with_fields("roads", &["a"]);
+        let b = layer_with_fields("Roads", &["b"]);
+        let c = layer_with_fields("gpkg_contents", &["c"]);
+        write_layers(&[&a, &b, &c], &path).unwrap();
+        assert_eq!(list_layers(&path).unwrap(), ["roads", "Roads_2", "_gpkg_contents"]);
+        assert_fields(&read_layer(&path, "Roads_2").unwrap(), &["b"]);
+        assert_fields(&read_layer(&path, "_gpkg_contents").unwrap(), &["c"]);
+    }
+
+    #[test]
+    fn reserved_layer_name_prefixes_get_an_underscore() {
+        let dir  = tempfile::tempdir().unwrap();
+        let path = dir.path().join("internal.gpkg");
+        let a = layer_with_fields("SQLite_master", &["a"]);
+        let b = layer_with_fields("sqlite_stat1", &["b"]);
+        let c = layer_with_fields("_sqlite_stat1", &["c"]);
+        let d = layer_with_fields("sqlite", &["d"]);
+        let e = layer_with_fields("GPKG_extensions", &["e"]);
+        let f = layer_with_fields("gpkgext_relations", &["f"]);
+        write_layers(&[&a, &b, &c, &d, &e, &f], &path).unwrap();
+        assert_eq!(list_layers(&path).unwrap(), [
+            "_SQLite_master", "_sqlite_stat1", "_sqlite_stat1_2", "sqlite", "_GPKG_extensions", "_gpkgext_relations",
+        ]);
+        assert_fields(&read_layer(&path, "_SQLite_master").unwrap(), &["a"]);
+        assert_fields(&read_layer(&path, "_sqlite_stat1_2").unwrap(), &["c"]);
+    }
+
+    #[test]
+    fn a_nul_in_a_name_is_an_error_and_keeps_the_old_file() {
+        let dir  = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nul.gpkg");
+        let good = layer_with_fields("good", &["a"]);
+        write(&good, &path).unwrap();
+        for bad in [layer_with_fields("my\0 layer", &["a"]), layer_with_fields("t", &["a", "b\0"])] {
+            assert!(matches!(write(&bad, &path), Err(GeoError::GpkgSchema(_))));
+            assert!(matches!(write_layers(&[&good, &bad], &path), Err(GeoError::GpkgSchema(_))));
+        }
+        assert_eq!(list_layers(&path).unwrap(), ["good"]);
     }
 
     #[test]

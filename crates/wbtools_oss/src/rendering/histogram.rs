@@ -1,3 +1,5 @@
+use super::js_string;
+
 pub struct Histogram {
     pub parent_id: String,
     pub width: f64,
@@ -18,24 +20,24 @@ impl Histogram {
     <script>
       var data = {};
       var cumulative = {};
-      var xAxisLabel = \"{}\";
+      var xAxisLabel = {};
       var width = {};
       var height = {};
       var minBinVal = {};
       var binWidth = {};
-      var parentId = \"{}\";
+      var parentId = {};
       var isCumulative = false;
       var totalValue = -1;
       var pdf = false;
       var isPdf = false;"#,
             data,
             self.cumulative,
-            self.x_axis_label,
+            js_string(&self.x_axis_label),
             self.width,
             self.height,
             self.min_bin_val,
             self.bin_width,
-            self.parent_id
+            js_string(&self.parent_id)
         ));
 
         s.push_str(&r#"
@@ -101,9 +103,9 @@ impl Histogram {
         }
 
         // create the svg element
-        var svgns = \"http://www.w3.org/2000/svg\";
+        var svgns = "http://www.w3.org/2000/svg";
         if (svg == null) {
-          svg = document.createElementNS(svgns, \"svg\");
+          svg = document.createElementNS(svgns, "svg");
         } else {
           while (svg.lastChild) {
               svg.removeChild(svg.lastChild);
@@ -116,11 +118,11 @@ impl Histogram {
           div.appendChild(svg);
         } else {
           // add it to the body of the document
-          document.querySelector(\"body\").appendChild(svg);
+          document.querySelector("body").appendChild(svg);
         }
 
         // style
-        var style = document.createElement(\"style\");
+        var style = document.createElement("style");
         style.innerHTML = `
         text {
           font-family: Helvetica, Arial, sans-serif;
@@ -173,20 +175,20 @@ impl Histogram {
         svg.appendChild(style);
 
         // background
-        var background = document.createElementNS(svgns, \"rect\");
+        var background = document.createElementNS(svgns, "rect");
         background.setAttribute('width', width);
         background.setAttribute('height', height);
         background.style.fill = chartBackgroundColor;
         svg.appendChild(background);
 
         // translate the origin point
-        var g = document.createElementNS(svgns, \"g\");
+        var g = document.createElementNS(svgns, "g");
         g.setAttribute('id', 'transform');
         g.setAttribute('transform', `translate(${originX},${originY})`);
         svg.appendChild(g);
 
         // white plot background
-        var plotBackground = document.createElementNS(svgns, \"rect\");
+        var plotBackground = document.createElementNS(svgns, "rect");
         plotBackground.setAttribute('id', 'plotBackground');
         plotBackground.setAttribute('x', 0.0);
         plotBackground.setAttribute('y', -plotHeight);
@@ -230,7 +232,7 @@ impl Histogram {
             // grid line
             if (yAxisNumTicks <= 6 || a % 2 == 0) {
               if (a > 0 && a < yAxisNumTicks) {
-                var line = document.createElementNS(svgns, \"line\");
+                var line = document.createElementNS(svgns, "line");
                 line.setAttribute('x1', 0);
                 line.setAttribute('y1', -(a * yAxisTickSpacing) / maxVal * plotHeight);
                 line.setAttribute('x2', plotWidth);
@@ -241,7 +243,7 @@ impl Histogram {
             }
 
             // tick mark
-            var line = document.createElementNS(svgns, \"line\");
+            var line = document.createElementNS(svgns, "line");
             line.setAttribute('x1', 0);
             line.setAttribute('y1', -(a * yAxisTickSpacing) / maxVal * plotHeight);
             if (yAxisNumTicks <= 6 || a % 2 == 0) {
@@ -255,8 +257,8 @@ impl Histogram {
 
             // tick label
             if (yAxisNumTicks <= 6 || a % 2 == 0) {
-                // s += `<text transform=\"translate(${-tickLen - 5}, ${-(a * yAxisTickSpacing) / maxVal * plotHeight}), rotate(270)\" x=\"0\" y=\"0\" text-anchor=\"middle\" dominant-baseline=\"no-change\" class=\"yTickLabel\">${(a * yAxisTickSpacing).toFixed(ySigDigits)}</text>`;
-                var label = document.createElementNS(svgns, \"text\");
+                // s += `<text transform="translate(${-tickLen - 5}, ${-(a * yAxisTickSpacing) / maxVal * plotHeight}), rotate(270)" x="0" y="0" text-anchor="middle" dominant-baseline="no-change" class="yTickLabel">${(a * yAxisTickSpacing).toFixed(ySigDigits)}</text>`;
+                var label = document.createElementNS(svgns, "text");
                 label.setAttribute('transform', `translate(${-tickLen - 5},${-(a * yAxisTickSpacing) / maxVal * plotHeight}), rotate(270)`);
                 label.setAttribute('x', 0);
                 label.setAttribute('y', 0);
@@ -286,12 +288,13 @@ impl Histogram {
         xMin = Math.floor(xMin / xAxisTickSpacing) * xAxisTickSpacing;
         xAxisNumTicks = Math.ceil((xMax - xMin) / xAxisTickSpacing);
         xRange = xAxisTickSpacing * xAxisNumTicks;
-        sigDig = Math.round(0.1 / xAxisTickSpacing);
+        // decimals needed to tell neighbouring ticks apart; toFixed throws above 100
+        var sigDig = Math.max(0, Math.ceil(-Math.log10(xAxisTickSpacing) - 1e-9));
         for (a = 0; a < xAxisNumTicks+1; a++) {
             // grid line
             if (xAxisNumTicks <= 10 || a % 2 == 0) {
               if (a > 0 && a < xAxisNumTicks) {
-                var line = document.createElementNS(svgns, \"line\");
+                var line = document.createElementNS(svgns, "line");
                 line.setAttribute('x1', (a * xAxisTickSpacing) / xRange * plotWidth);
                 line.setAttribute('y1', 0);
                 line.setAttribute('x2', (a * xAxisTickSpacing) / xRange * plotWidth);
@@ -301,7 +304,7 @@ impl Histogram {
               }
             }
             // tick mark
-            var line = document.createElementNS(svgns, \"line\");
+            var line = document.createElementNS(svgns, "line");
             line.setAttribute('x1', (a * xAxisTickSpacing) / xRange * plotWidth);
             line.setAttribute('y1', 0);
             line.setAttribute('x2', (a * xAxisTickSpacing) / xRange * plotWidth);
@@ -316,8 +319,8 @@ impl Histogram {
             // labels
             if (xAxisNumTicks <= 10 || a % 2 == 0) {
                 // tick label
-                //s += `<text x=\"${(a * xAxisTickSpacing) / xRange * plotWidth}\" y=\"${tickLen + 5}\" text-anchor=\"middle\" dominant-baseline=\"hanging\" class=\"xTickLabel\">${(xMin + a * xAxisTickSpacing).toFixed(sigDig)}</text>`;
-                var label = document.createElementNS(svgns, \"text\");
+                //s += `<text x="${(a * xAxisTickSpacing) / xRange * plotWidth}" y="${tickLen + 5}" text-anchor="middle" dominant-baseline="hanging" class="xTickLabel">${(xMin + a * xAxisTickSpacing).toFixed(sigDig)}</text>`;
+                var label = document.createElementNS(svgns, "text");
                 label.setAttribute('x', (a * xAxisTickSpacing) / xRange * plotWidth);
                 label.setAttribute('y', tickLen + 5);
                 label.setAttribute('text-anchor', 'middle');
@@ -329,35 +332,35 @@ impl Histogram {
         }
 
         // axis labels
-        var xAxislabel = document.createElementNS(svgns, \"text\");
+        var xAxislabel = document.createElementNS(svgns, "text");
         xAxislabel.setAttribute('x', plotWidth / 2.0);
         xAxislabel.setAttribute('y', tickLen + 25.0);
         xAxislabel.setAttribute('text-anchor', 'middle');
         xAxislabel.setAttribute('dominant-baseline', 'hanging');
         xAxislabel.setAttribute('class', 'axisLabel');
-        xAxislabel.innerHTML = xAxisLabel;
+        xAxislabel.textContent = xAxisLabel;
         g.appendChild(xAxislabel);
 
-        var yAxislabel = document.createElementNS(svgns, \"text\");
+        var yAxislabel = document.createElementNS(svgns, "text");
         yAxislabel.setAttribute('transform', `translate(${-tickLen - 28.0},${-plotHeight / 2.0}), rotate(270)`);
         yAxislabel.setAttribute('x', 0);
         yAxislabel.setAttribute('y', 0);
         yAxislabel.setAttribute('text-anchor', 'middle');
         yAxislabel.setAttribute('class', 'axisLabel');
         if (!cumulative && !pdf) {
-          yAxislabel.innerHTML = \"Frequency (f)\";
+          yAxislabel.innerHTML = "Frequency (f)";
         } else if (!pdf) {
-          yAxislabel.innerHTML = \"Cumulative Probability (p)\";
+          yAxislabel.innerHTML = "Cumulative Probability (p)";
         } else {
-          yAxislabel.innerHTML = \"Probability Density (p)\";
+          yAxislabel.innerHTML = "Probability Density (p)";
         }
         g.appendChild(yAxislabel);
 
         // text to show bar values when hover over
-        var showValue = document.createElementNS(svgns, \"text\");
+        var showValue = document.createElementNS(svgns, "text");
 
         // draw the bins
-        var g2 = document.createElementNS(svgns, \"g\");
+        var g2 = document.createElementNS(svgns, "g");
         g2.setAttribute('id', 'bins');
         g.appendChild(g2);
 
@@ -367,7 +370,7 @@ impl Histogram {
           let val = data[a];
           var barHeight = (1 - (maxVal - val) / maxVal) * plotHeight;
 
-          var r = document.createElementNS(svgns, \"rect\");
+          var r = document.createElementNS(svgns, "rect");
           r.setAttribute('x', stX);
           r.setAttribute('y', -barHeight);
           r.setAttribute('width', barWidth);
@@ -376,16 +379,16 @@ impl Histogram {
           r.setAttribute('ry', 1.5);
           r.setAttribute('class', 'bin');
           r.addEventListener('mouseover', function() {
-            var valLabel = \"p\";
+            var valLabel = "p";
             var sigDig = ySigDigits+2;
             if (!cumulative && !pdf) {
-              valLabel = \"f\";
+              valLabel = "f";
               sigDig = 0;
             }
             showValue.innerHTML = `x: ${(minBinVal+a*binWidth).toFixed(3)}, ${valLabel}: ${val.toFixed(sigDig)}`;
           }, false);
           r.addEventListener('mouseout', function() {
-            showValue.innerHTML = \"\";
+            showValue.innerHTML = "";
           }, false);
           g2.appendChild(r);
         }
@@ -406,12 +409,12 @@ impl Histogram {
         g.appendChild(showValue);
 
         // plot border
-        var plotBorder = document.createElementNS(svgns, \"rect\");
+        var plotBorder = document.createElementNS(svgns, "rect");
         plotBorder.setAttribute('x', 0);
         plotBorder.setAttribute('y', -plotHeight);
         plotBorder.setAttribute('width', plotWidth);
         plotBorder.setAttribute('height', plotHeight);
-        plotBorder.style.fill = \"none\";
+        plotBorder.style.fill = "none";
         plotBorder.style.stroke = axisColor;
         plotBorder.style.strokeWidth = 0.8;
         g.appendChild(plotBorder);
@@ -424,10 +427,10 @@ impl Histogram {
           var content = `<svg xmlns='${svgns}' width='${width}' height='${height}'>\n${svg.innerHTML}\n</svg>`;
 
           // Create an auxiliary hidden input
-          var aux = document.createElement(\"input\");
+          var aux = document.createElement("input");
 
           // Get the text from the element passed into the input
-          aux.setAttribute(\"value\", content);
+          aux.setAttribute("value", content);
 
           // Append the aux input to the body
           document.body.appendChild(aux);
@@ -436,16 +439,16 @@ impl Histogram {
           aux.select();
 
           // Execute the copy command
-          document.execCommand(\"copy\");
+          document.execCommand("copy");
 
           // Remove the input from the body
           document.body.removeChild(aux);
 
           // Give a notification
-          alert(\"The histogram's SVG content has been copied to the clipboard.\");
+          alert("The histogram's SVG content has been copied to the clipboard.");
         };
 
-        var copyRect = document.createElementNS(svgns, \"rect\");
+        var copyRect = document.createElementNS(svgns, "rect");
         copyRect.setAttribute('id', 'convertHistoMode');
         copyRect.setAttribute('x', plotLeftMargin+plotWidth+10);
         copyRect.setAttribute('y', plotTopMargin);
@@ -455,7 +458,7 @@ impl Histogram {
         copyRect.setAttribute('height', buttonHeight);
         copyRect.setAttribute('class', 'button');
         copyRect.style.fill = btnColor;
-        copyRect.style.stroke = \"none\";
+        copyRect.style.stroke = "none";
         copyRect.addEventListener('mouseover', function() {
           copyRect.style.fill = btnHoverColor;
         }, false);
@@ -473,13 +476,13 @@ impl Histogram {
         }, false);
         svg.appendChild(copyRect);
 
-        var copyLabel = document.createElementNS(svgns, \"text\");
+        var copyLabel = document.createElementNS(svgns, "text");
         copyLabel.setAttribute('x', plotLeftMargin+plotWidth+10 + buttonWidth / 2.0);
         copyLabel.setAttribute('y', plotTopMargin + buttonHeight / 2.0);
         copyLabel.setAttribute('text-anchor', 'middle');
         copyLabel.setAttribute('class', 'buttonLabel');
         copyLabel.setAttribute('dominant-baseline', 'middle');
-        copyLabel.innerHTML = \"Copy\";
+        copyLabel.innerHTML = "Copy";
         copyLabel.addEventListener('mouseover', function() {
           copyRect.style.fill = btnHoverColor;
         }, false);
@@ -503,21 +506,21 @@ impl Histogram {
             // is histo change to pdf
             cumulative = false;
             pdf = true
-            cdfLabel.innerHTML = \"CDF\";
+            cdfLabel.innerHTML = "CDF";
           } else if (!cumulative && pdf) {
             // is pdf change to cdf
             cumulative = true;
             pdf = false;
-            cdfLabel.innerHTML = \"Histo\";
+            cdfLabel.innerHTML = "Histo";
           } else {
             // is cdf change to descrete histo
             cumulative = false;
             pdf = false;
-            cdfLabel.innerHTML = \"PDF\";
+            cdfLabel.innerHTML = "PDF";
           }
           update(svg);
         };
-        var convertHistoMode = document.createElementNS(svgns, \"rect\");
+        var convertHistoMode = document.createElementNS(svgns, "rect");
         convertHistoMode.setAttribute('id', 'convertHistoMode');
         convertHistoMode.setAttribute('x', plotLeftMargin+plotWidth+10);
         convertHistoMode.setAttribute('y', plotTopMargin+buttonHeight+5);
@@ -527,20 +530,20 @@ impl Histogram {
         convertHistoMode.setAttribute('height', buttonHeight);
         convertHistoMode.setAttribute('class', 'button');
         convertHistoMode.style.fill = btnColor;
-        convertHistoMode.style.stroke = \"none\";
+        convertHistoMode.style.stroke = "none";
         convertHistoMode.addEventListener('mouseover', function() {
           convertHistoMode.style.fill = btnHoverColor;
           if (!cumulative && !pdf) {
-            showValue.innerHTML = \"Convert to probability distribution\";
+            showValue.innerHTML = "Convert to probability distribution";
           } else if (pdf) {
-            showValue.innerHTML = \"Convert to cumulative distribution\";
+            showValue.innerHTML = "Convert to cumulative distribution";
           } else {
-            showValue.innerHTML = \"Convert to histogram\";
+            showValue.innerHTML = "Convert to histogram";
           }
         }, false);
         convertHistoMode.addEventListener('mouseout', function() {
           convertHistoMode.style.fill = btnColor;
-          showValue.innerHTML = \"\";
+          showValue.innerHTML = "";
         }, false);
         convertHistoMode.addEventListener('mousedown', function() {
           convertHistoMode.style.fill = binColor;
@@ -553,27 +556,27 @@ impl Histogram {
         }, false);
         svg.appendChild(convertHistoMode);
 
-        var cdfLabel = document.createElementNS(svgns, \"text\");
+        var cdfLabel = document.createElementNS(svgns, "text");
         cdfLabel.setAttribute('x', plotLeftMargin+plotWidth+10 + buttonWidth / 2.0);
         cdfLabel.setAttribute('y', plotTopMargin+buttonHeight+5 + buttonHeight / 2.0);
         cdfLabel.setAttribute('text-anchor', 'middle');
         cdfLabel.setAttribute('class', 'buttonLabel');
         cdfLabel.setAttribute('dominant-baseline', 'middle');
         if (cumulative) {
-          cdfLabel.innerHTML = \"Histo\";
+          cdfLabel.innerHTML = "Histo";
         } else if (pdf) {
-          cdfLabel.innerHTML = \"CDF\";
+          cdfLabel.innerHTML = "CDF";
         } else {
-          cdfLabel.innerHTML = \"PDF\";
+          cdfLabel.innerHTML = "PDF";
         }
         cdfLabel.addEventListener('mouseover', function() {
           convertHistoMode.style.fill = btnHoverColor;
           if (!cumulative && !pdf) {
-            showValue.innerHTML = \"Convert to probability distribution\";
+            showValue.innerHTML = "Convert to probability distribution";
           } else if (pdf) {
-            showValue.innerHTML = \"Convert to cumulative distribution\";
+            showValue.innerHTML = "Convert to cumulative distribution";
           } else {
-            showValue.innerHTML = \"Convert to histogram\";
+            showValue.innerHTML = "Convert to histogram";
           }
         }, false);
         cdfLabel.addEventListener('mouseout', function() {

@@ -816,7 +816,9 @@ mod deflate {
 
     pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
         let mut decoder = ZlibDecoder::new(input);
-        let mut output = Vec::with_capacity(expected_len);
+        // `expected_len` comes from the file header, so bound the reservation by
+        // Deflate's maximum expansion (1032:1) of the bytes actually present.
+        let mut output = Vec::with_capacity(expected_len.min(input.len().saturating_mul(1032)));
         decoder.read_to_end(&mut output).map_err(|e| GeoTiffError::CompressionError {
             codec: "Deflate",
             message: e.to_string(),
@@ -885,7 +887,9 @@ pub mod packbits {
 
     /// Decompress PackBits-encoded bytes, using `expected_len` as output-size bound.
     pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-        let mut output = Vec::with_capacity(expected_len);
+        // `expected_len` comes from the file header, so bound the reservation by
+        // PackBits' maximum expansion (two bytes become 128).
+        let mut output = Vec::with_capacity(expected_len.min(input.len().saturating_mul(64)));
         let mut i = 0;
 
         while i < input.len() && output.len() < expected_len {

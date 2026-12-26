@@ -865,6 +865,7 @@ impl GeoTiff {
                     message: format!("cannot allocate {expected_total} bytes for decoded raster: {e}"),
                 })?;
 
+                let fill = self.fill_sample();
                 for (i, (start, end)) in strip_ranges.into_iter().enumerate() {
                     let row_start = i.saturating_mul(rps);
                     let compressed = &self.data[start..end];
@@ -873,31 +874,14 @@ impl GeoTiff {
                         location: format!("strip {}", i),
                         message: "strip byte size overflow".into(),
                     })?;
-                    let mut decompressed =
-                        compression::decompress_with_jpeg_tables(
-                            self.info.compression,
-                            self.info.jpeg_tables.as_deref(),
-                            compressed,
-                            expected_strip,
-                        )?;
-                    self.check_block_len(&mut decompressed, expected_strip, "strip", i)?;
-                    if decompressed.len() < expected_strip {
-                        // Every later strip would land in the wrong rows.
-                        return Err(GeoTiffError::CorruptData {
-                            location: format!("strip {i}"),
-                            message: format!("decoded to {} bytes, expected {expected_strip}", decompressed.len()),
-                        });
+                    if start == end {
+                        fill_samples(&mut out, &fill, expected_strip / bps);
+                        continue;
                     }
-                    compression::undo_predictor(
-                        &mut decompressed,
-                        self.info.predictor,
-                        w,
-                        strip_rows,
-                        spp,
-                        bps,
-                        self.byte_order,
-                    )?;
-                    out.extend_from_slice(&decompressed[..decompressed.len().min(expected_strip)]);
+                    let block = self.decode_block(compressed, w, strip_rows, spp, expected_strip, || {
+                        format!("strip {}", first_strip + i)
+                    })?;
+                    out.extend_from_slice(&block[..expected_strip]);
                 }
                 Ok(out)
             }
@@ -970,30 +954,20 @@ impl GeoTiff {
                     location: "image".into(),
                     message: format!("cannot allocate {expected_total} bytes for decoded raster: {e}"),
                 })?;
-                out.resize(expected_total, 0u8);
+                // Tiles a sparse file never wrote keep this fill.
+                fill_samples(&mut out, &self.fill_sample(), expected_total / bps);
 
                 for ty in 0..tiles_y {
                     for tx in 0..tiles_x {
                         let idx = ty * tiles_x + tx;
                         let (off, end) = tile_ranges[idx];
                         let compressed = &self.data[off..end];
-                        let mut decompressed =
-                            compression::decompress_with_jpeg_tables(
-                                self.info.compression,
-                                self.info.jpeg_tables.as_deref(),
-                                compressed,
-                                tile_bytes_raw,
-                            )?;
-                        self.check_block_len(&mut decompressed, tile_bytes_raw, "tile", idx)?;
-                        compression::undo_predictor(
-                            &mut decompressed,
-                            self.info.predictor,
-                            tw,
-                            th,
-                            spp,
-                            bps,
-                            self.byte_order,
-                        )?;
+                        if off == end {
+                            continue;
+                        }
+                        let block = self.decode_block(compressed, tw, th, spp, tile_bytes_raw, || {
+                            format!("tile {}", first_tile + idx)
+                        })?;
 
                         // Copy tile into the output buffer, clipping at image edges
                         let img_x0 = tx * tw;
@@ -1005,10 +979,7 @@ impl GeoTiff {
                             let src_off = row * tw * spp * bps;
                             let dst_off = ((img_y0 + row) * w + img_x0) * spp * bps;
                             let len = copy_w * spp * bps;
-                            if src_off + len <= decompressed.len() {
-                                out[dst_off..dst_off + len]
-                                    .copy_from_slice(&decompressed[src_off..src_off + len]);
-                            }
+                            out[dst_off..dst_off + len].copy_from_slice(&block[src_off..src_off + len]);
                         }
                     }
                 }
@@ -1017,25 +988,56 @@ impl GeoTiff {
         }
     }
 
-    /// Check that an uncompressed strip or tile holds all its bytes. An empty
-    /// block is one that a sparse file never wrote, and it reads as zeros.
-    fn check_block_len(&self, block: &mut Vec<u8>, expected: usize, kind: &str, index: usize) -> Result<()> {
-        if self.info.compression != Compression::None || block.len() >= expected {
-            return Ok(());
-        }
-        if !block.is_empty() {
+    /// Decompress one strip or tile and undo its predictor. A block that decodes
+    /// to fewer than `expected` bytes is an error, because its missing rows would
+    /// otherwise read as real zeros.
+    fn decode_block(
+        &self,
+        stored: &[u8],
+        cols: usize,
+        rows: usize,
+        spp: usize,
+        expected: usize,
+        location: impl Fn() -> String,
+    ) -> Result<Vec<u8>> {
+        let mut block = compression::decompress_with_jpeg_tables(
+            self.info.compression,
+            self.info.jpeg_tables.as_deref(),
+            stored,
+            expected,
+        )?;
+        if block.len() < expected {
             return Err(GeoTiffError::CorruptData {
-                location: format!("{kind} {index}"),
-                message: format!("holds {} bytes, expected {expected}", block.len()),
+                location: location(),
+                message: format!("decoded to {} bytes, expected {expected}", block.len()),
             });
         }
-        block.resize(expected, 0u8);
-        Ok(())
+        compression::undo_predictor(
+            &mut block,
+            self.info.predictor,
+            cols,
+            rows,
+            spp,
+            self.info.bytes_per_sample(),
+            self.byte_order,
+        )?;
+        Ok(block)
+    }
+
+    /// The stored bytes of one sample of a strip or tile that a sparse file never
+    /// wrote (byte count 0): the NoData value, as GDAL reads it, or zero when
+    /// there is none or the sample type cannot hold it.
+    fn fill_sample(&self) -> Vec<u8> {
+        let bps = self.info.bytes_per_sample();
+        self.info
+            .no_data
+            .and_then(|v| f64_to_sample(v, self.info.sample_format, bps, self.byte_order))
+            .unwrap_or_else(|| vec![0u8; bps])
     }
 
     /// Extract a single band from an interleaved byte buffer.
     fn extract_band_bytes(&self, all_bytes: &[u8], band: usize) -> Result<Vec<u8>> {
-        let npix = (self.info.width * self.info.height) as usize;
+        let npix = self.info.width as usize * self.info.height as usize;
         let bps = self.info.bytes_per_sample();
         let spp = self.info.samples_per_pixel as usize;
         let mut out = Vec::with_capacity(npix * bps);
@@ -1354,6 +1356,33 @@ fn sample_to_f64(bytes: &[u8], fmt: SampleFormat, bo: ByteOrder) -> Option<f64> 
         (SampleFormat::IeeeFloat, 8) => bo.read_f64(bytes.try_into().ok()?),
         _ => return None,
     })
+}
+
+/// Encode `v` as one stored sample, or `None` when an integer type cannot hold it.
+fn f64_to_sample(v: f64, fmt: SampleFormat, bps: usize, bo: ByteOrder) -> Option<Vec<u8>> {
+    let bytes = match (fmt, bps) {
+        (SampleFormat::Uint, 1) => vec![v as u8],
+        (SampleFormat::Uint, 2) => bo.u16_bytes(v as u16).to_vec(),
+        (SampleFormat::Uint, 4) => bo.u32_bytes(v as u32).to_vec(),
+        (SampleFormat::Uint, 8) => bo.u64_bytes(v as u64).to_vec(),
+        (SampleFormat::Int, 1) => vec![v as i8 as u8],
+        (SampleFormat::Int, 2) => bo.u16_bytes(v as i16 as u16).to_vec(),
+        (SampleFormat::Int, 4) => bo.u32_bytes(v as i32 as u32).to_vec(),
+        (SampleFormat::Int, 8) => bo.u64_bytes(v as i64 as u64).to_vec(),
+        (SampleFormat::IeeeFloat, 4) => return Some(bo.f32_bytes(v as f32).to_vec()),
+        (SampleFormat::IeeeFloat, 8) => return Some(bo.f64_bytes(v).to_vec()),
+        _ => return None,
+    };
+    (sample_to_f64(&bytes, fmt, bo) == Some(v)).then_some(bytes)
+}
+
+/// Append `count` copies of `sample` to `out`, whose capacity the caller reserved.
+fn fill_samples(out: &mut Vec<u8>, sample: &[u8], count: usize) {
+    if sample.iter().all(|&b| b == 0) {
+        out.resize(out.len() + count * sample.len(), 0u8);
+    } else {
+        out.extend(sample.iter().copied().cycle().take(count * sample.len()));
+    }
 }
 
 #[cfg(test)]
@@ -2180,6 +2209,107 @@ mod tests {
             assert_eq!(band.len(), 256);
             assert_eq!((band[0], band[255]), (0, if tiled { 0 } else { 2 }));
         }
+    }
+
+    /// A copy of `tiff` with the first value of a tag's IFD entry overwritten.
+    fn with_tag_value(tiff: &[u8], code: u16, value: u32) -> Vec<u8> {
+        let mut out = tiff.to_vec();
+        let ifd = u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes([out[ifd], out[ifd + 1]]) as usize;
+        let entry = (0..n)
+            .map(|i| ifd + 2 + i * 12)
+            .find(|&e| u16::from_le_bytes([out[e], out[e + 1]]) == code)
+            .unwrap();
+        out[entry + 8..entry + 12].copy_from_slice(&value.to_le_bytes());
+        out
+    }
+
+    /// Re-store every block of an uncompressed test file with `codec`, dropping
+    /// `cut` bytes from the end of each block before compressing it.
+    fn recompress(tiff: &[u8], codec: Compression, code: (u16, u16), cut: usize) -> Vec<u8> {
+        let mut out = with_tag_value(tiff, tag::Compression, codec.tag_value() as u32);
+        let ifd = u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes([out[ifd], out[ifd + 1]]) as usize;
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let array = |b: &[u8], code: u16| {
+            let e = (0..n)
+                .map(|i| ifd + 2 + i * 12)
+                .find(|&e| u16::from_le_bytes([b[e], b[e + 1]]) == code)
+                .unwrap();
+            (u32_at(b, e + 8), u32_at(b, e + 4))
+        };
+        let ((offsets, blocks), (counts, _)) = (array(&out, code.0), array(&out, code.1));
+        for i in 0..blocks {
+            let (at, len) = (u32_at(&out, offsets + i * 4), u32_at(&out, counts + i * 4));
+            let packed = compression::compress(codec, &out[at..at + len - cut]).unwrap();
+            let new_at = out.len() as u32;
+            out[offsets + i * 4..offsets + i * 4 + 4].copy_from_slice(&new_at.to_le_bytes());
+            out[counts + i * 4..counts + i * 4 + 4].copy_from_slice(&(packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&packed);
+        }
+        out
+    }
+
+    #[test]
+    fn compressed_blocks_that_decode_short_are_an_error_and_empty_ones_are_filled() {
+        let bands: Vec<Vec<i16>> = (1..4i16).map(|b| vec![b; 16 * 16]).collect();
+        for codec in [Compression::Deflate, Compression::Lzw, Compression::PackBits] {
+            for (tiled, codes) in [
+                (false, (tag::StripOffsets, tag::StripByteCounts)),
+                (true, (tag::TileOffsets, tag::TileByteCounts)),
+            ] {
+                for predictor in [1, 2] {
+                    let label = format!("{codec:?}, tiled={tiled}, predictor={predictor}");
+                    let plain = make_planar_tiff(16, 16, (16, 16), tiled, predictor, &bands);
+
+                    let mut good = recompress(&plain, codec, codes, 0);
+                    let reader = GeoTiff::from_bytes(&good).unwrap();
+                    assert_eq!(reader.read_band_i16(1).unwrap(), bands[1], "{label}");
+
+                    set_block_byte_count(&mut good, codes.1, 1, 0);
+                    let reader = GeoTiff::from_bytes(&good).unwrap();
+                    assert_eq!(reader.read_band_i16(1).unwrap(), vec![0; 256], "{label}");
+                    assert_eq!(reader.read_band_i16(2).unwrap(), bands[2], "{label}");
+
+                    // Whole rows missing, part of a row missing, and nearly all of it.
+                    for cut in [32, 7, 511] {
+                        let short = recompress(&plain, codec, codes, cut);
+                        let reader = GeoTiff::from_bytes(&short).unwrap();
+                        assert!(reader.read_band_i16(1).is_err(), "{label}, cut={cut}");
+                        assert!(reader.read_all_f64().is_err(), "{label}, cut={cut}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huge_tile_size_in_a_tiny_file_does_not_panic() {
+        // The image stays 16 x 16, so only the tile buffers are oversized. An
+        // empty tile needs none, and a stored one is far too short.
+        let bands = vec![vec![7i16; 16 * 16]; 3];
+        let plain = make_planar_tiff(16, 16, (16, 16), true, 1, &bands);
+        let codes = (tag::TileOffsets, tag::TileByteCounts);
+        for codec in [Compression::None, Compression::Deflate, Compression::Lzw, Compression::PackBits] {
+            let tiff = recompress(&plain, codec, codes, 0);
+            let tiff = with_tag_value(&tiff, tag::TileWidth, 0x7fff_fff0);
+            let mut tiff = with_tag_value(&tiff, tag::TileLength, 0x7fff_fff0);
+            assert!(GeoTiff::from_bytes(&tiff).unwrap().read_band_i16(0).is_err(), "{codec:?}");
+            set_block_byte_count(&mut tiff, codes.1, 0, 0);
+            assert_eq!(GeoTiff::from_bytes(&tiff).unwrap().read_band_i16(0).unwrap(), vec![0; 256], "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn fill_sample_encodes_nodata_only_when_the_type_holds_it() {
+        let (le, be) = (ByteOrder::LittleEndian, ByteOrder::BigEndian);
+        assert_eq!(f64_to_sample(-9999.0, SampleFormat::Int, 2, le), Some((-9999i16).to_le_bytes().to_vec()));
+        assert_eq!(f64_to_sample(-9999.0, SampleFormat::IeeeFloat, 4, be), Some((-9999f32).to_be_bytes().to_vec()));
+        assert_eq!(f64_to_sample(-9999.0, SampleFormat::Uint, 1, le), None);
+        assert_eq!(f64_to_sample(f64::NAN, SampleFormat::Int, 2, le), None);
+        let mut out = vec![9u8];
+        fill_samples(&mut out, &[1, 2], 2);
+        assert_eq!(out, [9, 1, 2, 1, 2]);
     }
 
     #[test]

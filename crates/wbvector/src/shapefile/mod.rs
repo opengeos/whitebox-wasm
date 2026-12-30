@@ -249,6 +249,11 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
                                     .map(|(idx, _)| idx);
                                 if let Some(idx) = owner {
                                     polys[idx].1.push(hole);
+                                } else if !polys.is_empty() {
+                                    // Fallback when a hole vertex sits on the boundary
+                                    // (or slightly outside due to rounding): attach to
+                                    // the last exterior ring rather than dropping it.
+                                    polys.last_mut().unwrap().1.push(hole);
                                 }
                             }
                         }

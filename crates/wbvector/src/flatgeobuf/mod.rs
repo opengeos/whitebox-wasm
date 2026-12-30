@@ -483,11 +483,13 @@ fn try_from_bytes_rtree_bbox(
         let Some(pos) = feature_base.checked_add(rel) else {
             return Ok(None);
         };
-        if pos + 4 > data.len() {
+        let Some(frame_start) = pos.checked_add(4) else {
+            return Ok(None);
+        };
+        if frame_start > data.len() {
             return Ok(None);
         }
-        let feat_size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        let frame_start = pos + 4;
+        let feat_size = u32::from_le_bytes(data[pos..frame_start].try_into().unwrap()) as usize;
         let Some(frame_end) = frame_start.checked_add(feat_size) else {
             return Ok(None);
         };

@@ -572,24 +572,34 @@ fn parse_wkt_top_level_authority(wkt: &str) -> Option<(String, i64)> {
             } else if b == b']' {
                 depth = depth.saturating_sub(1);
             } else if depth == 1 {
-                let tail = &wkt[i..];
-                let prefix_len = if tail.len() >= 10 && tail[..10].eq_ignore_ascii_case("AUTHORITY[") {
+                let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let prefix_len = if prev_is_ident {
+                    None
+                } else if bytes
+                    .get(i..i + 10)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"AUTHORITY["))
+                {
                     Some(10)
-                } else if tail.len() >= 3 && tail[..3].eq_ignore_ascii_case("ID[") {
+                } else if bytes
+                    .get(i..i + 3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"ID["))
+                {
                     Some(3)
                 } else {
                     None
                 };
                 if let Some(plen) = prefix_len {
-                    if let Some(close_rel) = tail[plen..].find(']') {
-                        let inner = &tail[plen..plen + close_rel];
-                        let mut parts = inner.split(',');
-                        if let (Some(org_raw), Some(code_raw)) = (parts.next(), parts.next()) {
-                            let org = org_raw.trim().trim_matches('"').trim();
-                            let code_str = code_raw.trim().trim_matches('"').trim();
-                            if !org.is_empty() {
-                                if let Ok(code) = code_str.parse::<i64>() {
-                                    last_match = Some((org.to_owned(), code));
+                    let start = i + plen;
+                    if let Some(close_rel) = bytes[start..].iter().position(|&c| c == b']') {
+                        if let Ok(inner) = std::str::from_utf8(&bytes[start..start + close_rel]) {
+                            let mut parts = inner.split(',');
+                            if let (Some(org_raw), Some(code_raw)) = (parts.next(), parts.next()) {
+                                let org = org_raw.trim().trim_matches('"').trim();
+                                let code_str = code_raw.trim().trim_matches('"').trim();
+                                if !org.is_empty() {
+                                    if let Ok(code) = code_str.parse::<i64>() {
+                                        last_match = Some((org.to_owned(), code));
+                                    }
                                 }
                             }
                         }
@@ -1040,5 +1050,12 @@ mod tests {
         );
         assert_eq!(rt.features.len(), 1);
         assert_eq!(rt.features[0].fid, 42, "explicit feature FID should round-trip");
+
+        // Non-ASCII WKT must not panic in top-level authority extraction.
+        let non_ascii_wkt = r#"PROJCS["Réseau Géodésique",GEOGCS["RGF93"],AUTHORITY["IGNF","310024001"]]"#;
+        assert_eq!(
+            parse_wkt_top_level_authority(non_ascii_wkt),
+            Some(("IGNF".to_owned(), 310024001))
+        );
     }
 }

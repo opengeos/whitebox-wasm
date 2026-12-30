@@ -180,7 +180,7 @@ pub struct LazReader<R: Read + Seek> {
 #[derive(Debug, Clone)]
 struct StandardPoint10LazyState {
     entries: Vec<LaszipChunkTableEntry>,
-    item_specs: Vec<LaszipItemSpec>,
+    item_specs: std::sync::Arc<[LaszipItemSpec]>,
     point_data_format: PointDataFormat,
     expected_extra_bytes_count: usize,
     scales: [f64; 3],
@@ -192,7 +192,7 @@ struct StandardPoint10LazyState {
 #[derive(Debug, Clone)]
 struct StandardPoint14LazyState {
     entries: Vec<LaszipChunkTableEntry>,
-    item_specs: Vec<LaszipItemSpec>,
+    item_specs: std::sync::Arc<[LaszipItemSpec]>,
     point_data_format: PointDataFormat,
     scales: [f64; 3],
     offsets: [f64; 3],
@@ -322,7 +322,7 @@ impl<R: Read + Seek> LazReader<R> {
                         if info.has_point10_item() && !info.has_point14_item() {
                             standard_point10_lazy = Some(StandardPoint10LazyState {
                                 entries: entries.clone(),
-                                item_specs: info.items.clone(),
+                                item_specs: std::sync::Arc::from(info.items.clone()),
                                 point_data_format,
                                 expected_extra_bytes_count,
                                 scales,
@@ -333,7 +333,7 @@ impl<R: Read + Seek> LazReader<R> {
                         } else if info.has_point14_item() {
                             standard_point14_lazy = Some(StandardPoint14LazyState {
                                 entries: entries.clone(),
-                                item_specs: info.items.clone(),
+                                item_specs: std::sync::Arc::from(info.items.clone()),
                                 point_data_format,
                                 scales,
                                 offsets,
@@ -624,7 +624,7 @@ impl<R: Read + Seek> PointReader for LazReader<R> {
                             state.point_data_format,
                             state.scales,
                             state.offsets,
-                            state.item_specs.clone(),
+                            std::sync::Arc::clone(&state.item_specs),
                             state.chunk_data_offset,
                         )
                     };
@@ -735,7 +735,7 @@ impl<R: Read + Seek> PointReader for LazReader<R> {
                             state.expected_extra_bytes_count,
                             state.scales,
                             state.offsets,
-                            state.item_specs.clone(),
+                            std::sync::Arc::clone(&state.item_specs),
                             state.chunk_data_offset,
                         )
                     };

@@ -162,13 +162,18 @@ pub fn morans_i(values: &[f64], weights: &SpatialWeightsGraph) -> Result<GlobalA
 
     // Moran's I and Cliff & Ord (1981) randomization variance.
     let s0: f64 = weights.neighbors.iter().flatten().map(|(_, w)| w).sum();
+    let expected_i = -1.0 / (n - 1.0);
     if s0 == 0.0 {
-        return Err("Sum of spatial weights is zero; cannot compute Moran's I".to_string());
+        return Ok(GlobalAutocorrelationResult {
+            statistic: f64::NAN,
+            expected_value: expected_i,
+            variance: 0.0,
+            z_score: f64::NAN,
+            p_value: f64::NAN,
+            n_features: values.len(),
+        });
     }
     let i_stat = (n / s0) * (numerator / denominator);
-
-    // Expected value under null hypothesis (no autocorrelation)
-    let expected_i = -1.0 / (n - 1.0);
 
     // Compute S1 = 0.5 * sum_{i,j} (w_ij + w_ji)^2 and S2 = sum_i (w_{i.} + w_{.i})^2
     let n_usize = values.len();

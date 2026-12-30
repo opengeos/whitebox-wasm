@@ -42,11 +42,17 @@ pub enum Location {
 /// - `'0'` = point-level intersection
 /// - `'1'` = line-level intersection
 /// - `'2'` = area-level intersection
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct RelateMatrix {
     cells: [[char; 3]; 3],
     dim_a: Option<u8>,
     dim_b: Option<u8>,
+}
+
+impl PartialEq for RelateMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        self.cells == other.cells
+    }
 }
 
 impl RelateMatrix {
@@ -889,18 +895,21 @@ fn relate_poly_poly(pa: &Polygon, pb: &Polygon, eps: f64) -> RelateMatrix {
 
 // ── Main dispatcher ───────────────────────────────────────────────────────────
 
-fn geom_dim(g: &Geometry) -> u8 {
+fn geom_dim(g: &Geometry) -> Option<u8> {
     match g {
-        Geometry::Point(_) | Geometry::MultiPoint(_) => 0,
-        Geometry::LineString(_) | Geometry::MultiLineString(_) => 1,
-        Geometry::Polygon(_) | Geometry::MultiPolygon(_) => 2,
-        Geometry::GeometryCollection(geoms) => geoms.iter().map(geom_dim).max().unwrap_or(0),
+        Geometry::Point(_) => Some(0),
+        Geometry::MultiPoint(pts) => (!pts.is_empty()).then_some(0),
+        Geometry::LineString(ls) => (!ls.coords.is_empty()).then_some(1),
+        Geometry::MultiLineString(mls) => (!mls.is_empty()).then_some(1),
+        Geometry::Polygon(p) => (!p.exterior.coords.is_empty()).then_some(2),
+        Geometry::MultiPolygon(mp) => (!mp.is_empty()).then_some(2),
+        Geometry::GeometryCollection(geoms) => geoms.iter().filter_map(geom_dim).max(),
     }
 }
 
 fn relate_impl(a: &Geometry, b: &Geometry, epsilon: Option<f64>) -> RelateMatrix {
     let eps = epsilon.unwrap_or(1.0e-9).abs().max(1.0e-15);
-    let m = match (a, b) {
+    let mut m = match (a, b) {
         (Geometry::Point(pa), Geometry::Point(pb)) => relate_pp(*pa, *pb, eps),
         (Geometry::Point(pa), Geometry::LineString(lb)) => relate_p_ls(*pa, lb, eps),
         (Geometry::LineString(la), Geometry::Point(pb)) => relate_p_ls(*pb, la, eps).transpose(),
@@ -914,7 +923,9 @@ fn relate_impl(a: &Geometry, b: &Geometry, epsilon: Option<f64>) -> RelateMatrix
         (Geometry::Polygon(pa), Geometry::Polygon(pb)) => relate_poly_poly(pa, pb, eps),
         _ => relate_conservative(a, b, eps),
     };
-    m.with_dimensions(geom_dim(a), geom_dim(b))
+    m.dim_a = geom_dim(a);
+    m.dim_b = geom_dim(b);
+    m
 }
 
 // ── Conservative fallback (multi-geometry / unsupported pairs) ────────────────

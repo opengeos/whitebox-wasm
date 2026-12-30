@@ -2,7 +2,22 @@ name: WASI CLI
 on:
   push:
     branches: [main]
-    paths: ['crates/wbtools_oss/**', 'crates/wbraster/**', 'crates/wbcore/**', 'crates/whitebox-cli/**', 'crates/kdtree-wasm/**', '.github/workflows/wasi.yml']
+    paths:
+      - 'crates/wbtools_oss/**'
+      - 'crates/wbraster/**'
+      - 'crates/wbcore/**'
+      - 'crates/wbgeotiff/**'
+      - 'crates/wbvector/**'
+      - 'crates/wblidar/**'
+      - 'crates/wbprojection/**'
+      - 'crates/wbtopology/**'
+      - 'crates/wbspatialstats/**'
+      - 'crates/wbhdf/**'
+      - 'crates/whitebox-cli/**'
+      - 'crates/kdtree-wasm/**'
+      - 'crates/whitebox-wasm/tools.*'
+      - 'scripts/finalize-pkg.mjs'
+      - '.github/workflows/wasi.yml'
   pull_request:
   workflow_dispatch:
 permissions:
@@ -11,26 +26,32 @@ jobs:
   build-run:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-wasip1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
+        with:
+          tool: wasmtime@36.0.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
       - name: Build the WASI tool runner
         run: cargo build -p whitebox-cli --target wasm32-wasip1 --release
-      - name: Install wasmtime
-        # Pin the version: resolving "latest" makes the installer call the
-        # unauthenticated GitHub API, which is rate limited on shared runners;
-        # when it is, the script tries to download version "{" and fails.
-        run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v36.0.0
-          ~/.wasmtime/bin/wasmtime --version
-      - name: Smoke test (list tools)
+      - name: Verify wasmtime version
+        run: wasmtime --version
+      - name: Smoke test (list, describe, catalog)
         # No pipe into `head`: it hid the exit status, so this step passed
         # even when wasmtime was missing.
         run: |
-          ~/.wasmtime/bin/wasmtime run target/wasm32-wasip1/release/whitebox.wasm list > tools.txt
+          wasm=target/wasm32-wasip1/release/whitebox.wasm
+          wasmtime run "$wasm" list > tools.txt
           head -1 tools.txt
+          wasmtime run "$wasm" describe slope > slope.json
+          node -e 'const d = JSON.parse(require("fs").readFileSync("slope.json","utf8")); if (d.id !== "slope" || !d.param_schemas) process.exit(1);'
+          wasmtime run "$wasm" catalog > catalog.json
+          node -e 'const c = JSON.parse(require("fs").readFileSync("catalog.json","utf8")); if (!Array.isArray(c) || c.length < 500) process.exit(1);'
       - name: Smoke test (tools that fan work out to worker threads)
         # wasm32 cannot spawn threads: `wasm32-wasip1` fails with errno 58
         # (Unsupported), which std unwraps into a panic and therefore an
@@ -41,7 +62,7 @@ jobs:
         run: |
           mkdir -p work && cp examples/sample.tif work/dem.tif
           wasm=target/wasm32-wasip1/release/whitebox.wasm
-          run() { ~/.wasmtime/bin/wasmtime run --dir work::/work "$wasm" "$@"; }
+          run() { wasmtime run --dir work::/work "$wasm" "$@"; }
           run sky_view_factor --dem=/work/dem.tif --output=/work/svf.tif
           run find_noflow_cells --input=/work/dem.tif --output=/work/noflow.tif
           run plan_curvature --input=/work/dem.tif --output=/work/planc.tif
@@ -53,9 +74,20 @@ jobs:
         run: |
           cp examples/sample.geojson examples/sample.las work/
           wasm=target/wasm32-wasip1/release/whitebox.wasm
-          run() { ~/.wasmtime/bin/wasmtime run --dir work::/work "$wasm" "$@"; }
+          run() { wasmtime run --dir work::/work "$wasm" "$@"; }
           run raster_calculator "--expression=if('dem' > 0, 'dem' * 2, 0)" --inputs=/work/dem.tif --output=/work/calc.tif
           run field_calculator --input=/work/sample.geojson --field=big "--expression=if(pop > 600000, 1, 0)" --field_type=integer --output=/work/fc.geojson
           run filter_lidar "--statement=z > mid_z" --input=/work/sample.las --output=/work/filt.las
           test -s work/calc.tif && test -s work/filt.las
           test "$(grep -o '"big":1' work/fc.geojson | wc -l)" -eq 2
+      - name: Smoke test (package finalization)
+        run: |
+          mkdir -p crates/whitebox-wasm/pkg
+          echo '{"name":"whitebox-wasm","version":"0.0.0","files":[],"repository":{"type":"git","url":"https://github.com/opengeos/whitebox-wasm"}}' > crates/whitebox-wasm/pkg/package.json
+          echo "test notices" > target/THIRD-PARTY-NOTICES.txt
+          node scripts/finalize-pkg.mjs
+          test -s crates/whitebox-wasm/pkg/whitebox-cli.wasm
+          test -s crates/whitebox-wasm/pkg/tools.mjs
+          test -s crates/whitebox-wasm/pkg/tools.d.ts
+          node --check crates/whitebox-wasm/pkg/tools.mjs
+          node -e 'const p = JSON.parse(require("fs").readFileSync("crates/whitebox-wasm/pkg/package.json","utf8")); if (!p.exports || !p.exports["./tools"] || !p.dependencies["@bjorn3/browser_wasi_shim"]) process.exit(1);'

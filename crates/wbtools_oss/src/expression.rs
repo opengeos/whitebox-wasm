@@ -14,6 +14,8 @@ use std::borrow::Cow;
 
 const MAX_EXPRESSION_LEN: usize = 16_384;
 const MAX_EXPRESSION_DEPTH: usize = 64;
+const MAX_EXPRESSION_OPERATORS: usize = 512;
+const MAX_CONSECUTIVE_UNARY: usize = 32;
 
 /// Parses `expression` into an evaluator tree.
 ///
@@ -36,6 +38,8 @@ fn validate_expression_limits(expression: &str) -> EvalexprResult<()> {
         )));
     }
     let mut depth = 0usize;
+    let mut operators = 0usize;
+    let mut unary_run = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     for ch in expression.chars() {
@@ -50,8 +54,12 @@ fn validate_expression_limits(expression: &str) -> EvalexprResult<()> {
             continue;
         }
         match ch {
-            '"' => in_quote = true,
+            '"' => {
+                in_quote = true;
+                unary_run = 0;
+            }
             '(' => {
+                unary_run = 0;
                 depth += 1;
                 if depth > MAX_EXPRESSION_DEPTH {
                     return Err(EvalexprError::CustomMessage(format!(
@@ -59,8 +67,37 @@ fn validate_expression_limits(expression: &str) -> EvalexprResult<()> {
                     )));
                 }
             }
-            ')' => depth = depth.saturating_sub(1),
-            _ => {}
+            ')' => {
+                unary_run = 0;
+                depth = depth.saturating_sub(1);
+            }
+            '-' | '!' | '+' => {
+                operators += 1;
+                unary_run += 1;
+                if unary_run > MAX_CONSECUTIVE_UNARY {
+                    return Err(EvalexprError::CustomMessage(format!(
+                        "consecutive unary operators exceed maximum allowed ({MAX_CONSECUTIVE_UNARY})"
+                    )));
+                }
+                if operators > MAX_EXPRESSION_OPERATORS {
+                    return Err(EvalexprError::CustomMessage(format!(
+                        "expression operator count exceeds maximum allowed ({MAX_EXPRESSION_OPERATORS})"
+                    )));
+                }
+            }
+            '*' | '/' | '%' | '^' | '=' | '>' | '<' | '&' | '|' | ',' | ';' => {
+                unary_run = 0;
+                operators += 1;
+                if operators > MAX_EXPRESSION_OPERATORS {
+                    return Err(EvalexprError::CustomMessage(format!(
+                        "expression operator count exceeds maximum allowed ({MAX_EXPRESSION_OPERATORS})"
+                    )));
+                }
+            }
+            c if c.is_whitespace() => {}
+            _ => {
+                unary_run = 0;
+            }
         }
     }
     Ok(())
@@ -174,6 +211,12 @@ mod tests {
 
         let too_long = "1+".repeat(MAX_EXPRESSION_LEN / 2 + 2) + "1";
         assert!(build_operator_tree(&too_long).is_err());
+
+        let too_many_unary = format!("{}1", "-".repeat(MAX_CONSECUTIVE_UNARY + 2));
+        assert!(build_operator_tree(&too_many_unary).is_err());
+
+        let too_many_ops = "1^".repeat(MAX_EXPRESSION_OPERATORS + 2) + "1";
+        assert!(build_operator_tree(&too_many_ops).is_err());
 
         let ok_nested = format!("{}1{}", "(".repeat(8), ")".repeat(8));
         assert!(build_operator_tree(&ok_nested).is_ok());

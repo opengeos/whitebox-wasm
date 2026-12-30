@@ -14,23 +14,31 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown, wasm32-wasip1
-      - uses: Swatinem/rust-cache@v2
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
-          tool: cargo-about
+          tool: wasm-pack,cargo-about
       - name: Build the browser package and the WASI tool runner
         run: |
           wasm-pack build crates/whitebox-wasm --release --target web \
             --out-dir "$GITHUB_WORKSPACE/site"
-          # WASI binary for the in-browser "Tools" tab (run via a WASI shim)
+          # WASI binary for the in-browser "Tools" tab (run via self-hosted WASI shim)
           cargo build -p whitebox-cli --target wasm32-wasip1 --release
           cp target/wasm32-wasip1/release/whitebox.wasm site/whitebox-cli.wasm
+
+          # Self-host @bjorn3/browser_wasi_shim@0.4.2 verified by SHA-256 checksum
+          # so the demo never loads unpinned third-party code from a CDN.
+          SHIM_TGZ="$RUNNER_TEMP/browser_wasi_shim-0.4.2.tgz"
+          curl -sSfL "https://registry.npmjs.org/@bjorn3/browser_wasi_shim/-/browser_wasi_shim-0.4.2.tgz" -o "$SHIM_TGZ"
+          echo "9c0281520d0e99f027ec7c1c79b4036c0f8168ed9bf98aba19db4737a1333782  $SHIM_TGZ" | sha256sum -c -
+          mkdir -p site/vendor/browser_wasi_shim
+          tar -xzf "$SHIM_TGZ" -C site/vendor/browser_wasi_shim --strip-components=2 package/dist
+          rm -f site/vendor/browser_wasi_shim/tsconfig.tsbuildinfo
+
           cp demo/index.html site/index.html
           cp examples/sample.tif site/sample.tif
           cp examples/sample.geojson site/sample.geojson
@@ -42,8 +50,8 @@ jobs:
           # cache-bust the glue + wasm together so returning visitors never
           # mix an old cached loader with a freshly built module
           sed -i "s/__BUILD__/${GITHUB_SHA}/g" site/index.html
-      - uses: actions/configure-pages@v6
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: site
   deploy:
@@ -54,4 +62,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

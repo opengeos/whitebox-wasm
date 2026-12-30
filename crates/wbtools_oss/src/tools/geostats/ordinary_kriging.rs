@@ -99,7 +99,7 @@ Ordinary kriging is most general-purpose variant (stationary random function, co
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "training_points")?;
+        crate::tools::validate_vector_arg(args, "training_points")?;
         let _field = parse_string_arg(args, "field")?;
         let _vario_json = parse_string_arg(args, "variogram_json")?;
         let _template = parse_string_arg(args, "template_raster")?;
@@ -225,8 +225,7 @@ Ordinary kriging is most general-purpose variant (stationary random function, co
 
         // Load template raster
         ctx.progress.info("Loading template raster...");
-        let mut template = Raster::read(template_path)
-            .map_err(|e| ToolError::Execution(format!("Failed to read template raster: {}", e)))?;
+        let mut template = crate::tools::read_raster_from_path_or_memory(template_path)?;
 
         ctx.progress.info(&format!("Template grid: {} x {} cells", template.rows, template.cols));
 

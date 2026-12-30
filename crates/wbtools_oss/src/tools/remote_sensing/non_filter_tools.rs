@@ -5678,15 +5678,14 @@ fn run_piecewise_contrast_stretch(
         }
     }
 
-    let mut output = input.clone();
-    if !is_rgb {
-        output.data_type = DataType::F32;
+    let mut output = if !is_rgb {
+        crate::tools::output_raster_like(&input, DataType::F32, input.nodata)
     } else {
-        output.data_type = DataType::U32;
-        output
-            .metadata
+        let mut out = crate::tools::output_raster_like(&input, DataType::U32, input.nodata);
+        out.metadata
             .push(("color_interpretation".to_string(), "packed_rgb".to_string()));
-    }
+        out
+    };
 
     let output_values: Vec<f64> = if is_rgb {
         (0..n)
@@ -6425,7 +6424,8 @@ fn run_mosaic(inputs: &[Raster], method: ResampleMethod) -> Result<Raster, ToolE
                 let x = out_x_min + (col as f64 + 0.5) * cell_size_x;
 
                 let mut chosen = None;
-                for input in inputs.iter() {
+                // Later inputs take precedence on overlap (GDAL/Whitebox mosaic convention).
+                for input in inputs.iter().rev() {
                     let rowf = (input.y_max() - y) / input.cell_size_y;
                     let colf = (x - input.x_min) / input.cell_size_x;
                     if let Some(v) = sample_value(input, band, rowf, colf, method) {
@@ -7374,13 +7374,14 @@ fn run_correct_vignetting(
     let in_range = (in_max - in_min).max(1e-12);
     let out_range = (out_max - out_min).max(1e-12);
 
-    let mut output = input.clone();
-    if matches!(rgb_mode, color_support::RgbMode::Packed) {
-        output.data_type = DataType::U32;
-        output
-            .metadata
+    let mut output = if matches!(rgb_mode, color_support::RgbMode::Packed) {
+        let mut out = crate::tools::output_raster_like(&input, DataType::U32, input.nodata);
+        out.metadata
             .push(("color_interpretation".to_string(), "packed_rgb".to_string()));
-    }
+        out
+    } else {
+        input.clone()
+    };
 
     let out_values: Vec<f64> = (0..n)
         .into_par_iter()
@@ -7990,8 +7991,7 @@ fn run_write_function_memory_insertion(
     let g_range = (stats_g.max - stats_g.min).max(1e-12);
     let b_range = (stats_b.max - stats_b.min).max(1e-12);
 
-    let mut out = input_r.clone();
-    out.data_type = DataType::U32;
+    let mut out = crate::tools::output_raster_like(&input_r, DataType::U32, input_r.nodata);
     out.metadata
         .push(("color_interpretation".to_string(), "packed_rgb".to_string()));
 

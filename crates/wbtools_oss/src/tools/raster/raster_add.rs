@@ -353,7 +353,34 @@ impl RasterAddTool {
             ));
         }
 
-        let mut output = Raster::new_like(&input1);
+        let out_dt = {
+            use wbraster::DataType;
+            let float_op = matches!(op, BinaryMathOp::Divide | BinaryMathOp::Power | BinaryMathOp::Atan2);
+            let unsigned_sub = matches!(op, BinaryMathOp::Subtract)
+                && matches!(input1.data_type, DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64);
+            let mixed_float = matches!(input2.data_type, DataType::F32 | DataType::F64)
+                && !matches!(input1.data_type, DataType::F32 | DataType::F64);
+            if input1.data_type == DataType::F64 || input2.data_type == DataType::F64 {
+                DataType::F64
+            } else if float_op || unsigned_sub || mixed_float {
+                if matches!(
+                    input1.data_type,
+                    DataType::I64 | DataType::U64
+                ) || matches!(input2.data_type, DataType::I64 | DataType::U64)
+                {
+                    DataType::F64
+                } else {
+                    DataType::F32
+                }
+            } else {
+                input1.data_type
+            }
+        };
+        let mut output = if out_dt == input1.data_type {
+            Raster::new_like(&input1)
+        } else {
+            crate::tools::output_raster_like(&input1, out_dt, input1.nodata)
+        };
 
         ctx.progress.info(op.processing_message());
         let nodata = output.nodata;

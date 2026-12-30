@@ -9,16 +9,61 @@
 //! re-vendoring `wbtools_oss` must keep this file and the 11.3.1 requirement
 //! (see MAINTAINING.md).
 
-use evalexpr::{EvalexprResult, Node};
+use evalexpr::{EvalexprError, EvalexprResult, Node};
 use std::borrow::Cow;
+
+const MAX_EXPRESSION_LEN: usize = 16_384;
+const MAX_EXPRESSION_DEPTH: usize = 64;
 
 /// Parses `expression` into an evaluator tree.
 ///
 /// Binary (`0b101`) and octal (`0o17`) integer literals are rewritten to
 /// decimal first. The tools accepted them while built on `evalexpr` 13.1.0,
 /// but 11.3.1 reads them as variable names.
+///
+/// Enforces an input length limit and parenthesis nesting cap so adversarial
+/// expressions cannot overflow the call stack (especially on WebAssembly).
 pub(crate) fn build_operator_tree(expression: &str) -> EvalexprResult<Node> {
+    validate_expression_limits(expression)?;
     evalexpr::build_operator_tree(&rewrite_radix_literals(expression))
+}
+
+fn validate_expression_limits(expression: &str) -> EvalexprResult<()> {
+    if expression.len() > MAX_EXPRESSION_LEN {
+        return Err(EvalexprError::CustomMessage(format!(
+            "expression length {} exceeds maximum allowed ({MAX_EXPRESSION_LEN})",
+            expression.len()
+        )));
+    }
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut escaped = false;
+    for ch in expression.chars() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quote = true,
+            '(' => {
+                depth += 1;
+                if depth > MAX_EXPRESSION_DEPTH {
+                    return Err(EvalexprError::CustomMessage(format!(
+                        "expression nesting depth exceeds maximum allowed ({MAX_EXPRESSION_DEPTH})"
+                    )));
+                }
+            }
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Rewrites each `0b`/`0o` literal whose digits fit an `i64` as a decimal
@@ -120,5 +165,17 @@ mod tests {
         ] {
             assert_eq!(rewrite_radix_literals(text), text, "{text}");
         }
+    }
+
+    #[test]
+    fn rejects_excessive_length_and_nesting_depth() {
+        let too_deep = format!("{}1{}", "(".repeat(MAX_EXPRESSION_DEPTH + 2), ")".repeat(MAX_EXPRESSION_DEPTH + 2));
+        assert!(build_operator_tree(&too_deep).is_err());
+
+        let too_long = "1+".repeat(MAX_EXPRESSION_LEN / 2 + 2) + "1";
+        assert!(build_operator_tree(&too_long).is_err());
+
+        let ok_nested = format!("{}1{}", "(".repeat(8), ")".repeat(8));
+        assert!(build_operator_tree(&ok_nested).is_ok());
     }
 }

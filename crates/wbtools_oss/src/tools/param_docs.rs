@@ -46,29 +46,48 @@ fn parse_literal_options(param_type: &str) -> Option<Vec<String>> {
     }
 }
 
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let wlen = word.len();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(word) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = pos + wlen >= bytes.len() || !bytes[pos + wlen].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 fn detect_dataset(text: &str) -> Option<ToolDatasetSchema> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("raster") {
+    if contains_word(&lower, "raster") {
         return Some(ToolDatasetSchema::Raster);
     }
-    if lower.contains("vector") {
+    if contains_word(&lower, "vector") {
         return Some(ToolDatasetSchema::Vector {
             geometry: ToolVectorGeometry::Any,
         });
     }
-    if lower.contains("lidar") || lower.contains("las") || lower.contains("laz") {
+    if contains_word(&lower, "lidar")
+        || contains_word(&lower, "las")
+        || contains_word(&lower, "laz")
+    {
         return Some(ToolDatasetSchema::Lidar);
     }
-    if lower.contains("table") || lower.contains("csv") {
+    if contains_word(&lower, "table") || contains_word(&lower, "csv") {
         return Some(ToolDatasetSchema::Table);
     }
-    if lower.contains("json") {
+    if contains_word(&lower, "json") {
         return Some(ToolDatasetSchema::Json);
     }
-    if lower.contains("text") || lower.contains("txt") {
+    if contains_word(&lower, "text") || contains_word(&lower, "txt") {
         return Some(ToolDatasetSchema::Text);
     }
-    if lower.contains("file") || lower.contains("path") {
+    if contains_word(&lower, "file") || contains_word(&lower, "path") {
         return Some(ToolDatasetSchema::File);
     }
     None
@@ -223,5 +242,20 @@ pub fn doc_tool_param_required(
         None
     } else {
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wbcore::ToolDatasetSchema;
+
+    #[test]
+    fn detect_dataset_uses_word_boundaries_for_las_and_laz() {
+        assert_eq!(detect_dataset("Classification field name"), None);
+        assert_eq!(detect_dataset("Last return threshold"), None);
+        assert_eq!(detect_dataset("Lazy evaluation mode"), None);
+        assert_eq!(detect_dataset("Input LAS point cloud"), Some(ToolDatasetSchema::Lidar));
+        assert_eq!(detect_dataset("Compressed LAZ file"), Some(ToolDatasetSchema::Lidar));
     }
 }

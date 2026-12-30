@@ -650,8 +650,7 @@ impl Tool for ObjectFeaturesSpectralBasicTool {
         let input_paths = parse_raster_list_arg(args, "inputs")?;
         let output_path = parse_required_path_arg(args, "output")?;
 
-        let segments = Raster::read(&segments_path)
-            .map_err(|e| ToolError::Execution(format!("failed reading segments raster: {e}")))?;
+        let segments = crate::tools::read_raster_from_path_or_memory(&segments_path)?;
         if segments.bands != 1 {
             return Err(ToolError::Validation(
                 "segments raster must be single-band".to_string(),
@@ -660,8 +659,7 @@ impl Tool for ObjectFeaturesSpectralBasicTool {
 
         let mut rasters = Vec::with_capacity(input_paths.len());
         for path in &input_paths {
-            let r = Raster::read(path)
-                .map_err(|e| ToolError::Execution(format!("failed reading input raster '{path}': {e}")))?;
+            let r = crate::tools::read_raster_from_path_or_memory(path)?;
             if r.rows != segments.rows || r.cols != segments.cols {
                 return Err(ToolError::Validation(format!(
                     "input raster '{path}' dimensions do not match segments raster"
@@ -818,8 +816,7 @@ impl Tool for ObjectFeaturesShapeBasicTool {
         let segments_path = parse_required_path_arg(args, "segments")?;
         let output_path = parse_required_path_arg(args, "output")?;
 
-        let segments = Raster::read(&segments_path)
-            .map_err(|e| ToolError::Execution(format!("failed reading segments raster: {e}")))?;
+        let segments = crate::tools::read_raster_from_path_or_memory(&segments_path)?;
         if segments.bands != 1 {
             return Err(ToolError::Validation(
                 "segments raster must be single-band".to_string(),
@@ -988,10 +985,8 @@ impl Tool for ObjectFeaturesTextureGlcmBasicTool {
         let levels = parse_usize_arg(args, "levels", 16).clamp(4, 64);
         let output_path = parse_required_path_arg(args, "output")?;
 
-        let segments = Raster::read(&segments_path)
-            .map_err(|e| ToolError::Execution(format!("failed reading segments raster: {e}")))?;
-        let gray = Raster::read(&input_path)
-            .map_err(|e| ToolError::Execution(format!("failed reading texture raster: {e}")))?;
+        let segments = crate::tools::read_raster_from_path_or_memory(&segments_path)?;
+        let gray = crate::tools::read_raster_from_path_or_memory(&input_path)?;
 
         if segments.rows != gray.rows || segments.cols != gray.cols {
             return Err(ToolError::Validation(
@@ -1764,10 +1759,8 @@ fn build_segment_hierarchy_csv(
     fine_segments_path: &str,
     output_csv: &str,
 ) -> Result<(), ToolError> {
-    let coarse = Raster::read(coarse_segments_path)
-        .map_err(|e| ToolError::Execution(format!("failed reading coarse segments raster: {e}")))?;
-    let fine = Raster::read(fine_segments_path)
-        .map_err(|e| ToolError::Execution(format!("failed reading fine segments raster: {e}")))?;
+    let coarse = crate::tools::read_raster_from_path_or_memory(coarse_segments_path)?;
+    let fine = crate::tools::read_raster_from_path_or_memory(fine_segments_path)?;
     if coarse.rows != fine.rows || coarse.cols != fine.cols {
         return Err(ToolError::Validation(
             "coarse and fine segments rasters must share dimensions".to_string(),
@@ -1846,8 +1839,7 @@ fn count_unique_positive_labels(seg: &Raster) -> usize {
 }
 
 fn adjacency_from_segments(segments_path: &str) -> Result<HashMap<i64, HashMap<i64, usize>>, ToolError> {
-    let segments = Raster::read(segments_path)
-        .map_err(|e| ToolError::Execution(format!("failed reading segments raster: {e}")))?;
+    let segments = crate::tools::read_raster_from_path_or_memory(segments_path)?;
     let rows = segments.rows;
     let cols = segments.cols as isize;
     let offsets = [(0isize, 1isize), (1, 0), (0, -1), (-1, 0)];
@@ -2096,8 +2088,7 @@ impl Tool for SegmentScaleParameterOptimizerTool {
         let inputs = parse_raster_list_arg(args, "inputs")?;
         let candidates = parse_optional_f64_list_arg(args, "candidate_scales")
             .unwrap_or_else(|| vec![120.0, 250.0, 500.0, 900.0]);
-        let first = Raster::read(&inputs[0])
-            .map_err(|e| ToolError::Execution(format!("failed reading input raster '{}': {e}", inputs[0])))?;
+        let first = crate::tools::read_raster_from_path_or_memory(&inputs[0])?;
         let total_cells = (first.rows * first.cols).max(1) as f64;
         let target_objects = args
             .get("target_objects")
@@ -3154,8 +3145,7 @@ impl Tool for EvaluateSegmentationQualityProTool {
     fn run(&self, args: &ToolArgs, _ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let segments_path = parse_required_path_arg(args, "segments")?;
         let output_path = parse_required_path_arg(args, "output")?;
-        let seg = Raster::read(&segments_path)
-            .map_err(|e| ToolError::Execution(format!("failed reading segments raster: {e}")))?;
+        let seg = crate::tools::read_raster_from_path_or_memory(&segments_path)?;
         let rows = seg.rows;
         let cols = seg.cols as isize;
 
@@ -3187,8 +3177,7 @@ impl Tool for EvaluateSegmentationQualityProTool {
 
         let mut dominant_overlap_mean = serde_json::Value::Null;
         if let Some(reference_path) = args.get("reference").and_then(serde_json::Value::as_str) {
-            let ref_r = Raster::read(reference_path)
-                .map_err(|e| ToolError::Execution(format!("failed reading reference raster: {e}")))?;
+            let ref_r = crate::tools::read_raster_from_path_or_memory(reference_path)?;
             if ref_r.rows == seg.rows && ref_r.cols == seg.cols {
                 let overlap: HashMap<i64, HashMap<i64, usize>> = (0..rows)
                     .into_par_iter()

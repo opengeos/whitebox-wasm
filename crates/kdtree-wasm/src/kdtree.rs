@@ -117,7 +117,14 @@ impl<A: Float + Zero + One, T: std::cmp::PartialEq, U: AsRef<[A]> + std::cmp::Pa
             Some(dim) => {
                 let min = self.min_bounds[dim];
                 let max = self.max_bounds[dim];
-                self.split_value = Some(min + (max - min) / A::from(2.0).unwrap());
+                let two = A::from(2.0).unwrap();
+                let diff = max - min;
+                let mid = if diff.is_finite() {
+                    min + diff / two
+                } else {
+                    min / two + max / two
+                };
+                self.split_value = Some(mid);
             }
         };
         let mut left = Box::new(KdTree::with_capacity(self.dimensions, self.capacity));

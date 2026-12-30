@@ -69,7 +69,7 @@ Parameters: directions specify azimuths (0-180°) to analyze (common: 0°, 45°,
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let field = parse_string_arg(args, "field")?;
         if field.trim().is_empty() {
             return Err(ToolError::Validation("field must be non-empty".to_string()));

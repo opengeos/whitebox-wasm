@@ -2600,9 +2600,7 @@ impl TerrainWindowCore {
         let dy = [-1isize, 0, 1, 1, 1, 0, -1, -1];
         let cell_size = [res_diag, res_x, res_diag, res_y, res_diag, res_x, res_diag, res_y];
 
-        let mut output = input.clone();
-        output.data_type = DataType::F64;
-        output.nodata = -32768.0;
+        let mut output = crate::tools::output_raster_like(&input, DataType::F64, -32768.0);
 
         for band_idx in 0..bands {
             let band = band_idx as isize;

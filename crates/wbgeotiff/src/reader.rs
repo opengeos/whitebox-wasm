@@ -1550,7 +1550,15 @@ impl<R: Read + Seek> StreamingGeoTiff<R> {
                 let tx1 = ((x1 - 1) / tile_width) as usize;
                 let ty0 = (row / tile_height) as usize;
                 let ty1 = ((y1 - 1) / tile_height) as usize;
-                let expected_tile_bytes = tw * th * chunk_spp * bps;
+                let expected_tile_bytes = tw
+                    .checked_mul(th)
+                    .and_then(|v| v.checked_mul(chunk_spp))
+                    .and_then(|v| v.checked_mul(bps))
+                    .filter(|&v| v <= compression::MAX_DECOMPRESSED_CHUNK_BYTES)
+                    .ok_or_else(|| GeoTiffError::CorruptData {
+                        location: "tile".into(),
+                        message: "tile byte size overflows or exceeds chunk limit".into(),
+                    })?;
 
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
@@ -1654,7 +1662,15 @@ impl<R: Read + Seek> StreamingGeoTiff<R> {
                             ),
                         });
                     }
-                    let expected_strip_bytes = w * strip_rows * chunk_spp * bps;
+                    let expected_strip_bytes = w
+                        .checked_mul(strip_rows)
+                        .and_then(|v| v.checked_mul(chunk_spp))
+                        .and_then(|v| v.checked_mul(bps))
+                        .filter(|&v| v <= compression::MAX_DECOMPRESSED_CHUNK_BYTES)
+                        .ok_or_else(|| GeoTiffError::CorruptData {
+                            location: "strip".into(),
+                            message: "strip byte size overflows or exceeds chunk limit".into(),
+                        })?;
                     let mut raw_chunk = vec![0u8; bc as usize];
                     self.reader.seek(SeekFrom::Start(off)).map_err(GeoTiffError::Io)?;
                     self.reader.read_exact(&mut raw_chunk).map_err(GeoTiffError::Io)?;

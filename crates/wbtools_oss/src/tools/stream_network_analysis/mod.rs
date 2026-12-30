@@ -492,8 +492,7 @@ impl Tool for StrahlerStreamOrderTool {
         let pntr_nodata = pntr.nodata;
         let background_val = if zero_background { 0.0 } else { nodata };
 
-        let mut output = streams.as_ref().clone();
-        output.data_type = DataType::I32;
+        let mut output = crate::tools::output_raster_like(&streams, DataType::I32, streams.nodata);
 
         // Initialize: count inflowing cells for each stream cell
         let mut num_inflowing = vec![vec![-1i8; cols]; rows];
@@ -1343,8 +1342,7 @@ fn compute_link_id_raster(
     let pntr_matches = D8Core::build_pntr_matches(esri_style);
     let background = if zero_background { 0.0 } else { nodata };
 
-    let mut output = streams.clone();
-    output.data_type = DataType::I32;
+    let mut output = crate::tools::output_raster_like(&streams, DataType::I32, streams.nodata);
     let mut num_inflowing = vec![vec![-1i8; cols]; rows];
     let mut stack = Vec::new();
     let mut current_id = 1.0;
@@ -1411,8 +1409,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
             let pntr_matches = D8Core::build_pntr_matches(esri_style);
             let inflow_counts = compute_stream_inflow_counts_parallel(&pntr, &streams, &inflowing);
 
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::I16;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::I16, streams.nodata);
             out.nodata = out_nodata;
             let mut num_inflowing = vec![vec![-1i8; cols]; rows];
             let mut stack = Vec::new();
@@ -1509,8 +1506,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                     }
                 }
             }
-            let mut out = streams.clone();
-            out.data_type = DataType::F32;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::F32, streams.nodata);
             for row in 0..rows {
                 for col in 0..cols {
                     if streams.get(0, row as isize, col as isize) > 0.0 {
@@ -1571,8 +1567,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                 }
             }
 
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::F32;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::F32, streams.nodata);
             for row in 0..rows {
                 for col in 0..cols {
                     if streams.get(0, row as isize, col as isize) > 0.0 {
@@ -1619,8 +1614,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                     }
                 }
             }
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::F32;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::F32, streams.nodata);
             for row in 0..rows {
                 for col in 0..cols {
                     if streams.get(0, row as isize, col as isize) > 0.0 {
@@ -1668,8 +1662,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                     }
                 }
             }
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::F32;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::F32, streams.nodata);
             for row in 0..rows {
                 for col in 0..cols {
                     if streams.get(0, row as isize, col as isize) > 0.0 {
@@ -1719,8 +1712,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                 }
             }
 
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::I16;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::I16, streams.nodata);
             for row in 0..rows {
                 for col in 0..cols {
                     if streams.get(0, row as isize, col as isize) > 0.0 {
@@ -1784,8 +1776,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
             let pntr_matches = D8Core::build_pntr_matches(esri_style);
             let lengths = grid_lengths(&pntr);
 
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::I32;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::I32, streams.nodata);
             let mut num_inflowing = vec![vec![-1i8; cols]; rows];
             let mut trib_len = vec![vec![nodata; cols]; rows];
             let mut stack = Vec::new();
@@ -1852,8 +1843,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                     }
                 }
             }
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::I16;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::I16, streams.nodata);
             for row in 0..rows {
                 for col in 0..cols {
                     if streams.get(0, row as isize, col as isize) > 0.0 {
@@ -1876,8 +1866,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
             let inflowing = D8Core::inflowing_vals(esri_style);
             let pntr_matches = D8Core::build_pntr_matches(esri_style);
 
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::I16;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::I16, streams.nodata);
             let mut stack = Vec::new();
 
             for row in 0..rows {
@@ -2003,8 +1992,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                 })
                 .collect();
 
-            let mut out = streams.as_ref().clone();
-            out.data_type = DataType::F32;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::F32, streams.nodata);
             for (idx, &val) in data.iter().enumerate() {
                 let row = (idx / cols) as isize;
                 let col = (idx % cols) as isize;
@@ -2092,8 +2080,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                     }
                 }
             }
-            let mut out = streams.clone();
-            out.data_type = DataType::F32;
+            let mut out = crate::tools::output_raster_like(&streams, DataType::F32, streams.nodata);
             for row in 0..rows {
                 for col in 0..cols {
                     if streams.get(0, row as isize, col as isize) > 0.0 {
@@ -2128,8 +2115,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
                 .unwrap_or(false);
             let output_path = parse_optional_output_path(args, "output")?;
             let fa = D8Core::load_raster(&input)?;
-            let mut out = fa.as_ref().clone();
-            out.data_type = DataType::I16;
+            let mut out = crate::tools::output_raster_like(&fa, DataType::I16, fa.nodata);
             let rows = fa.rows;
             let cols = fa.cols;
             let background = if zero_background { 0.0 } else { fa.nodata };
@@ -2183,8 +2169,7 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
             }
             let output_path = parse_optional_output_path(args, "output")?;
             let dem = D8Core::load_raster(&input)?;
-            let mut out = dem.as_ref().clone();
-            out.data_type = DataType::I16;
+            let mut out = crate::tools::output_raster_like(&dem, DataType::I16, dem.nodata);
 
             match variant {
                 "lq" => {
@@ -2454,8 +2439,8 @@ fn run_stream_tool_fallback(id: &str, args: &ToolArgs, ctx: &ToolContext) -> Res
             let zero_background = args.get("zero_background").and_then(|v| v.as_bool()).unwrap_or(false);
             let use_feature_id = args.get("use_feature_id").and_then(|v| v.as_bool()).unwrap_or(false);
             let layer = load_vector(&input_vector)?;
-            let mut out = D8Core::load_raster(&reference)?.as_ref().clone();
-            out.data_type = DataType::I16;
+            let ref_r = D8Core::load_raster(&reference)?;
+            let mut out = crate::tools::output_raster_like(&ref_r, DataType::I16, ref_r.nodata);
             let background = if zero_background { 0.0 } else { out.nodata };
             for row in 0..out.rows {
                 for col in 0..out.cols {
@@ -2981,8 +2966,7 @@ impl Tool for HortonStreamOrderTool {
         let inflowing_vals = D8Core::inflowing_vals(esri_style);
         let lengths = grid_lengths(&pntr);
 
-        let mut out = streams.as_ref().clone();
-        out.data_type = DataType::I32;
+        let mut out = crate::tools::output_raster_like(&streams, DataType::I32, streams.nodata);
 
         // Parallel inflow count (same approach as Strahler — fast, uses rayon).
         let inflow_counts = compute_stream_inflow_counts_parallel(&pntr, &streams, &inflowing_vals);
@@ -3240,8 +3224,7 @@ impl Tool for HackStreamOrderTool {
             }
         }
 
-        let mut out = streams.as_ref().clone();
-        out.data_type = DataType::I16;
+        let mut out = crate::tools::output_raster_like(&streams, DataType::I16, streams.nodata);
         for row in 0..rows {
             for col in 0..cols {
                 if streams_view.get(row as isize, col as isize) > 0.0 {
@@ -3339,8 +3322,7 @@ impl Tool for ShreveStreamMagnitudeTool {
         let inflowing = D8Core::inflowing_vals(esri_style);
         let pntr_matches = D8Core::build_pntr_matches(esri_style);
 
-        let mut out = streams.as_ref().clone();
-        out.data_type = DataType::I32;
+        let mut out = crate::tools::output_raster_like(&streams, DataType::I32, streams.nodata);
         let mut num_inflowing = vec![vec![-1i8; cols]; rows];
         let mut stack = Vec::new();
         let inflow_counts = compute_stream_inflow_counts_parallel(&pntr, &streams, &inflowing);
@@ -4045,8 +4027,7 @@ impl Tool for HortonRatiosTool {
         let pntr_mid = memory_store::put_raster_arc(Arc::clone(&pntr));
         let pntr_mem = memory_store::make_raster_memory_path(&pntr_mid);
         let link_mid = {
-            let mut link_raster = dem.as_ref().clone();
-            link_raster.data_type = wbraster::DataType::F64;
+            let mut link_raster = crate::tools::output_raster_like(&dem, wbraster::DataType::F64, dem.nodata);
             let cells: Vec<f64> = (0..rows * cols)
                 .into_par_iter()
                 .map(|idx| stream_link_id[idx] as f64)

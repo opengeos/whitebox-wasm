@@ -182,21 +182,152 @@ fn url_encode(s: &str) -> String {
 
 // ── HTTP fetch ─────────────────────────────────────────────────────────────────
 
+const MAX_OVERPASS_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_forbidden_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+fn validate_overpass_endpoint(endpoint: &str) -> Result<String, ToolError> {
+    let trimmed = endpoint.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            ToolError::Validation(format!(
+                "Overpass endpoint must use http:// or https:// scheme, got '{trimmed}'"
+            ))
+        })?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(inner) = host_port.strip_prefix('[') {
+        let (h, tail) = inner.split_once(']').ok_or_else(|| {
+            ToolError::Validation(format!("invalid IPv6 host in Overpass endpoint '{trimmed}'"))
+        })?;
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(if trimmed.starts_with("https://") { 443 } else { 80 });
+        (h, p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str.parse::<u16>().map_err(|_| {
+            ToolError::Validation(format!("invalid port in Overpass endpoint '{trimmed}'"))
+        })?;
+        (h, p)
+    } else {
+        (host_port, if trimmed.starts_with("https://") { 443 } else { 80 })
+    };
+    let host_lc = host.to_ascii_lowercase();
+    if host_lc.is_empty()
+        || host_lc == "localhost"
+        || host_lc.ends_with(".localhost")
+        || host_lc.ends_with(".local")
+        || host_lc.ends_with(".internal")
+    {
+        return Err(ToolError::Validation(format!(
+            "Overpass endpoint host '{host}' is not allowed (SSRF protection)"
+        )));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(ToolError::Validation(format!(
+                "Overpass endpoint IP '{ip}' is in a private or loopback range (SSRF protection)"
+            )));
+        }
+    }
+    let _ = port;
+    Ok(trimmed.to_string())
+}
+
+/// Custom `ureq::Resolver` that validates every resolved IP address at
+/// connection time (eliminating DNS-rebinding TOCTOU) and fails closed if
+/// resolution fails or returns any private/loopback/link-local address.
+struct SafeOverpassResolver;
+
+impl ureq::Resolver for SafeOverpassResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("DNS resolution returned no addresses for '{netloc}'"),
+            ));
+        }
+        for addr in &addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Overpass endpoint '{netloc}' resolved to forbidden IP {} (SSRF protection)",
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn escape_overpass_ql_string(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+    {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn fetch_overpass(
     endpoint: &str,
     query: &str,
     timeout_secs: u64,
 ) -> Result<serde_json::Value, ToolError> {
+    use std::io::Read;
+    let endpoint = validate_overpass_endpoint(endpoint)?;
     let body = format!("data={}", url_encode(query));
     let timeout = std::time::Duration::from_secs(timeout_secs);
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(SafeOverpassResolver)
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout(timeout)
         .build();
 
     let do_request = |agent: &ureq::Agent| {
         agent
-            .post(endpoint)
+            .post(&endpoint)
             .set("Content-Type", "application/x-www-form-urlencoded")
             .send_string(&body)
     };
@@ -207,7 +338,20 @@ fn fetch_overpass(
         match do_request(&agent) {
             Ok(resp) => {
                 if resp.status() == 200 {
-                    return resp.into_json::<serde_json::Value>().map_err(|e| {
+                    let mut limited = resp
+                        .into_reader()
+                        .take((MAX_OVERPASS_RESPONSE_BYTES as u64) + 1);
+                    let mut buf = Vec::new();
+                    limited.read_to_end(&mut buf).map_err(|e| {
+                        ToolError::Execution(format!("failed reading Overpass response: {}", e))
+                    })?;
+                    if buf.len() > MAX_OVERPASS_RESPONSE_BYTES {
+                        return Err(ToolError::Execution(format!(
+                            "Overpass response exceeds maximum allowed size of {} bytes",
+                            MAX_OVERPASS_RESPONSE_BYTES
+                        )));
+                    }
+                    return serde_json::from_slice::<serde_json::Value>(&buf).map_err(|e| {
                         ToolError::Execution(format!("failed parsing Overpass JSON: {}", e))
                     });
                 }
@@ -270,8 +414,23 @@ fn write_cached_overpass(path: &Path, value: &serde_json::Value) -> Result<(), T
     }
     let text = serde_json::to_string(value)
         .map_err(|e| ToolError::Execution(format!("failed serializing cache JSON: {}", e)))?;
-    std::fs::write(path, text)
-        .map_err(|e| ToolError::Execution(format!("failed writing cache file: {}", e)))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("overpass"),
+        std::process::id(),
+        nonce
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, text)
+        .map_err(|e| ToolError::Execution(format!("failed writing cache temp file: {}", e)))?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        ToolError::Execution(format!("failed renaming cache file: {}", e))
+    })?;
     Ok(())
 }
 
@@ -885,7 +1044,10 @@ fn build_filter_clauses(args: &ToolArgs, preset: &str) -> Vec<String> {
 
     let mut filters = Vec::<String>::new();
     for key in include_tags {
-        filters.push(format!("[{}]", key));
+        let k = key.trim();
+        if !k.is_empty() {
+            filters.push(format!("[{}]", escape_overpass_ql_string(k)));
+        }
     }
     for kv in include_key_values {
         let (k, v) = split_key_value(&kv);
@@ -893,9 +1055,13 @@ fn build_filter_clauses(args: &ToolArgs, preset: &str) -> Vec<String> {
             continue;
         }
         if v.is_empty() {
-            filters.push(format!("[{}]", k));
+            filters.push(format!("[{}]", escape_overpass_ql_string(&k)));
         } else {
-            filters.push(format!("[{}={}]", k, v));
+            filters.push(format!(
+                "[{}={}]",
+                escape_overpass_ql_string(&k),
+                escape_overpass_ql_string(&v)
+            ));
         }
     }
     filters.sort();
@@ -2250,5 +2416,21 @@ mod tests {
 
         dedupe_layer_by_osm_identity(&mut layer);
         assert_eq!(layer.features.len(), 1);
+    }
+
+    #[test]
+    fn overpass_endpoint_ssrf_guard_and_ql_escaping() {
+        assert!(validate_overpass_endpoint("http://127.0.0.1/api").is_err());
+        assert!(validate_overpass_endpoint("http://localhost:8080/api").is_err());
+        assert!(validate_overpass_endpoint("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_overpass_endpoint("http://10.0.0.1/api").is_err());
+        assert!(validate_overpass_endpoint("file:///etc/passwd").is_err());
+        assert!(validate_overpass_endpoint("https://[::1]/api").is_err());
+
+        assert_eq!(escape_overpass_ql_string("amenity"), "amenity");
+        assert_eq!(
+            escape_overpass_ql_string("a\"b\\c\nd"),
+            "\"a\\\"b\\\\cd\""
+        );
     }
 }

@@ -8,7 +8,25 @@
 //! - **Convenience functions** ([`geotiff_info`], [`geotiff_stats`],
 //!   [`geotiff_read_band_f64`]) for one-shot use.
 //! - **Stateful classes** ([`GeoTiffReader`] parses once and serves many reads;
-//!   [`CogBuilder`] encodes Cloud Optimized GeoTIFFs to bytes).
+//!   [`CogBuilder`] encodes Cloud Optimized GeoTIFFs to bytes;
+//!   [`LidarReader`] decodes a point cloud once and exposes all attributes).
+//!
+//! # Error Contract
+//!
+//! Functions in this crate follow two documented error conventions to stay
+//! backward-compatible with existing browser and Node callers:
+//!
+//! 1. **Infallible JSON status reporters** (`geotiff_info`, `geotiff_stats`,
+//!    `GeoTiffReader::stats_json`, `crs_info`): always return a JSON string
+//!    containing `"ok": true` on success or `{"ok": false, "error": "..."}` on
+//!    failure, without throwing a JS exception.
+//! 2. **Throwing constructors, readers, writers, and analysis functions**
+//!    (`GeoTiffReader::new`, `CogBuilder::write_*`, `CogStream::new`,
+//!    `LidarReader::new`, `vector_*`, `lidar_*`, `reproject_points`,
+//!    `convex_hull`, `concave_hull`, `delaunay_triangles`, `morans_i`,
+//!    `local_morans_i`, `getis_ord_gi_star`): return `Result<T, JsValue>` and
+//!    throw a JS string error on failure. On success, JSON-returning functions
+//!    still include `"ok": true` in their payload.
 mod vector;
 mod lidar;
 mod analysis;
@@ -529,6 +547,8 @@ pub struct CogBuilder {
     tile_size: Option<u32>,
     bigtiff: bool,
     overview_levels: Option<Vec<u32>>,
+    resampling: Option<wbgeotiff::Resampling>,
+    jpeg_quality: Option<u8>,
 }
 
 #[wasm_bindgen]
@@ -541,6 +561,7 @@ impl CogBuilder {
             epsg: None, nodata: None, geo_transform: None,
             compression: Compression::Deflate, tile_size: None,
             bigtiff: false, overview_levels: None,
+            resampling: None, jpeg_quality: None,
         }
     }
 
@@ -579,6 +600,19 @@ impl CogBuilder {
     pub fn set_bigtiff(&mut self, on: bool) { self.bigtiff = on; }
     /// Explicit overview decimation factors (e.g. `[2,4,8]`); empty disables overviews.
     pub fn set_overview_levels(&mut self, levels: Vec<u32>) { self.overview_levels = Some(levels); }
+    /// Overview resampling algorithm: `"nearest"` or `"average"` (default).
+    pub fn set_resampling(&mut self, method: &str) -> Result<(), JsValue> {
+        self.resampling = Some(match method.to_ascii_lowercase().as_str() {
+            "nearest" => wbgeotiff::Resampling::Nearest,
+            "average" | "mean" => wbgeotiff::Resampling::Average,
+            other => return Err(JsValue::from_str(&format!("unknown resampling '{other}' (expected 'nearest' or 'average')"))),
+        });
+        Ok(())
+    }
+    /// JPEG / WebP / JPEG-XL compression quality in 1..=100.
+    pub fn set_jpeg_quality(&mut self, quality: u8) {
+        self.jpeg_quality = Some(quality.clamp(1, 100));
+    }
 
     fn build(&self) -> CogWriter {
         let mut w = CogWriter::new(self.width, self.height, self.bands)
@@ -591,6 +625,8 @@ impl CogBuilder {
         if let Some(ts) = self.tile_size { w = w.tile_size(ts); }
         if self.bigtiff { w = w.bigtiff(true); }
         if let Some(ref lv) = self.overview_levels { w = w.overview_levels(lv.clone()); }
+        if let Some(r) = self.resampling { w = w.resampling(r); }
+        if let Some(q) = self.jpeg_quality { w = w.jpeg_quality(q); }
         w
     }
 
@@ -629,6 +665,31 @@ impl CogBuilder {
         self.validate_write_params(data.len(), 1).map_err(|e| JsValue::from_str(&e))?;
         self.build().write_u8_to_vec(data).map_err(jerr("write"))
     }
+    /// Encode `i8` pixel data to a COG. `Int8Array` -> `Uint8Array`.
+    pub fn write_i8(&self, data: &[i8]) -> Result<Vec<u8>, JsValue> {
+        self.validate_write_params(data.len(), 1).map_err(|e| JsValue::from_str(&e))?;
+        self.build().write_i8_to_vec(data).map_err(jerr("write"))
+    }
+    /// Encode `u16` pixel data to a COG. `Uint16Array` -> `Uint8Array`.
+    pub fn write_u16(&self, data: &[u16]) -> Result<Vec<u8>, JsValue> {
+        self.validate_write_params(data.len(), 2).map_err(|e| JsValue::from_str(&e))?;
+        self.build().write_u16_to_vec(data).map_err(jerr("write"))
+    }
+    /// Encode `i16` pixel data to a COG. `Int16Array` -> `Uint8Array`.
+    pub fn write_i16(&self, data: &[i16]) -> Result<Vec<u8>, JsValue> {
+        self.validate_write_params(data.len(), 2).map_err(|e| JsValue::from_str(&e))?;
+        self.build().write_i16_to_vec(data).map_err(jerr("write"))
+    }
+    /// Encode `u32` pixel data to a COG. `Uint32Array` -> `Uint8Array`.
+    pub fn write_u32(&self, data: &[u32]) -> Result<Vec<u8>, JsValue> {
+        self.validate_write_params(data.len(), 4).map_err(|e| JsValue::from_str(&e))?;
+        self.build().write_u32_to_vec(data).map_err(jerr("write"))
+    }
+    /// Encode `i32` pixel data to a COG. `Int32Array` -> `Uint8Array`.
+    pub fn write_i32(&self, data: &[i32]) -> Result<Vec<u8>, JsValue> {
+        self.validate_write_params(data.len(), 4).map_err(|e| JsValue::from_str(&e))?;
+        self.build().write_i32_to_vec(data).map_err(jerr("write"))
+    }
     /// Encode `f32` pixel data to a COG. `Uint8Array`.
     pub fn write_f32(&self, data: &[f32]) -> Result<Vec<u8>, JsValue> {
         self.validate_write_params(data.len(), 4).map_err(|e| JsValue::from_str(&e))?;
@@ -638,6 +699,88 @@ impl CogBuilder {
     pub fn write_f64(&self, data: &[f64]) -> Result<Vec<u8>, JsValue> {
         self.validate_write_params(data.len(), 8).map_err(|e| JsValue::from_str(&e))?;
         self.build().write_f64_to_vec(data).map_err(jerr("write"))
+    }
+}
+
+// ───────────────────────── Standalone CRS / Projection API ─────────────────────────
+
+fn parse_crs_spec(spec: &str) -> Result<wbprojection::Crs, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("CRS specification cannot be empty".into());
+    }
+    if let Some(code_str) = trimmed
+        .strip_prefix("EPSG:")
+        .or_else(|| trimmed.strip_prefix("epsg:"))
+    {
+        let code = code_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid EPSG code '{trimmed}'"))?;
+        return wbprojection::Crs::from_epsg(code).map_err(|e| format!("CRS '{trimmed}': {e}"));
+    }
+    if let Ok(code) = trimmed.parse::<u32>() {
+        return wbprojection::Crs::from_epsg(code).map_err(|e| format!("CRS EPSG:{code}: {e}"));
+    }
+    if trimmed.starts_with('+') {
+        return wbprojection::from_proj_string(trimmed)
+            .map_err(|e| format!("invalid PROJ string: {e}"));
+    }
+    wbprojection::Crs::from_wkt(trimmed).map_err(|e| format!("invalid WKT CRS: {e}"))
+}
+
+pub(crate) fn reproject_points_inner(
+    points_xy: &[f64],
+    src_crs: &str,
+    dst_crs: &str,
+) -> Result<Vec<f64>, String> {
+    if !points_xy.len().is_multiple_of(2) {
+        return Err("points_xy must have even length [x0,y0,x1,y1,...]".into());
+    }
+    let src = parse_crs_spec(src_crs)?;
+    let dst = parse_crs_spec(dst_crs)?;
+    let mut out = Vec::with_capacity(points_xy.len());
+    for pair in points_xy.as_chunks::<2>().0 {
+        let (tx, ty) = src
+            .transform_to_in_units(pair[0], pair[1], &dst)
+            .map_err(|e| format!("reproject failed for ({}, {}): {e}", pair[0], pair[1]))?;
+        out.push(tx);
+        out.push(ty);
+    }
+    Ok(out)
+}
+
+/// Reproject a flat `[x0,y0,x1,y1,...]` coordinate array from `src_crs` to `dst_crs`.
+///
+/// Each CRS may be an EPSG code (`"EPSG:4326"` or `"4326"`), a PROJ string
+/// (`"+proj=..."`), or an OGC WKT string. Respects projected linear units
+/// (`to_meter`) automatically.
+#[wasm_bindgen]
+pub fn reproject_points(
+    points_xy: &[f64],
+    src_crs: &str,
+    dst_crs: &str,
+) -> Result<Vec<f64>, JsValue> {
+    reproject_points_inner(points_xy, src_crs, dst_crs).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Return metadata about a CRS specification (EPSG code, PROJ string, or WKT)
+/// as JSON: `{"ok":true,"name","is_geographic","is_projected","to_meter","wkt"}`.
+#[wasm_bindgen]
+pub fn crs_info(crs: &str) -> String {
+    match parse_crs_spec(crs) {
+        Ok(c) => {
+            let wkt = c.to_wkt();
+            format!(
+                "{{\"ok\":true,\"name\":{},\"is_geographic\":{},\"is_projected\":{},\"to_meter\":{},\"wkt\":{}}}",
+                json_escape_str(&c.name),
+                c.is_geographic(),
+                c.is_projected(),
+                json_f64(c.to_meter()),
+                json_escape_str(&wkt),
+            )
+        }
+        Err(e) => err_json(&e),
     }
 }
 
@@ -988,5 +1131,55 @@ mod tests {
         assert!(checked_js_u64("offset", 9_007_199_254_740_992).is_err());
         assert!(checked_offset_inner("offset", f64::NAN).is_err());
         assert!(checked_offset_inner("offset", -1.0).is_err());
+    }
+
+    #[test]
+    fn reproject_points_and_crs_info_work() {
+        let info: serde_json::Value = serde_json::from_str(&crs_info("EPSG:3857")).unwrap();
+        assert_eq!(info["ok"], true);
+        assert_eq!(info["is_projected"], true);
+        assert_eq!(info["to_meter"], 1.0);
+
+        let bad: serde_json::Value = serde_json::from_str(&crs_info("EPSG:9999999")).unwrap();
+        assert_eq!(bad["ok"], false);
+
+        let out = reproject_points_inner(&[0.0, 0.0, -75.0, 40.0], "EPSG:4326", "EPSG:3857").unwrap();
+        assert_eq!(out.len(), 4);
+        assert!(out[0].abs() < 1e-6 && out[1].abs() < 1e-6);
+        assert!((out[2] - (-8348961.8)).abs() < 50.0);
+        assert!((out[3] - 4865942.3).abs() < 50.0);
+    }
+
+    #[test]
+    fn cog_builder_integer_writers_and_options_roundtrip() {
+        let mut cb = CogBuilder::new(4, 4, 1);
+        cb.set_tile_size(16);
+        cb.resampling = Some(wbgeotiff::Resampling::Nearest);
+        cb.set_jpeg_quality(80);
+
+        let u16_data: Vec<u16> = (0..16).map(|i| i * 100).collect();
+        let bytes = cb.build().write_u16_to_vec(&u16_data).unwrap();
+        let gt = GeoTiff::from_bytes(&bytes).unwrap();
+        assert_eq!(gt.read_band_u16(0).unwrap(), u16_data);
+
+        let i16_data: Vec<i16> = (-8..8).map(|i| i * 50).collect();
+        let bytes_i16 = cb.build().write_i16_to_vec(&i16_data).unwrap();
+        let gt_i16 = GeoTiff::from_bytes(&bytes_i16).unwrap();
+        assert_eq!(gt_i16.read_band_i16(0).unwrap(), i16_data);
+
+        let i8_data: Vec<i8> = (-8..8).collect();
+        let bytes_i8 = cb.build().write_i8_to_vec(&i8_data).unwrap();
+        let gt_i8 = GeoTiff::from_bytes(&bytes_i8).unwrap();
+        assert_eq!(gt_i8.read_band_i8(0).unwrap(), i8_data);
+
+        let u32_data: Vec<u32> = (0..16).map(|i| i * 100_000).collect();
+        let bytes_u32 = cb.build().write_u32_to_vec(&u32_data).unwrap();
+        let gt_u32 = GeoTiff::from_bytes(&bytes_u32).unwrap();
+        assert_eq!(gt_u32.read_band_u32(0).unwrap(), u32_data);
+
+        let i32_data: Vec<i32> = (-8..8).map(|i| i * 100_000).collect();
+        let bytes_i32 = cb.build().write_i32_to_vec(&i32_data).unwrap();
+        let gt_i32 = GeoTiff::from_bytes(&bytes_i32).unwrap();
+        assert_eq!(gt_i32.read_band_i32(0).unwrap(), i32_data);
     }
 }

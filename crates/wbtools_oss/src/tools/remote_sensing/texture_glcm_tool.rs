@@ -526,9 +526,7 @@ impl Tool for GlcmTextureTool {
         })?;
         let output_path = parse_optional_output_path(args, "output")?;
 
-        let input = Raster::read(&input_path).map_err(|e| {
-            ToolError::Execution(format!("failed reading input raster '{}': {}", input_path, e))
-        })?;
+        let input = crate::tools::read_raster_from_path_or_memory(&input_path)?;
 
         let rows = input.rows as isize;
         let cols = input.cols as isize;

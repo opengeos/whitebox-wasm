@@ -140,7 +140,52 @@ where
     ctx.progress.info(&format!("running {}", spec.id));
 
     let input = load_input_raster(input_path)?;
-    let mut output = Raster::new_like_uninit(&input);
+    let promotes_to_float = matches!(
+        spec.id,
+        "sqrt"
+            | "ln"
+            | "log10"
+            | "log2"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "arsinh"
+            | "arcosh"
+            | "artanh"
+            | "exp"
+            | "exp2"
+            | "reciprocal"
+    );
+    let promotes_unsigned_negate = spec.id == "negate"
+        && matches!(
+            input.data_type,
+            wbraster::DataType::U8
+                | wbraster::DataType::U16
+                | wbraster::DataType::U32
+                | wbraster::DataType::U64
+        );
+    let out_dt = if (promotes_to_float || promotes_unsigned_negate)
+        && !matches!(input.data_type, wbraster::DataType::F32 | wbraster::DataType::F64)
+    {
+        if matches!(input.data_type, wbraster::DataType::I64 | wbraster::DataType::U64) {
+            wbraster::DataType::F64
+        } else {
+            wbraster::DataType::F32
+        }
+    } else {
+        input.data_type
+    };
+    let mut output = if out_dt == input.data_type {
+        Raster::new_like_uninit(&input)
+    } else {
+        crate::tools::output_raster_like(&input, out_dt, input.nodata)
+    };
     let len = output.data.len();
 
     // Use shared kernel: read from input, write to output.

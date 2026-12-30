@@ -76,8 +76,8 @@ Outputs include the interpolated raster and kriging variance, which can be used 
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
@@ -217,8 +217,8 @@ Output includes both interpolated predictions and kriging variance, useful for i
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
@@ -359,8 +359,8 @@ Compare to ordinary kriging when the mean is unknown, or universal kriging when 
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
@@ -516,8 +516,8 @@ Universal kriging is appropriate for continuous spatial phenomena with geographi
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
@@ -658,8 +658,8 @@ Applications include gap-filling in sensor networks, interpolating climate data 
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;

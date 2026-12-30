@@ -6,7 +6,9 @@
 // Phase 3 Week 8+ Tool Implementation (2026-06-04)
 
 use super::*;
-use wbraster::{Raster, RasterFormat};
+use wbraster::RasterFormat;
+#[cfg(test)]
+use wbraster::Raster;
 use wbspatialstats::variogram::{
     EmpiricalVariogramBuilder, VariogramFitter, VariogramModelFamily, 
     compute_cross_variogram, fit_cross_variogram_model,
@@ -77,7 +79,7 @@ impl Tool for OrdinaryCoKrigingTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "primary_points")?;
+        crate::tools::validate_vector_arg(args, "primary_points")?;
         let _ = parse_string_arg(args, "primary_field")?;
         let _ = parse_string_arg(args, "auxiliary_inputs")?;
         let _ = parse_string_arg(args, "auxiliary_fields")?;
@@ -165,7 +167,7 @@ impl Tool for OrdinaryCoKrigingTool {
 
         for aux_file in auxiliary_files.iter().filter(|f| !f.is_empty()) {
             // Try loading as raster first
-            if let Ok(aux_raster) = Raster::read(aux_file) {
+            if let Ok(aux_raster) = crate::tools::read_raster_from_path_or_memory(aux_file) {
                 ctx.progress.info(&format!("  Loading auxiliary raster: {}", aux_file));
                 let mut aux_vals = Vec::new();
 
@@ -259,8 +261,7 @@ impl Tool for OrdinaryCoKrigingTool {
 
         // STEP 7: Load template and predict
         ctx.progress.info("Step 7/8: Loading template raster...");
-        let template = Raster::read(&template_path)
-            .map_err(|e| ToolError::Execution(format!("Failed to load template: {}", e)))?;
+        let template = crate::tools::read_raster_from_path_or_memory(&template_path)?;
 
         let mut output_predictions = template.clone();
         let mut output_variances = template.clone();

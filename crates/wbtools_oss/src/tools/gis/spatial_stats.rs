@@ -725,7 +725,7 @@ Outputs: I statistic, expected I under null hypothesis, variance, z-score, p-val
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let field = parse_string_arg(args, "field")?;
         if field.trim().is_empty() {
             return Err(ToolError::Validation("field must be non-empty".to_string()));
@@ -1194,7 +1194,7 @@ Applications: identifying crime hotspots, disease clusters, pollution zones, or 
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let field = parse_string_arg(args, "field")?;
         if field.trim().is_empty() {
             return Err(ToolError::Validation("field must be non-empty".to_string()));
@@ -1647,7 +1647,7 @@ Applications: identifying retail sales hotspots, disease/crime hotspots, polluti
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let field = parse_string_arg(args, "field")?;
         if field.trim().is_empty() {
             return Err(ToolError::Validation("field must be non-empty".to_string()));
@@ -2169,7 +2169,7 @@ Applications: Testing for ecological clustering, disease cluster detection, spat
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let mode = StudyAreaMode::parse(args)?;
         if matches!(mode, StudyAreaMode::PolygonLayer) {
             let _ = parse_required_vector_path_arg(args, "study_area_polygon")?;
@@ -2393,7 +2393,7 @@ Applications: Disease cluster screening, ecological hotspot detection, retail lo
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let mode = QuadratGridMode::parse(args)?;
         match mode {
             QuadratGridMode::RowsCols => {
@@ -2719,7 +2719,7 @@ Compare to SEM (Spatial Error) when spatial dependence acts through residuals (e
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "response_field")?;
         let _ = parse_string_arg(args, "predictor_fields")?;
         Ok(())
@@ -2937,7 +2937,7 @@ Compare to SAR when spatial dependence operates through the response variable di
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "response_field")?;
         let _ = parse_string_arg(args, "predictor_fields")?;
         Ok(())
@@ -3148,7 +3148,7 @@ Applications: Identifying where relationships break down, detecting market segme
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "response_field")?;
         let _ = parse_string_arg(args, "predictor_fields")?;
         Ok(())
@@ -3357,7 +3357,7 @@ Applications: Disease/crime hotspot mapping (combine with epidemiological/crime 
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let field = parse_string_arg(args, "field")?;
         if field.trim().is_empty() {
             return Err(ToolError::Validation("field must be non-empty".to_string()));
@@ -3560,7 +3560,7 @@ Applications: Crime hotspot mapping, retail sales concentration, pollution zone 
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let field = parse_string_arg(args, "field")?;
         if field.trim().is_empty() {
             return Err(ToolError::Validation("field must be non-empty".to_string()));
@@ -3752,7 +3752,7 @@ impl Tool for SpatialLagRegressionRasterTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "response_field")?;
         let _ = parse_string_arg(args, "predictor_fields")?;
         let _ = parse_vector_path_arg(args, "output")?;
@@ -3940,7 +3940,7 @@ impl Tool for SpatialErrorRegressionRasterTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "response_field")?;
         let _ = parse_string_arg(args, "predictor_fields")?;
         let _ = parse_vector_path_arg(args, "output")?;
@@ -4122,7 +4122,7 @@ impl Tool for GeographicallyWeightedRegressionRasterTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "response_field")?;
         let _ = parse_string_arg(args, "predictor_fields")?;
         let _ = parse_optional_output_path(args, "output_prefix")?;
@@ -4315,7 +4315,7 @@ Applications: Disease risk mapping (spatially variable incidence), species distr
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -4467,7 +4467,7 @@ Applications: Ecology (animal territory or resource clustering detection across 
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -4628,7 +4628,7 @@ Applications: Testing whether observed clustering is statistically significant o
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -4850,7 +4850,7 @@ Applications: Validating fitted Poisson point process models, diagnosing geostat
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }

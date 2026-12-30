@@ -841,6 +841,46 @@ impl CogWriter {
                 });
             }
         }
+        if self.predictor > compression::PREDICTOR_NONE {
+            if matches!(
+                self.compression,
+                Compression::Jpeg | Compression::WebP | Compression::JpegXl
+            ) {
+                return Err(GeoTiffError::CompressionError {
+                    codec: "Predictor",
+                    message: format!(
+                        "TIFF predictor {} cannot be combined with lossy pixel codec {:?}",
+                        self.predictor, self.compression
+                    ),
+                });
+            }
+            match self.predictor {
+                compression::PREDICTOR_HORIZONTAL => {
+                    if !matches!(self.bits_per_sample, 8 | 16 | 32 | 64) {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                compression::PREDICTOR_FLOATING_POINT => {
+                    if self.sample_format != SampleFormat::IeeeFloat
+                        || !matches!(self.bits_per_sample, 16 | 32 | 64)
+                    {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(GeoTiffError::UnsupportedTagValue {
+                        tag: "Predictor",
+                        value: other as u64,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1453,5 +1493,47 @@ mod tests {
         let rt = GeoTiff::from_bytes(&bytes).unwrap();
         assert_eq!(rt.compression(), Compression::Zstd);
         assert_eq!(rt.read_band_f32(0).unwrap(), data);
+    }
+
+    #[test]
+    fn cog_and_geotiff_writers_reject_incompatible_predictors() {
+        let rgb = vec![128u8; 16 * 16 * 3];
+        // Lossy codecs must reject predictors up front rather than corrupting image data.
+        assert!(
+            CogWriter::new(16, 16, 3)
+                .compression(Compression::Jpeg)
+                .predictor(compression::PREDICTOR_HORIZONTAL)
+                .write_u8_to_vec(&rgb)
+                .is_err()
+        );
+        assert!(
+            CogWriter::new(16, 16, 3)
+                .compression(Compression::WebP)
+                .predictor(compression::PREDICTOR_HORIZONTAL)
+                .write_u8_to_vec(&rgb)
+                .is_err()
+        );
+        // Floating-point predictor requires floating-point samples.
+        assert!(
+            CogWriter::new(16, 16, 1)
+                .compression(Compression::Deflate)
+                .predictor(compression::PREDICTOR_FLOATING_POINT)
+                .write_u8_to_vec(&vec![1u8; 256])
+                .is_err()
+        );
+        assert!(
+            crate::GeoTiffWriter::new(16, 16, 1)
+                .compression(Compression::Jpeg)
+                .predictor(compression::PREDICTOR_HORIZONTAL)
+                .write_f32_to_writer(std::io::Cursor::new(Vec::new()), &vec![1.0f32; 256])
+                .is_err()
+        );
+        assert!(
+            crate::GeoTiffWriter::new(16, 16, 1)
+                .compression(Compression::Deflate)
+                .predictor(99)
+                .write_f32_to_writer(std::io::Cursor::new(Vec::new()), &vec![1.0f32; 256])
+                .is_err()
+        );
     }
 }

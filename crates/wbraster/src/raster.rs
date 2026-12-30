@@ -96,23 +96,6 @@ impl std::fmt::Display for DataType {
     }
 }
 
-/// A lightweight read-only view of a single raster band materialized as `f64`.
-///
-/// Provides a bounds-safe [`BandView::get`] that returns the raster's `nodata`
-/// sentinel for out-of-bounds coordinates — the same contract as the legacy
-/// `get_value` accessor, but with a single integer bounds check and a direct
-/// array index instead of per-call type-dispatch overhead.
-///
-/// Obtain via [`Raster::band_view`]. The type is `Send + Sync` and is designed
-/// to be wrapped in `Arc` for sharing across worker threads.
-///
-/// # Hot-loop pattern
-/// ```rust
-/// let view = Arc::new(dem.band_view(0));
-/// // clone the Arc into each worker thread, then in the kernel:
-/// let z  = view.get(row, col);           // center cell
-/// let zn = view.get(row + dy, col + dx); // neighbour – nodata returned for OOB
-/// ```
 /// Returns `true` when `v` matches the raster's `nodata` sentinel under the
 /// precision semantics of `data_type`.
 ///
@@ -130,16 +113,33 @@ pub fn values_match_nodata(v: f64, nodata: f64, data_type: DataType) -> bool {
     (v - nodata).abs() < 1e-10 * nodata.abs().max(1.0)
 }
 
+/// A lightweight read-only view of a single raster band materialized as `f64`.
+///
+/// Provides a bounds-safe [`BandView::get`] that returns the raster's `nodata`
+/// sentinel for out-of-bounds coordinates (the same contract as the legacy
+/// `get_value` accessor, with a single integer bounds check and direct array
+/// indexing instead of per-call type-dispatch overhead).
+///
+/// Obtain via [`Raster::band_view`]. The type is `Send + Sync` and is designed
+/// to be wrapped in `Arc` for sharing across worker threads.
+///
+/// # Hot-loop pattern
+/// ```rust
+/// let view = Arc::new(dem.band_view(0));
+/// // clone the Arc into each worker thread, then in the kernel:
+/// let z  = view.get(row, col);           // center cell
+/// let zn = view.get(row + dy, col + dx); // neighbour - nodata returned for OOB
+/// ```
 #[derive(Debug, Clone)]
-/// A read-only 2-D view of a single raster band.
 pub struct BandView {
-    data:       Vec<f64>,
+    data:      Vec<f64>,
     /// Number of rows in the source band.
-    pub rows:   isize,
+    pub rows:  isize,
     /// Number of columns in the source band.
-    pub cols:   isize,
+    pub cols:  isize,
     /// No-data sentinel value.
     pub nodata: f64,
+    data_type: DataType,
 }
 
 impl BandView {
@@ -157,15 +157,7 @@ impl BandView {
     /// Returns `true` if `v` equals the band's nodata sentinel.
     #[inline]
     pub fn is_nodata(&self, v: f64) -> bool {
-        if self.nodata.is_nan() {
-            v.is_nan()
-        } else {
-            (v - self.nodata).abs() < 1e-10 * self.nodata.abs().max(1.0)
-                || (v.is_finite()
-                    && self.nodata.is_finite()
-                    && (v as f32) == (self.nodata as f32)
-                    && self.nodata.abs() >= 1e30)
-        }
+        values_match_nodata(v, self.nodata, self.data_type)
     }
 
     /// Direct reference to the underlying flat buffer (`row * cols + col` indexing).
@@ -1220,10 +1212,11 @@ impl Raster {
     /// allocation). For all other storage types each cell is converted once.
     pub fn band_view(&self, band: usize) -> BandView {
         BandView {
-            data:   self.band_to_vec_f64(band),
-            rows:   self.rows as isize,
-            cols:   self.cols as isize,
-            nodata: self.nodata,
+            data:      self.band_to_vec_f64(band),
+            rows:      self.rows as isize,
+            cols:      self.cols as isize,
+            nodata:    self.nodata,
+            data_type: self.data_type,
         }
     }
 

@@ -1023,11 +1023,16 @@ mod tests {
     }
 
     #[test]
-    fn map_data_type_accepts_subword_integer_bit_depths() {
-        assert_eq!(map_data_type(gt::SampleFormat::Uint, 15).unwrap(), DataType::U16);
-        assert_eq!(map_data_type(gt::SampleFormat::Uint, 31).unwrap(), DataType::U32);
-        assert_eq!(map_data_type(gt::SampleFormat::Int, 15).unwrap(), DataType::I16);
-        assert_eq!(map_data_type(gt::SampleFormat::Int, 31).unwrap(), DataType::I32);
+    fn map_data_type_rejects_unsupported_subword_bit_depths() {
+        assert_eq!(map_data_type(gt::SampleFormat::Uint, 8).unwrap(), DataType::U8);
+        assert_eq!(map_data_type(gt::SampleFormat::Uint, 16).unwrap(), DataType::U16);
+        assert_eq!(map_data_type(gt::SampleFormat::Uint, 32).unwrap(), DataType::U32);
+        assert_eq!(map_data_type(gt::SampleFormat::Int, 16).unwrap(), DataType::I16);
+        assert_eq!(map_data_type(gt::SampleFormat::Int, 32).unwrap(), DataType::I32);
+        assert!(map_data_type(gt::SampleFormat::Uint, 15).is_err());
+        assert!(map_data_type(gt::SampleFormat::Uint, 31).is_err());
+        assert!(map_data_type(gt::SampleFormat::Int, 15).is_err());
+        assert!(map_data_type(gt::SampleFormat::Int, 31).is_err());
         assert!(map_data_type(gt::SampleFormat::IeeeFloat, 15).is_err());
     }
 }

@@ -298,7 +298,10 @@ impl GeoTiffWriter {
 
     fn validate(&self, n: usize) -> Result<()> {
         let expected = self.width as usize * self.height as usize * self.bands as usize;
-        if n != expected { Err(GeoTiffError::DataSizeMismatch { expected, actual: n }) } else { Ok(()) }
+        if n != expected {
+            return Err(GeoTiffError::DataSizeMismatch { expected, actual: n });
+        }
+        self.validate_compression_settings(self.bands as usize)
     }
 
     // ── Core writer ───────────────────────────────────────────────────────────
@@ -556,6 +559,46 @@ impl GeoTiffWriter {
                     tag: "SamplesPerPixel",
                     value: spp as u64,
                 });
+            }
+        }
+        if self.predictor > compression::PREDICTOR_NONE {
+            if matches!(
+                self.compression,
+                Compression::Jpeg | Compression::WebP | Compression::JpegXl
+            ) {
+                return Err(GeoTiffError::CompressionError {
+                    codec: "Predictor",
+                    message: format!(
+                        "TIFF predictor {} cannot be combined with lossy pixel codec {:?}",
+                        self.predictor, self.compression
+                    ),
+                });
+            }
+            match self.predictor {
+                compression::PREDICTOR_HORIZONTAL => {
+                    if !matches!(self.bits_per_sample, 8 | 16 | 32 | 64) {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                compression::PREDICTOR_FLOATING_POINT => {
+                    if self.sample_format != SampleFormat::IeeeFloat
+                        || !matches!(self.bits_per_sample, 16 | 32 | 64)
+                    {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(GeoTiffError::UnsupportedTagValue {
+                        tag: "Predictor",
+                        value: other as u64,
+                    });
+                }
             }
         }
         Ok(())

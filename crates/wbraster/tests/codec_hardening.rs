@@ -133,3 +133,24 @@ fn hfa_invalid_header_errors_without_shelling_out() {
     fs::write(&bad, b"NOT_AN_HFA_FILE_00000000000000000000000000").unwrap();
     assert!(wbraster::formats::hfa::read(bad.to_str().unwrap()).is_err());
 }
+
+#[test]
+fn band_view_is_nodata_matches_raster_f32_semantics() {
+    let cfg = RasterConfig {
+        cols: 2,
+        rows: 1,
+        bands: 1,
+        x_min: 0.0,
+        y_min: 0.0,
+        cell_size: 1.0,
+        nodata: -9999.9,
+        data_type: DataType::F32,
+        ..Default::default()
+    };
+    let r = Raster::from_data_native(cfg, wbraster::raster::RasterData::F32(vec![-9999.9f32, 42.5f32])).unwrap();
+    let view = r.band_view(0);
+    let stored_nd = view.get(0, 0);
+    assert!(r.is_nodata(stored_nd));
+    assert!(view.is_nodata(stored_nd));
+    assert!(!view.is_nodata(view.get(0, 1)));
+}

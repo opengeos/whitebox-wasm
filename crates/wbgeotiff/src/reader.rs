@@ -1401,6 +1401,7 @@ pub struct StreamingGeoTiff<R: Read + Seek> {
     /// Whether this is a BigTIFF (64-bit offsets).
     pub is_bigtiff: bool,
     byte_order: ByteOrder,
+    stream_len: u64,
 }
 
 impl StreamingGeoTiff<std::io::BufReader<File>> {
@@ -1423,14 +1424,17 @@ impl<R: Read + Seek> StreamingGeoTiff<R> {
         let geo_transform = GeoTiff::parse_geo_transform(&ifd);
         let geo_keys = GeoTiff::parse_geo_keys(&ifd)?;
         let value_transform = GeoTiff::parse_value_transform(&ifd);
+        let mut inner = tiff.into_inner();
+        let stream_len = inner.seek(SeekFrom::End(0)).map_err(GeoTiffError::Io)?;
         Ok(Self {
-            reader: tiff.into_inner(),
+            reader: inner,
             info,
             geo_transform,
             geo_keys,
             value_transform,
             is_bigtiff,
             byte_order,
+            stream_len,
         })
     }
 
@@ -1515,8 +1519,10 @@ impl<R: Read + Seek> StreamingGeoTiff<R> {
             })?;
         let mut out = vec![0u8; out_len];
 
-        match self.info.layout.clone() {
+        match &self.info.layout {
             ImageLayout::Tiled { tile_width, tile_height, offsets, byte_counts } => {
+                let tile_width = *tile_width;
+                let tile_height = *tile_height;
                 let tw = tile_width as usize;
                 let th = tile_height as usize;
                 let tiles_x = self.info.width.div_ceil(tile_width) as usize;
@@ -1543,6 +1549,17 @@ impl<R: Read + Seek> StreamingGeoTiff<R> {
                         })?;
                         if bc == 0 {
                             continue;
+                        }
+                        if bc > compression::MAX_DECOMPRESSED_CHUNK_BYTES as u64
+                            || off.checked_add(bc).map_or(true, |end| end > self.stream_len)
+                        {
+                            return Err(GeoTiffError::CorruptData {
+                                location: "tile".into(),
+                                message: format!(
+                                    "tile byte range {off}..+{bc} exceeds stream length {} or chunk limit",
+                                    self.stream_len
+                                ),
+                            });
                         }
                         let mut raw_chunk = vec![0u8; bc as usize];
                         self.reader.seek(SeekFrom::Start(off)).map_err(GeoTiffError::Io)?;
@@ -1587,7 +1604,7 @@ impl<R: Read + Seek> StreamingGeoTiff<R> {
                 }
             }
             ImageLayout::Stripped { rows_per_strip, offsets, byte_counts } => {
-                let rps = rows_per_strip as usize;
+                let rps = *rows_per_strip as usize;
                 let w = self.info.width as usize;
                 let strips_per_plane = (self.info.height as usize).div_ceil(rps);
                 let plane_base = plane * strips_per_plane;
@@ -1609,6 +1626,17 @@ impl<R: Read + Seek> StreamingGeoTiff<R> {
                     })?;
                     if bc == 0 {
                         continue;
+                    }
+                    if bc > compression::MAX_DECOMPRESSED_CHUNK_BYTES as u64
+                        || off.checked_add(bc).map_or(true, |end| end > self.stream_len)
+                    {
+                        return Err(GeoTiffError::CorruptData {
+                            location: "strip".into(),
+                            message: format!(
+                                "strip byte range {off}..+{bc} exceeds stream length {} or chunk limit",
+                                self.stream_len
+                            ),
+                        });
                     }
                     let expected_strip_bytes = w * strip_rows * chunk_spp * bps;
                     let mut raw_chunk = vec![0u8; bc as usize];
@@ -2876,5 +2904,24 @@ mod tests {
         .unwrap();
         let bb = rotated.bounding_box(4, 2);
         assert_eq!(bb, BoundingBox::new(100.0, 160.0, 120.0, 200.0));
+    }
+
+    #[test]
+    fn streaming_geotiff_rejects_oversized_byte_count_without_oom() {
+        let mut tiled = crate::CogWriter::new(32, 32, 1)
+            .tile_size(16)
+            .write_u8_to_vec(&vec![7u8; 32 * 32])
+            .unwrap();
+        // Patch TileByteCounts[0] to 0x7FFF_FFFF (2 GiB) on a tiny file.
+        set_block_byte_count(&mut tiled, tag::TileByteCounts, 0, 0x7fff_ffff);
+        let mut stream = StreamingGeoTiff::from_reader(std::io::Cursor::new(&tiled)).unwrap();
+        assert!(stream.read_window_bytes(0, 0, 16, 16, 0).is_err());
+
+        // Also verify stripped layout rejects oversized StripByteCounts without OOM.
+        let bands: Vec<Vec<i16>> = (1..4i16).map(|b| vec![b; 16 * 16]).collect();
+        let mut stripped = make_planar_tiff(16, 16, (16, 8), false, 1, &bands);
+        set_block_byte_count(&mut stripped, tag::StripByteCounts, 0, 0x7fff_ffff);
+        let mut s_stream = StreamingGeoTiff::from_reader(std::io::Cursor::new(&stripped)).unwrap();
+        assert!(s_stream.read_window_bytes(0, 0, 16, 8, 0).is_err());
     }
 }

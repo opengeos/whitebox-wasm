@@ -94,21 +94,6 @@ pub(crate) fn is_v3_group(dir: &Path) -> bool {
 /// Falls back to scanning for numeric sub-directories (`0/`, `1/`, ...) when
 /// no `multiscales` attribute block is present, so plain "hand-rolled" pyramid
 /// groups also work.
-fn safe_subpath_v3(base: &Path, rel: &str) -> Option<std::path::PathBuf> {
-    use std::path::Component;
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        return None;
-    }
-    for c in p.components() {
-        match c {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(base.join(p))
-}
-
 pub(crate) fn discover_multiscale_levels_v3(dir: &Path) -> Vec<std::path::PathBuf> {
     // Try OME-NGFF attributes: zarr.json -> attributes.multiscales[0].datasets[].path
     if let Ok(s) = fs::read_to_string(dir.join("zarr.json")) {
@@ -124,7 +109,7 @@ pub(crate) fn discover_multiscale_levels_v3(dir: &Path) -> Vec<std::path::PathBu
                 let paths: Vec<_> = datasets
                     .iter()
                     .filter_map(|d| d.get("path").and_then(Value::as_str))
-                    .filter_map(|p| safe_subpath_v3(dir, p))
+                    .filter_map(|p| super::zarr::safe_subpath(dir, p))
                     .filter(|p| p.join("zarr.json").exists())
                     .collect();
                 if !paths.is_empty() {

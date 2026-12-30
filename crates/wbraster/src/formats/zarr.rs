@@ -114,11 +114,9 @@ fn is_v2_group(dir: &Path) -> bool {
     dir.join(".zgroup").exists()
 }
 
-/// Discover the ordered list of array sub-paths for a v2 multi-scale group.
-///
-/// Tries the OME-NGFF `.zattrs` `multiscales[0].datasets[].path` convention
-/// first; falls back to scanning consecutive numeric sub-directories.
-fn safe_subpath(base: &Path, rel: &str) -> Option<PathBuf> {
+/// Resolve a relative OME-NGFF dataset path within `base`, rejecting absolute
+/// paths and parent-directory (`..`) traversal components.
+pub(crate) fn safe_subpath(base: &Path, rel: &str) -> Option<PathBuf> {
     use std::path::Component;
     let p = Path::new(rel);
     if p.is_absolute() {
@@ -133,6 +131,10 @@ fn safe_subpath(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(base.join(p))
 }
 
+/// Discover the ordered list of array sub-paths for a v2 multi-scale group.
+///
+/// Tries the OME-NGFF `.zattrs` `multiscales[0].datasets[].path` convention
+/// first; falls back to scanning consecutive numeric sub-directories.
 pub(crate) fn discover_multiscale_levels_v2(dir: &Path) -> Vec<PathBuf> {
     // Try OME-NGFF .zattrs: multiscales[0].datasets[].path
     if let Ok(s) = fs::read_to_string(dir.join(".zattrs")) {

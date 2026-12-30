@@ -106,8 +106,18 @@ pub fn list_layers<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
 ///
 /// A layer or field name that contains a NUL character is an error.
 pub fn write<P: AsRef<Path>>(layer: &Layer, path: P) -> Result<()> {
-    let db = layers_to_db(&[layer])?;
-    std::fs::write(path, db.to_bytes()).map_err(GeoError::Io)
+    std::fs::write(path, to_bytes(layer)?).map_err(GeoError::Io)
+}
+
+/// Serialise a single [`Layer`] into GeoPackage bytes in memory.
+pub fn to_bytes(layer: &Layer) -> Result<Vec<u8>> {
+    to_bytes_layers(&[layer])
+}
+
+/// Serialise multiple [`Layer`]s into GeoPackage bytes in memory.
+pub fn to_bytes_layers(layers: &[&Layer]) -> Result<Vec<u8>> {
+    let db = layers_to_db(layers)?;
+    Ok(db.to_bytes())
 }
 
 /// Write multiple layers to a GeoPackage file.
@@ -116,8 +126,7 @@ pub fn write<P: AsRef<Path>>(layer: &Layer, path: P) -> Result<()> {
 /// A layer name with a prefix that SQLite or the GeoPackage format keeps for its
 /// own tables (`sqlite_`, `gpkg_` or `gpkgext_`) gets a leading underscore.
 pub fn write_layers<P: AsRef<Path>>(layers: &[&Layer], path: P) -> Result<()> {
-    let db = layers_to_db(layers)?;
-    std::fs::write(path, db.to_bytes()).map_err(GeoError::Io)
+    std::fs::write(path, to_bytes_layers(layers)?).map_err(GeoError::Io)
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -155,13 +164,20 @@ fn extract_layer(db: &Db, name: &str) -> Result<Layer> {
     let (geom_col, srs_id, geom_type_name) = geometry_column_info(db, name)?;
 
     let mut layer = Layer::new(name);
-    layer.set_crs_epsg(if srs_id > 0 { Some(srs_id as u32) } else { None });
-    layer.set_crs_wkt(
-        spatial_ref_wkt(db, srs_id)
-            .or_else(|| layer.crs_epsg().and_then(crs::ogc_wkt_from_epsg))
-    );
-    if layer.crs_epsg().is_none() {
-        layer.set_crs_epsg(layer.crs_wkt().and_then(crs::epsg_from_wkt_lenient));
+    if let Some(srs_info) = spatial_ref_info(db, srs_id) {
+        if srs_info.organization.eq_ignore_ascii_case("EPSG") && srs_info.org_coordsys_id > 0 {
+            layer.set_crs_epsg(Some(srs_info.org_coordsys_id as u32));
+        } else {
+            layer.set_crs_epsg(None);
+        }
+        layer.set_crs_wkt(
+            srs_info
+                .definition
+                .or_else(|| layer.crs_epsg().and_then(crs::ogc_wkt_from_epsg)),
+        );
+    } else {
+        layer.set_crs_epsg(if srs_id > 0 { Some(srs_id as u32) } else { None });
+        layer.set_crs_wkt(layer.crs_epsg().and_then(crs::ogc_wkt_from_epsg));
     }
     layer.geom_type = parse_geom_type_name(&geom_type_name);
 
@@ -174,23 +190,22 @@ fn extract_layer(db: &Db, name: &str) -> Result<Layer> {
         .map(|(i, n)| (i, n.as_str()))
         .collect();
 
-    // Read all rows for schema inference
-    let all_rows = db.select_all(name)?;
+    // Decode the table once (with rowids) and infer column types from the same rows.
     let all_rows_with_rowid = db.select_all_with_rowid(name)?;
 
     // Infer column types
-    let inferred = infer_types(&all_rows, &attr_cols);
+    let inferred = infer_types_with_rowid(&all_rows_with_rowid, &attr_cols);
     for (_, col_name) in &attr_cols {
         let ft = inferred.get(*col_name).copied().unwrap_or(FieldType::Text);
         layer.add_field(FieldDef::new(*col_name, ft));
     }
 
-    for (feat_idx, (rowid, row)) in all_rows_with_rowid.iter().enumerate() {
+    for (rowid, row) in &all_rows_with_rowid {
         let fid = fid_idx
             .and_then(|i| row.get(i))
             .and_then(|v| v.as_i64())
             .unwrap_or(*rowid)
-            .max(feat_idx as i64) as u64;
+            .max(0) as u64;
 
         let geom = geom_idx
             .and_then(|i| row.get(i))
@@ -236,7 +251,13 @@ fn geometry_column_info(db: &Db, table_name: &str) -> Result<(String, i64, Strin
     Ok(("geom".into(), 4326, "GEOMETRY".into()))
 }
 
-fn spatial_ref_wkt(db: &Db, srs_id: i64) -> Option<String> {
+struct SpatialRefInfo {
+    organization: String,
+    org_coordsys_id: i64,
+    definition: Option<String>,
+}
+
+fn spatial_ref_info(db: &Db, srs_id: i64) -> Option<SpatialRefInfo> {
     if db.table_meta("gpkg_spatial_ref_sys").is_none() {
         return None;
     }
@@ -244,19 +265,35 @@ fn spatial_ref_wkt(db: &Db, srs_id: i64) -> Option<String> {
     let rows = db.select_all_with_rowid("gpkg_spatial_ref_sys").ok()?;
     for (rowid, row) in rows {
         if srs_row_id(rowid, &row) == srs_id {
-            let definition = row.get(4).and_then(|v| v.as_str())?.trim();
-            if definition.is_empty() || definition.eq_ignore_ascii_case("undefined") {
-                return None;
-            }
-            return Some(definition.to_owned());
+            let organization = row
+                .get(2)
+                .and_then(|v| v.as_str())
+                .unwrap_or("NONE")
+                .trim()
+                .to_owned();
+            let org_coordsys_id = row.get(3).and_then(|v| v.as_i64()).unwrap_or(srs_id);
+            let definition = row
+                .get(4)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("undefined"))
+                .map(str::to_owned);
+            return Some(SpatialRefInfo {
+                organization,
+                org_coordsys_id,
+                definition,
+            });
         }
     }
     None
 }
 
-fn infer_types(rows: &[Row], cols: &[(usize, &str)]) -> std::collections::HashMap<String, FieldType> {
+fn infer_types_with_rowid(
+    rows: &[(i64, Row)],
+    cols: &[(usize, &str)],
+) -> std::collections::HashMap<String, FieldType> {
     let mut map: std::collections::HashMap<String, FieldType> = std::collections::HashMap::new();
-    for row in rows {
+    for (_, row) in rows {
         for &(row_idx, col_name) in cols {
             if let Some(sv) = row.get(row_idx) {
                 let ft = match sv {
@@ -394,11 +431,11 @@ fn unique_names(names: &[&str], reserved: &[&str]) -> Vec<String> {
 
 fn write_layer(db: &mut Db, layer: &Layer, table: &str) -> Result<()> {
     let geom_col = "geom";
-    let srs_id  = layer.crs_epsg().unwrap_or(4326) as i64;
+    let (srs_id, org_name, org_code) = resolve_layer_srs_authority(db, layer)?;
     let gt_name = layer.geom_type.map(|g| g.as_str().to_ascii_uppercase())
                        .unwrap_or_else(|| "GEOMETRY".into());
 
-    ensure_srs_row(db, layer, srs_id)?;
+    ensure_srs_row(db, layer, srs_id, &org_name, org_code)?;
 
     // GeoPackage reserves the primary key column name `fid` for row IDs.
     // Skip user schema fields with this name (case-insensitive) to avoid
@@ -458,13 +495,38 @@ fn write_layer(db: &mut Db, layer: &Layer, table: &str) -> Result<()> {
         SqlVal::Int(srs_id),
     ])?;
 
+    // Preserve explicit FIDs when all features carry strictly ascending positive
+    // IDs (SQLite B-tree leaf appends require ascending rowids); if FIDs are
+    // unique positive integers in arbitrary order, store them in the fid column.
+    let strictly_ascending_fids = {
+        let mut prev = 0u64;
+        !layer.features.is_empty()
+            && layer.features.iter().all(|f| {
+                let ok = f.fid > prev && f.fid <= i64::MAX as u64;
+                prev = f.fid;
+                ok
+            })
+    };
+    let unique_positive_fids = !strictly_ascending_fids && {
+        let mut seen = std::collections::HashSet::with_capacity(layer.features.len());
+        !layer.features.is_empty()
+            && layer.features.iter().all(|f| {
+                f.fid > 0 && f.fid <= i64::MAX as u64 && seen.insert(f.fid)
+            })
+    };
+
     // Insert feature rows
     for feat in &layer.features {
         let geom_blob = feat.geometry.as_ref()
             .map(|g| SqlVal::Blob(g.to_gpkg_wkb(srs_id as i32)))
             .unwrap_or(SqlVal::Null);
 
-        let mut row: Vec<SqlVal> = vec![SqlVal::Null, geom_blob]; // fid = NULL → AUTOINCREMENT
+        let fid_col_val = if unique_positive_fids {
+            SqlVal::Int(feat.fid as i64)
+        } else {
+            SqlVal::Null
+        };
+        let mut row: Vec<SqlVal> = vec![fid_col_val, geom_blob];
 
         for (idx, _fd) in &schema_fields {
             let sql_val = feat
@@ -479,29 +541,130 @@ fn write_layer(db: &mut Db, layer: &Layer, table: &str) -> Result<()> {
             row.push(SqlVal::Null);
         }
 
-        db.insert(table, row)?;
+        if strictly_ascending_fids {
+            db.insert_with_rowid(table, feat.fid as i64, row)?;
+        } else {
+            db.insert(table, row)?;
+        }
     }
 
     Ok(())
 }
 
-fn ensure_srs_row(db: &mut Db, layer: &Layer, srs_id: i64) -> Result<()> {
+/// Extract the top-level `AUTHORITY["ORG","CODE"]` or WKT2 `ID["ORG",CODE]` from WKT.
+fn parse_wkt_top_level_authority(wkt: &str) -> Option<(String, i64)> {
+    // Walk to the final top-level child of the root WKT node (depth == 1).
+    let bytes = wkt.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut last_match: Option<(String, i64)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth = depth.saturating_sub(1);
+            } else if depth == 1 {
+                let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let prefix_len = if prev_is_ident {
+                    None
+                } else if bytes
+                    .get(i..i + 10)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"AUTHORITY["))
+                {
+                    Some(10)
+                } else if bytes
+                    .get(i..i + 3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"ID["))
+                {
+                    Some(3)
+                } else {
+                    None
+                };
+                if let Some(plen) = prefix_len {
+                    let start = i + plen;
+                    if let Some(close_rel) = bytes[start..].iter().position(|&c| c == b']') {
+                        if let Ok(inner) = std::str::from_utf8(&bytes[start..start + close_rel]) {
+                            let mut parts = inner.split(',');
+                            if let (Some(org_raw), Some(code_raw)) = (parts.next(), parts.next()) {
+                                let org = org_raw.trim().trim_matches('"').trim();
+                                let code_str = code_raw.trim().trim_matches('"').trim();
+                                if !org.is_empty() {
+                                    if let Ok(code) = code_str.parse::<i64>() {
+                                        last_match = Some((org.to_owned(), code));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    last_match
+}
+
+fn resolve_layer_srs_authority(db: &Db, layer: &Layer) -> Result<(i64, String, i64)> {
+    if let Some(epsg) = layer.crs_epsg() {
+        return Ok((epsg as i64, "EPSG".to_owned(), epsg as i64));
+    }
+    if let Some(wkt) = layer.crs_wkt() {
+        if let Some((org, code)) = parse_wkt_top_level_authority(wkt) {
+            if code > 0 {
+                return Ok((code, org, code));
+            }
+        }
+        // Custom WKT without a numeric authority: allocate a local srs_id >= 100_000.
+        let mut local_id = 100_000i64;
+        if let Ok(rows) = db.select_all_with_rowid("gpkg_spatial_ref_sys") {
+            while rows.iter().any(|(rowid, row)| srs_row_id(*rowid, row) == local_id) {
+                local_id += 1;
+            }
+        }
+        return Ok((local_id, "NONE".to_owned(), local_id));
+    }
+    Ok((4326, "EPSG".to_owned(), 4326))
+}
+
+fn ensure_srs_row(
+    db: &mut Db,
+    layer: &Layer,
+    srs_id: i64,
+    organization: &str,
+    org_coordsys_id: i64,
+) -> Result<()> {
     if srs_id <= 0 || srs_row_exists(db, srs_id)? {
         return Ok(());
     }
 
-    let epsg = srs_id as u32;
-    let definition = layer.crs_wkt().map(|w| w.to_owned())
-        .or_else(|| crs::ogc_wkt_from_epsg(epsg))
+    let is_epsg = organization.eq_ignore_ascii_case("EPSG") && org_coordsys_id > 0;
+    let definition = layer
+        .crs_wkt()
+        .map(|w| w.to_owned())
+        .or_else(|| is_epsg.then(|| crs::ogc_wkt_from_epsg(org_coordsys_id as u32)).flatten())
         .unwrap_or_else(|| "undefined".to_owned());
-    let srs_name = crs::crs_name_from_epsg(epsg)
-        .unwrap_or_else(|| format!("EPSG:{epsg}"));
+    let srs_name = if is_epsg {
+        crs::crs_name_from_epsg(org_coordsys_id as u32)
+            .unwrap_or_else(|| format!("EPSG:{org_coordsys_id}"))
+    } else if !organization.eq_ignore_ascii_case("NONE") {
+        format!("{organization}:{org_coordsys_id}")
+    } else {
+        format!("Custom SRS {srs_id}")
+    };
 
     db.insert("gpkg_spatial_ref_sys", vec![
         SqlVal::Text(srs_name),
         SqlVal::Int(srs_id),
-        SqlVal::Text("EPSG".into()),
-        SqlVal::Int(srs_id),
+        SqlVal::Text(organization.to_owned()),
+        SqlVal::Int(org_coordsys_id),
         SqlVal::Text(definition),
         SqlVal::Null,
     ])?;
@@ -843,6 +1006,56 @@ mod tests {
             decoded_geometries,
             layer.features.len(),
             areas_nonzero
+        );
+    }
+
+    #[test]
+    fn gpkg_preserves_non_epsg_authority_and_explicit_fids() {
+        let esri_wkt = concat!(
+            r#"PROJCS["USA_Contiguous_Albers_Equal_Area_Conic","#,
+            r#"GEOGCS["GCS_North_American_1983",DATUM["D_North_American_1983","#,
+            r#"SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],"#,
+            r#"UNIT["Degree",0.0174532925199433]],PROJECTION["Albers"],"#,
+            r#"PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],"#,
+            r#"PARAMETER["Central_Meridian",-96.0],PARAMETER["Standard_Parallel_1",29.5],"#,
+            r#"PARAMETER["Standard_Parallel_2",45.5],PARAMETER["Latitude_Of_Origin",37.5],"#,
+            r#"UNIT["Meter",1.0],AUTHORITY["ESRI","102003"]]"#
+        );
+        let mut layer = Layer::new("esri_albers")
+            .with_geom_type(GeometryType::Point)
+            .with_crs_wkt(esri_wkt);
+        layer.add_field(FieldDef::new("label", FieldType::Text));
+        layer.push(Feature {
+            fid: 42,
+            geometry: Some(Geometry::point(1000.0, 2000.0)),
+            attributes: vec![FieldValue::Text("albers".into())],
+        });
+
+        let bytes = to_bytes(&layer).expect("gpkg to_bytes");
+        let db = Db::from_bytes(bytes.clone()).expect("sqlite parse");
+        let srs_rows = db.select_all("gpkg_spatial_ref_sys").expect("srs rows");
+        assert!(
+            srs_rows.iter().any(|r| {
+                r.get(2).and_then(|v| v.as_str()) == Some("ESRI")
+                    && r.get(3).and_then(|v| v.as_i64()) == Some(102003)
+            }),
+            "expected ESRI:102003 row in gpkg_spatial_ref_sys"
+        );
+
+        let rt = from_bytes(bytes).expect("gpkg from_bytes");
+        assert_eq!(rt.crs_epsg(), None, "ESRI:102003 must not be mislabeled as EPSG:102003");
+        assert!(
+            rt.crs_wkt().is_some_and(|w| w.contains("USA_Contiguous_Albers_Equal_Area_Conic")),
+            "WKT definition must be preserved"
+        );
+        assert_eq!(rt.features.len(), 1);
+        assert_eq!(rt.features[0].fid, 42, "explicit feature FID should round-trip");
+
+        // Non-ASCII WKT must not panic in top-level authority extraction.
+        let non_ascii_wkt = r#"PROJCS["Réseau Géodésique",GEOGCS["RGF93"],AUTHORITY["IGNF","310024001"]]"#;
+        assert_eq!(
+            parse_wkt_top_level_authority(non_ascii_wkt),
+            Some(("IGNF".to_owned(), 310024001))
         );
     }
 }

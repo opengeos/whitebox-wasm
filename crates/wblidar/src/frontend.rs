@@ -562,12 +562,59 @@ impl PointColumnChunkReader {
         }
 
         let reader = open_streaming_point_reader(path.as_ref())?;
+        Self::from_reader(reader, fields, chunk_size)
+    }
+
+    /// Construct a streaming columnar reader from any [`PointReader`].
+    ///
+    /// # Errors
+    /// Returns an error when `fields` is empty or `chunk_size` is zero.
+    pub fn from_reader(
+        reader: Box<dyn PointReader>,
+        fields: &[PointField],
+        chunk_size: usize,
+    ) -> Result<Self> {
+        if fields.is_empty() {
+            return Err(Error::InvalidValue {
+                field: "fields",
+                detail: "at least one point field must be requested".to_string(),
+            });
+        }
+        if chunk_size == 0 {
+            return Err(Error::InvalidValue {
+                field: "chunk_size",
+                detail: "chunk_size must be greater than zero".to_string(),
+            });
+        }
         Ok(Self {
             reader,
             fields: fields.to_vec(),
             chunk_size,
             scratch: PointRecord::default(),
         })
+    }
+
+    /// Construct a streaming columnar reader directly from in-memory point-cloud bytes
+    /// (LAS, LAZ, COPC, PLY, or E57) without filesystem I/O.
+    ///
+    /// # Errors
+    /// Returns an error when format detection fails, `fields` is empty,
+    /// `chunk_size` is zero, or stream header parsing fails.
+    pub fn from_bytes(
+        bytes: Vec<u8>,
+        format: LidarFormat,
+        fields: &[PointField],
+        chunk_size: usize,
+    ) -> Result<Self> {
+        let cursor = std::io::Cursor::new(bytes);
+        let reader: Box<dyn PointReader> = match format {
+            LidarFormat::Las => Box::new(LasReader::new(cursor)?),
+            LidarFormat::Laz => Box::new(LazReader::new(cursor)?),
+            LidarFormat::Copc => Box::new(CopcReader::new(cursor)?),
+            LidarFormat::Ply => Box::new(PlyReader::new(cursor)?),
+            LidarFormat::E57 => Box::new(E57Reader::new(cursor)?),
+        };
+        Self::from_reader(reader, fields, chunk_size)
     }
 
     /// Read the next chunk of columns.
@@ -619,6 +666,25 @@ pub fn read_columns_chunked<P: AsRef<Path>>(
         chunks.push(chunk);
     }
     Ok(chunks)
+}
+
+/// Read selected fields as columnar (SoA) `f64` arrays directly from in-memory bytes.
+///
+/// # Errors
+/// Returns an error when format decoding fails or `fields` is empty.
+pub fn read_columns_from_bytes(
+    bytes: Vec<u8>,
+    format: LidarFormat,
+    fields: &[PointField],
+) -> Result<Vec<Vec<f64>>> {
+    let mut reader = PointColumnChunkReader::from_bytes(bytes, format, fields, 65_536)?;
+    let mut columns: Vec<Vec<f64>> = fields.iter().map(|_| Vec::new()).collect();
+    while let Some(chunk) = reader.next_chunk()? {
+        for (dst, src) in columns.iter_mut().zip(chunk.into_iter()) {
+            dst.extend(src);
+        }
+    }
+    Ok(columns)
 }
 
 /// Streaming chunk applier that rewrites selected fields from one lidar file

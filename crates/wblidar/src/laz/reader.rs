@@ -167,11 +167,10 @@ pub struct LazReader<R: Read + Seek> {
     buf_pos: usize,
     /// Lazy standard LASzip Point10 chunk decoding state.
     standard_point10_lazy: Option<StandardPoint10LazyState>,
-    /// Fully decoded point cache for supported standard LASzip streams.
-    standard_points: Option<Vec<PointRecord>>,
+    /// Lazy standard LASzip Point14 layered chunk decoding state.
+    standard_point14_lazy: Option<StandardPoint14LazyState>,
     /// Indicates LASzip metadata declares Point14 core item.
     declared_point14_standard: bool,
-    standard_pos: usize,
     total_read: u64,
     point14_partial_events: u64,
     point14_partial_decoded_points: u64,
@@ -181,9 +180,20 @@ pub struct LazReader<R: Read + Seek> {
 #[derive(Debug, Clone)]
 struct StandardPoint10LazyState {
     entries: Vec<LaszipChunkTableEntry>,
-    item_specs: Vec<LaszipItemSpec>,
+    item_specs: std::sync::Arc<[LaszipItemSpec]>,
     point_data_format: PointDataFormat,
     expected_extra_bytes_count: usize,
+    scales: [f64; 3],
+    offsets: [f64; 3],
+    chunk_data_offset: u64,
+    entry_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StandardPoint14LazyState {
+    entries: Vec<LaszipChunkTableEntry>,
+    item_specs: std::sync::Arc<[LaszipItemSpec]>,
+    point_data_format: PointDataFormat,
     scales: [f64; 3],
     offsets: [f64; 3],
     chunk_data_offset: u64,
@@ -195,11 +205,11 @@ impl<R: Read + Seek> LazReader<R> {
     /// position the reader ready to stream points.
     pub fn new(inner: R) -> Result<Self> {
         let mut las = LasReader::new(inner)?;
-        let mut standard_points: Option<Vec<PointRecord>> = None;
         let mut standard_point10_lazy: Option<StandardPoint10LazyState> = None;
-        let mut point14_partial_events = 0u64;
-        let mut point14_partial_decoded_points = 0u64;
-        let mut point14_partial_expected_points = 0u64;
+        let mut standard_point14_lazy: Option<StandardPoint14LazyState> = None;
+        let point14_partial_events = 0u64;
+        let point14_partial_decoded_points = 0u64;
+        let point14_partial_expected_points = 0u64;
 
         // Extract chunk size from LASzip VLR (fall back to standard default).
         let chunk_size = parse_vlr_chunk_size(las.vlrs()).unwrap_or(DEFAULT_CHUNK_SIZE);
@@ -312,7 +322,7 @@ impl<R: Read + Seek> LazReader<R> {
                         if info.has_point10_item() && !info.has_point14_item() {
                             standard_point10_lazy = Some(StandardPoint10LazyState {
                                 entries: entries.clone(),
-                                item_specs: info.items.clone(),
+                                item_specs: std::sync::Arc::from(info.items.clone()),
                                 point_data_format,
                                 expected_extra_bytes_count,
                                 scales,
@@ -321,85 +331,15 @@ impl<R: Read + Seek> LazReader<R> {
                                 entry_index: 0,
                             });
                         } else if info.has_point14_item() {
-                            // Attempt to read entire Point14 file at once using layered decoding.
-                            let mut decoded = Vec::new();
-                            if let Ok(hint) = usize::try_from(total_points) {
-                                let _ = decoded.try_reserve(hint);
-                            }
-                            let mut chunk_data_offset = ptr.data_start + 8;
-                            for entry in entries {
-                                if total_points > 0 && decoded.len() as u64 >= total_points {
-                                    break;
-                                }
-                                if entry.byte_count == 0 {
-                                    continue;
-                                }
-                                let remaining = if total_points > 0 {
-                                    total_points.saturating_sub(decoded.len() as u64)
-                                } else {
-                                    u64::from(chunk_size)
-                                };
-                                let points_in_chunk = if entry.point_count > 0 {
-                                    entry.point_count.min(remaining) as usize
-                                } else {
-                                    u64::from(chunk_size).min(remaining) as usize
-                                };
-                                if points_in_chunk == 0 {
-                                    break;
-                                }
-
-                                let chunk_byte_count = usize::try_from(entry.byte_count).map_err(|_| {
-                                    crate::Error::InvalidValue {
-                                        field: "laz.standard_chunk_byte_count",
-                                        detail: format!("chunk byte_count {} does not fit into usize", entry.byte_count),
-                                    }
-                                })?;
-
-                                let mut chunk_bytes = vec![0u8; chunk_byte_count];
-                                inner.seek(SeekFrom::Start(chunk_data_offset))?;
-                                inner.read_exact(&mut chunk_bytes)?;
-
-                                let (mut chunk_points, already_scaled) = match decode_standard_layered_chunk_point14_v3_with_status(
-                                    &chunk_bytes,
-                                    points_in_chunk,
-                                    &info.items,
-                                    point_data_format,
-                                    scales,
-                                    offsets,
-                                ) {
-                                    Ok((points, status)) => {
-                                        if status.partial && fail_on_partial_point14() {
-                                            return Err(crate::Error::InvalidValue {
-                                                field: "laz.point14.partial",
-                                                detail: format!(
-                                                    "decoded {} of {} points in strict partial-check mode",
-                                                    status.decoded_points, status.expected_points
-                                                ),
-                                            });
-                                        }
-                                        if status.partial {
-                                            point14_partial_events += 1;
-                                            point14_partial_decoded_points += status.decoded_points as u64;
-                                            point14_partial_expected_points += status.expected_points as u64;
-                                        }
-                                        (points, true)
-                                    }
-                                    Err(e) => return Err(e),
-                                };
-
-                                if !already_scaled {
-                                    for pt in &mut chunk_points {
-                                        pt.x = pt.x * scales[0] + offsets[0];
-                                        pt.y = pt.y * scales[1] + offsets[1];
-                                        pt.z = pt.z * scales[2] + offsets[2];
-                                    }
-                                }
-
-                                decoded.append(&mut chunk_points);
-                                chunk_data_offset = chunk_data_offset.saturating_add(entry.byte_count);
-                            }
-
-                            standard_points = Some(decoded);
+                            standard_point14_lazy = Some(StandardPoint14LazyState {
+                                entries: entries.clone(),
+                                item_specs: std::sync::Arc::from(info.items.clone()),
+                                point_data_format,
+                                scales,
+                                offsets,
+                                chunk_data_offset: ptr.data_start + 8,
+                                entry_index: 0,
+                            });
                         } else {
                             return Err(crate::Error::Unimplemented(
                                 "standard LASzip LAZ stream detected, but this item layout is not yet implemented in wblidar standard backend",
@@ -448,12 +388,11 @@ impl<R: Read + Seek> LazReader<R> {
             buffer: Vec::new(),
             buf_pos: 0,
             standard_point10_lazy,
-            standard_points,
+            standard_point14_lazy,
             declared_point14_standard: laszip_info
                 .as_ref()
                 .map(|i| i.has_point14_item() && i.uses_arithmetic_coder())
                 .unwrap_or(false),
-            standard_pos: 0,
             total_read: 0,
             point14_partial_events,
             point14_partial_decoded_points,
@@ -656,12 +595,112 @@ impl<R: Read + Seek> LazReader<R> {
 
 impl<R: Read + Seek> PointReader for LazReader<R> {
     fn read_point(&mut self, out: &mut PointRecord) -> Result<bool> {
-        if let Some(points) = self.standard_points.as_ref() {
-            if self.standard_pos >= points.len() {
+        if self.standard_point14_lazy.is_some() {
+            if self.buf_pos >= self.buffer.len() {
+                let total = self.las.header().point_count();
+                if total > 0 && self.total_read >= total {
+                    return Ok(false);
+                }
+
+                loop {
+                    let (entry, point_data_format, scales, offsets, item_specs, chunk_data_offset) = {
+                        let state = self.standard_point14_lazy.as_mut().expect("state checked above");
+
+                        while state.entry_index < state.entries.len()
+                            && state.entries[state.entry_index].byte_count == 0
+                        {
+                            state.entry_index += 1;
+                        }
+
+                        if state.entry_index >= state.entries.len() {
+                            return Ok(false);
+                        }
+
+                        let entry = state.entries[state.entry_index];
+                        state.entry_index += 1;
+
+                        (
+                            entry,
+                            state.point_data_format,
+                            state.scales,
+                            state.offsets,
+                            std::sync::Arc::clone(&state.item_specs),
+                            state.chunk_data_offset,
+                        )
+                    };
+
+                    let remaining = if total > 0 {
+                        total.saturating_sub(self.total_read)
+                    } else {
+                        u64::from(self.chunk_size)
+                    };
+                    let points_in_chunk = if entry.point_count > 0 {
+                        entry.point_count.min(remaining) as usize
+                    } else {
+                        u64::from(self.chunk_size).min(remaining) as usize
+                    };
+
+                    if points_in_chunk == 0 {
+                        return Ok(false);
+                    }
+
+                    let chunk_byte_count = usize::try_from(entry.byte_count).map_err(|_| {
+                        crate::Error::InvalidValue {
+                            field: "laz.standard_chunk_byte_count",
+                            detail: format!(
+                                "chunk byte_count {} does not fit into usize",
+                                entry.byte_count
+                            ),
+                        }
+                    })?;
+
+                    let mut chunk_bytes = vec![0u8; chunk_byte_count];
+                    self.las
+                        .inner_mut()
+                        .seek(SeekFrom::Start(chunk_data_offset))?;
+                    self.las.inner_mut().read_exact(&mut chunk_bytes)?;
+
+                    let (points, status) = decode_standard_layered_chunk_point14_v3_with_status(
+                        &chunk_bytes,
+                        points_in_chunk,
+                        &item_specs,
+                        point_data_format,
+                        scales,
+                        offsets,
+                    )?;
+                    if status.partial && fail_on_partial_point14() {
+                        return Err(crate::Error::InvalidValue {
+                            field: "laz.point14.partial",
+                            detail: format!(
+                                "decoded {} of {} points in strict partial-check mode",
+                                status.decoded_points, status.expected_points
+                            ),
+                        });
+                    }
+                    if status.partial {
+                        self.point14_partial_events += 1;
+                        self.point14_partial_decoded_points += status.decoded_points as u64;
+                        self.point14_partial_expected_points += status.expected_points as u64;
+                    }
+
+                    self.buffer = points;
+                    if let Some(state) = self.standard_point14_lazy.as_mut() {
+                        state.chunk_data_offset = state.chunk_data_offset.saturating_add(entry.byte_count);
+                    }
+
+                    self.buf_pos = 0;
+                    if !self.buffer.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            if self.buf_pos >= self.buffer.len() {
                 return Ok(false);
             }
-            *out = points[self.standard_pos];
-            self.standard_pos += 1;
+
+            *out = self.buffer[self.buf_pos];
+            self.buf_pos += 1;
             self.total_read += 1;
             return Ok(true);
         }
@@ -696,7 +735,7 @@ impl<R: Read + Seek> PointReader for LazReader<R> {
                             state.expected_extra_bytes_count,
                             state.scales,
                             state.offsets,
-                            state.item_specs.clone(),
+                            std::sync::Arc::clone(&state.item_specs),
                             state.chunk_data_offset,
                         )
                     };
@@ -927,6 +966,59 @@ mod tests {
             assert!((a.x - b.x).abs() < 0.01, "point {i}: x mismatch");
             assert!((a.y - b.y).abs() < 0.01, "point {i}: y mismatch");
             assert!((a.z - b.z).abs() < 0.01, "point {i}: z mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn laz_point14_multi_chunk_compression_levels_and_columnar_bytes() -> crate::Result<()> {
+        use crate::frontend::{LidarFormat, PointColumnChunkReader, PointField};
+        use crate::las::PointDataFormat;
+
+        let n = 120usize;
+        let src = make_points(n);
+        for level in [0u32, 1, 5, 9] {
+            let mut cfg = LazWriterConfig::default();
+            cfg.las.point_data_format = PointDataFormat::Pdrf6;
+            cfg.chunk_size = 30;
+            cfg.compression_level = level;
+
+            let mut cursor = Cursor::new(Vec::<u8>::new());
+            {
+                let mut writer = LazWriter::new(&mut cursor, cfg)?;
+                for p in &src {
+                    writer.write_point(p)?;
+                }
+                writer.finish()?;
+            }
+            let bytes = cursor.into_inner();
+
+            let mut reader = LazReader::new(Cursor::new(bytes.clone()))?;
+            assert!(
+                reader.standard_point14_lazy.is_some(),
+                "Point14 should stream lazily instead of decoding upfront"
+            );
+            let got = reader.read_all()?;
+            assert_eq!(got.len(), n, "level={level}: point count mismatch");
+            for (i, (a, b)) in src.iter().zip(got.iter()).enumerate() {
+                assert!((a.x - b.x).abs() < 0.01, "level={level} pt={i} x mismatch");
+                assert!((a.y - b.y).abs() < 0.01, "level={level} pt={i} y mismatch");
+                assert!((a.z - b.z).abs() < 0.01, "level={level} pt={i} z mismatch");
+            }
+
+            let mut col_reader = PointColumnChunkReader::from_bytes(
+                bytes,
+                LidarFormat::Laz,
+                &[PointField::X, PointField::Z, PointField::Intensity],
+                45,
+            )?;
+            let mut total_rows = 0usize;
+            while let Some(chunk) = col_reader.next_chunk()? {
+                assert_eq!(chunk.len(), 3);
+                assert_eq!(chunk[0].len(), chunk[1].len());
+                total_rows += chunk[0].len();
+            }
+            assert_eq!(total_rows, n);
         }
         Ok(())
     }

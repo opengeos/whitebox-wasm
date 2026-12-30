@@ -86,14 +86,18 @@ impl<W: Write + Seek> LazWriter<W> {
     const LAS_POINT_DATA_FORMAT_OFFSET: u64 = 104;
     const LAS_COMPRESSED_POINT_FORMAT_BIT: u8 = 0x80;
 
-    fn effective_chunk_size(&self) -> usize {
-        let base = self.config.chunk_size.max(1);
+    fn compute_effective_chunk_size(
+        payload_mode: LazPayloadMode,
+        chunk_size: u32,
+        compression_level: u32,
+    ) -> usize {
+        let base = chunk_size.max(1);
 
-        if !matches!(self.payload_mode, LazPayloadMode::StandardPoint14) {
+        if !matches!(payload_mode, LazPayloadMode::StandardPoint14) {
             return base as usize;
         }
 
-        let lvl = self.config.compression_level.min(9);
+        let lvl = compression_level.min(9);
         let tuned = match lvl {
             0 => base / 2,
             1 => (base.saturating_mul(2)) / 3,
@@ -105,6 +109,14 @@ impl<W: Write + Seek> LazWriter<W> {
         };
 
         tuned.max(1) as usize
+    }
+
+    fn effective_chunk_size(&self) -> usize {
+        Self::compute_effective_chunk_size(
+            self.payload_mode,
+            self.config.chunk_size,
+            self.config.compression_level,
+        )
     }
 
     /// Create and initialise a new LAZ writer.  Writes the LAS header, the
@@ -130,10 +142,18 @@ impl<W: Write + Seek> LazWriter<W> {
             ));
         };
 
+        // Compute the effective chunk size BEFORE writing the LASzip VLR so
+        // the VLR chunk_size matches the actual chunks flushed by write_point().
+        let effective_cs = Self::compute_effective_chunk_size(
+            payload_mode,
+            config.chunk_size,
+            config.compression_level,
+        ) as u32;
+
         // Inject the LASzip VLR so readers know this is compressed.
         let laszip_vlr = build_laszip_vlr_for_format_with_extra_bytes(
             config.las.point_data_format,
-            config.chunk_size,
+            effective_cs,
             config.las.extra_bytes_per_point,
         );
         config.las.vlrs.push(laszip_vlr);

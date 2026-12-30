@@ -42,11 +42,11 @@ pub enum E57FieldType {
 impl E57FieldType {
     /// Byte width of the raw storage representation.
     pub fn byte_width(self, minimum: i64, maximum: i64) -> usize {
-        let range = (maximum - minimum) as u64;
         match self {
             E57FieldType::Float    => 8,
             E57FieldType::Float32  => 4,
             E57FieldType::ScaledInteger | E57FieldType::Integer => {
+                let range = maximum.abs_diff(minimum);
                 if range <= 0xFF       { 1 }
                 else if range <= 0xFFFF     { 2 }
                 else if range <= 0xFFFF_FFFF { 4 }
@@ -104,14 +104,69 @@ fn parse_data3d(s: &str) -> PointCloudMeta {
             meta.file_offset  = attr_u64(pts_section, "fileOffset").unwrap_or(0);
             meta.record_count = attr_u64(pts_section, "recordCount").unwrap_or(0);
 
-            // Parse prototype fields
-            for tag in &["Float", "ScaledInteger", "Integer"] {
-                let open = format!("<{tag}");
-                let mut fp = 0;
-                while let Some(fstart) = find_tag(pts_section, &open, fp) {
-                    let field = parse_field_element(pts_section, fstart, tag);
-                    if let Some(f) = field { meta.fields.push(f); }
-                    fp = fstart + 1;
+            // Parse ASTM E2807 <prototype> child elements:
+            // e.g. <cartesianX type="Float" precision="double"/>
+            if let Some(proto_start) = find_tag(pts_section, "<prototype", 0) {
+                if let Some(proto_end) = find_closing(pts_section, "prototype", proto_start) {
+                    let proto_open_end = pts_section[proto_start..]
+                        .find('>')
+                        .map(|i| proto_start + i + 1)
+                        .unwrap_or(proto_end);
+                    let proto_body = &pts_section[proto_open_end..proto_end];
+                    let mut fp = 0usize;
+                    while let Some(rel) = proto_body[fp..].find('<') {
+                        let start = fp + rel;
+                        let rest = &proto_body[start + 1..];
+                        if rest.starts_with('/') || rest.starts_with('!') || rest.starts_with('?') {
+                            fp = proto_body[start..].find('>').map(|i| start + i + 1).unwrap_or(proto_body.len());
+                            continue;
+                        }
+                        let Some(gt_rel) = proto_body[start..].find('>') else { break; };
+                        let elem = &proto_body[start..start + gt_rel + 1];
+                        let tag_name: String = rest
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != '/' && *c != '>')
+                            .collect();
+                        if let Some(ty) = attr_str(elem, "type") {
+                            let dtype = match ty.as_str() {
+                                "Float" => {
+                                    if attr_str(elem, "precision").as_deref() == Some("single") {
+                                        Some(E57FieldType::Float32)
+                                    } else {
+                                        Some(E57FieldType::Float)
+                                    }
+                                }
+                                "ScaledInteger" => Some(E57FieldType::ScaledInteger),
+                                "Integer" => Some(E57FieldType::Integer),
+                                _ => None,
+                            };
+                            if let Some(dtype) = dtype {
+                                let name = attr_str(elem, "name").unwrap_or(tag_name);
+                                meta.fields.push(E57Field {
+                                    name,
+                                    dtype,
+                                    scale: attr_f64(elem, "scale").unwrap_or(1.0),
+                                    offset: attr_f64(elem, "offset").unwrap_or(0.0),
+                                    minimum: attr_i64(elem, "minimum").unwrap_or(i64::MIN),
+                                    maximum: attr_i64(elem, "maximum").unwrap_or(i64::MAX),
+                                });
+                            }
+                        }
+                        fp = start + gt_rel + 1;
+                    }
+                }
+            }
+
+            // Legacy fallback for <Float name="..."> style prototypes.
+            if meta.fields.is_empty() {
+                for tag in &["Float", "ScaledInteger", "Integer"] {
+                    let open = format!("<{tag}");
+                    let mut fp = 0;
+                    while let Some(fstart) = find_tag(pts_section, &open, fp) {
+                        let field = parse_field_element(pts_section, fstart, tag);
+                        if let Some(f) = field { meta.fields.push(f); }
+                        fp = fstart + 1;
+                    }
                 }
             }
         }
@@ -256,4 +311,46 @@ fn attr_i64(elem: &str, attr: &str) -> Option<i64> {
 }
 fn attr_f64(elem: &str, attr: &str) -> Option<f64> {
     attr_str(elem, attr)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use crate::e57::{E57Reader, E57Writer, E57WriterConfig};
+    use crate::io::{PointReader, PointWriter};
+    use crate::point::PointRecord;
+
+    #[test]
+    fn e57_write_read_roundtrip_astm_prototype() -> crate::Result<()> {
+        let mut cursor = Cursor::new(Vec::<u8>::new());
+        {
+            let mut writer = E57Writer::new(&mut cursor, E57WriterConfig::default());
+            writer.write_point(&PointRecord {
+                x: 10.25,
+                y: -20.5,
+                z: 3.75,
+                intensity: 1000,
+                ..PointRecord::default()
+            })?;
+            writer.write_point(&PointRecord {
+                x: 11.5,
+                y: -19.25,
+                z: 4.0,
+                intensity: 2000,
+                ..PointRecord::default()
+            })?;
+            writer.finish()?;
+        }
+
+        cursor.set_position(0);
+        let mut reader = E57Reader::new(&mut cursor)?;
+        let pts = reader.read_all()?;
+        assert_eq!(pts.len(), 2);
+        assert!((pts[0].x - 10.25).abs() < 1e-6);
+        assert!((pts[0].y + 20.5).abs() < 1e-6);
+        assert!((pts[0].z - 3.75).abs() < 1e-6);
+        assert!((pts[1].x - 11.5).abs() < 1e-6);
+        Ok(())
+    }
 }

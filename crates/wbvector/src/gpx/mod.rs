@@ -38,8 +38,18 @@ pub fn write<P: AsRef<Path>>(layer: &Layer, path: P) -> Result<()> {
     std::fs::write(path, to_string(layer)?.as_bytes()).map_err(GeoError::Io)
 }
 
-/// Serialize a [`Layer`] to GPX string.
+/// Serialize a [`Layer`] to GPX string (WGS84 lon/lat per GPX 1.1 specification).
 pub fn to_string(layer: &Layer) -> Result<String> {
+    let reprojected;
+    let layer = if layer.crs_epsg().is_some_and(|e| e != 4326)
+        || (layer.crs_epsg().is_none() && layer.crs_wkt().is_some())
+    {
+        reprojected = crate::reproject::layer_to_epsg(layer, 4326)?;
+        &reprojected
+    } else {
+        layer
+    };
+
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str(
@@ -59,19 +69,26 @@ pub fn to_string(layer: &Layer) -> Result<String> {
             .unwrap_or("");
 
         let write_as_track = matches!(feat.geometry, Some(Geometry::MultiLineString(_))) || kind.eq_ignore_ascii_case("trk");
-        let write_as_waypoint = matches!(feat.geometry, Some(Geometry::Point(_))) && kind.eq_ignore_ascii_case("wpt");
+        let write_as_waypoint = matches!(feat.geometry, Some(Geometry::Point(_))) && !kind.eq_ignore_ascii_case("rte");
 
         match feat.geometry.as_ref() {
             Some(Geometry::Point(c)) => {
                 if write_as_waypoint {
                     out.push_str(&format!("  <wpt lat=\"{}\" lon=\"{}\">\n", c.y, c.x));
+                    if let Some(z) = c.z {
+                        out.push_str(&format!("    <ele>{}</ele>\n", z));
+                    }
                     write_common_gpx_fields(&mut out, feat, layer, name_idx, desc_idx, time_idx, type_idx, 4);
                     write_extension_fields(&mut out, feat, layer, &[name_idx, desc_idx, time_idx, type_idx, kind_idx], 4);
                     out.push_str("  </wpt>\n");
                 } else {
                     out.push_str("  <rte>\n");
                     write_common_gpx_fields(&mut out, feat, layer, name_idx, desc_idx, time_idx, type_idx, 4);
-                    out.push_str(&format!("    <rtept lat=\"{}\" lon=\"{}\"/>\n", c.y, c.x));
+                    if let Some(z) = c.z {
+                        out.push_str(&format!("    <rtept lat=\"{}\" lon=\"{}\"><ele>{}</ele></rtept>\n", c.y, c.x, z));
+                    } else {
+                        out.push_str(&format!("    <rtept lat=\"{}\" lon=\"{}\"/>\n", c.y, c.x));
+                    }
                     write_extension_fields(&mut out, feat, layer, &[name_idx, desc_idx, time_idx, type_idx, kind_idx], 4);
                     out.push_str("  </rte>\n");
                 }
@@ -881,5 +898,33 @@ mod tests {
         let layer = parse_str(gpx).unwrap();
         assert_eq!(layer.features[0].get(&layer.schema, "surface").unwrap().as_str(), Some("gravel"));
         assert_eq!(layer.features[0].get(&layer.schema, "difficulty").unwrap().as_i64(), Some(2));
+    }
+
+    #[test]
+    fn points_default_to_wpt_with_ele_and_reproject_to_wgs84() {
+        let mut layer = Layer::new("peaks")
+            .with_geom_type(GeometryType::Point)
+            .with_crs_epsg(3857);
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        // Web Mercator (~0, 0) with Z elevation = 123.5
+        layer
+            .add_feature(
+                Some(Geometry::point_z(111_319.49079327357, 0.0, 123.5)),
+                &[("name", "Summit".into())],
+            )
+            .unwrap();
+
+        let xml = to_string(&layer).unwrap();
+        assert!(xml.contains("<wpt "), "Point layer should default to <wpt>");
+        assert!(xml.contains("<ele>123.5</ele>"), "Z coordinate should emit <ele>");
+        let parsed = parse_str(&xml).unwrap();
+        assert_eq!(parsed.len(), 1);
+        if let Some(Geometry::Point(c)) = &parsed.features[0].geometry {
+            assert!((c.x - 1.0).abs() < 1e-4, "expected ~1.0 lon, got {}", c.x);
+            assert!(c.y.abs() < 1e-4, "expected ~0.0 lat, got {}", c.y);
+            assert_eq!(c.z, Some(123.5));
+        } else {
+            panic!("expected Point");
+        }
     }
 }

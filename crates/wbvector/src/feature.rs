@@ -541,6 +541,20 @@ impl Layer {
                 .map_or(false, |b| b.intersects(query)))
             .collect()
     }
+
+    /// Return a new [`Layer`] containing clones of features whose geometry bbox intersects `query`.
+    pub fn filter_bbox(&self, query: &BBox) -> Layer {
+        let mut out = Layer {
+            name: self.name.clone(),
+            geom_type: self.geom_type,
+            crs: self.crs.clone(),
+            schema: self.schema.clone(),
+            features: self.features_in_bbox(query).into_iter().cloned().collect(),
+            extent: None,
+        };
+        let _ = out.bbox();
+        out
+    }
 }
 
 impl std::ops::Index<usize> for Layer {

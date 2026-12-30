@@ -419,7 +419,16 @@ fn write_or_store_vector_output(layer: &wbvector::Layer, output_path: &str) -> R
 				.map_err(|e| ToolError::Execution(format!("cannot create output directory: {}", e)))?;
 		}
 	}
-	let fmt = wbvector::VectorFormat::detect(output_path).unwrap_or(wbvector::VectorFormat::GeoJson);
+	let lower = output_path.to_ascii_lowercase();
+	let fmt = match wbvector::VectorFormat::detect(output_path) {
+		Ok(fmt) => fmt,
+		Err(_) if lower.ends_with(".parquet") || lower.ends_with(".geoparquet") => {
+			return Err(ToolError::Validation(
+				"GeoParquet (.parquet) output is not supported in this build (requires the 'geoparquet' feature)".to_string(),
+			));
+		}
+		Err(_) => wbvector::VectorFormat::GeoJson,
+	};
 	wbvector::write(layer, output_path, fmt)
 		.map_err(|e| ToolError::Execution(format!("failed writing output vector: {}", e)))?;
 	Ok(output_path.to_string())

@@ -279,7 +279,7 @@ fn parse_start_tag(raw: &str, offset: usize) -> Result<(String, HashMap<String, 
             msg: format!("unterminated attribute '{}'", key),
         })?;
         let val = decode_entities(&rest[..end]);
-        attrs.insert(key.to_owned(), val.to_owned());
+        attrs.insert(key.to_owned(), val.into_owned());
         rest = rest[end + 1..].trim_start();
     }
     Ok((name.to_owned(), attrs))
@@ -314,14 +314,41 @@ fn local_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-fn decode_entities(s: &str) -> &str {
-    if !(s.contains('&')) {
-        return s;
+fn decode_entities(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('&') {
+        return std::borrow::Cow::Borrowed(s);
     }
-    // Avoid allocation for the common case in this crate. For the uncommon
-    // entity case we return the original text and rely on plain data usage.
-    // Writer always escapes output, so round-trips remain stable.
-    s
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        if let Some(semi) = rest.find(';') {
+            let ent = &rest[..semi];
+            let decoded: Option<char> = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => {
+                    ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -515,9 +542,21 @@ fn parse_geometry(node: &XmlNode) -> Result<Geometry> {
     }
 }
 
+fn srs_dimension_of(node: &XmlNode, parent: Option<&XmlNode>) -> Option<usize> {
+    let parse_dim = |n: &XmlNode| -> Option<usize> {
+        n.attrs
+            .iter()
+            .find(|(k, _)| local_name(k) == "srsDimension")
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .filter(|&d| d == 2 || d == 3)
+    };
+    parse_dim(node).or_else(|| parent.and_then(parse_dim))
+}
+
 fn parse_point(node: &XmlNode) -> Result<Coord> {
     if let Some(pos) = node.child_by_local("pos") {
-        let cs = parse_coord_list(&pos.text)?;
+        let dim = srs_dimension_of(pos, Some(node));
+        let cs = parse_coord_list_with_dim(&pos.text, dim, true)?;
         return cs.first().cloned().ok_or_else(|| GeoError::GmlParse {
             offset: 0,
             msg: "empty gml:pos".into(),
@@ -535,11 +574,13 @@ fn parse_point(node: &XmlNode) -> Result<Coord> {
 
 fn parse_line_string(node: &XmlNode) -> Result<Vec<Coord>> {
     if let Some(pos_list) = node.child_by_local("posList") {
-        return parse_coord_list(&pos_list.text);
+        let dim = srs_dimension_of(pos_list, Some(node));
+        return parse_coord_list_with_dim(&pos_list.text, dim, false);
     }
     let mut out = Vec::new();
     for p in node.children_by_local("pos") {
-        let mut cs = parse_coord_list(&p.text)?;
+        let dim = srs_dimension_of(p, Some(node));
+        let mut cs = parse_coord_list_with_dim(&p.text, dim, true)?;
         out.append(&mut cs);
     }
     if !out.is_empty() {
@@ -561,11 +602,13 @@ fn parse_ring(node: &XmlNode) -> Result<Ring> {
         })?
     };
     let mut cs = if let Some(pos_list) = ring.child_by_local("posList") {
-        parse_coord_list(&pos_list.text)?
+        let dim = srs_dimension_of(pos_list, Some(ring)).or_else(|| srs_dimension_of(node, None));
+        parse_coord_list_with_dim(&pos_list.text, dim, false)?
     } else {
         let mut out = Vec::new();
         for p in ring.children_by_local("pos") {
-            out.extend(parse_coord_list(&p.text)?);
+            let dim = srs_dimension_of(p, Some(ring)).or_else(|| srs_dimension_of(node, None));
+            out.extend(parse_coord_list_with_dim(&p.text, dim, true)?);
         }
         if out.is_empty() {
             return Err(GeoError::GmlParse { offset: 0, msg: "LinearRing missing pos/posList".into() });
@@ -652,7 +695,7 @@ fn parse_geometry_collection(node: &XmlNode) -> Result<Geometry> {
     Ok(Geometry::GeometryCollection(geoms))
 }
 
-fn parse_coord_list(text: &str) -> Result<Vec<Coord>> {
+fn parse_coord_list_with_dim(text: &str, explicit_dim: Option<usize>, single_pos: bool) -> Result<Vec<Coord>> {
     let nums: Vec<f64> = text
         .split_whitespace()
         .map(|v| {
@@ -667,7 +710,13 @@ fn parse_coord_list(text: &str) -> Result<Vec<Coord>> {
         return Ok(Vec::new());
     }
 
-    let dim = if nums.len() % 3 == 0 { 3 } else { 2 };
+    let dim = explicit_dim.unwrap_or_else(|| {
+        if single_pos && nums.len() == 3 {
+            3
+        } else {
+            2
+        }
+    });
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 1 < nums.len() {
@@ -1011,5 +1060,34 @@ mod tests {
         let roundtrip = parse_str(&xml).unwrap();
         assert_eq!(roundtrip.crs_epsg(), Some(4326));
         assert!(roundtrip.crs_wkt().map(|w| !w.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn decodes_xml_entities_and_3d_srs_dimension() {
+        let xml = r#"
+<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml">
+  <gml:featureMember>
+    <feature>
+      <name>A &amp; B &lt;3&gt; &#x27;ok&#x27;</name>
+      <gml:LineString srsDimension="3">
+        <gml:posList>1 2 10 3 4 20 5 6 30</gml:posList>
+      </gml:LineString>
+    </feature>
+  </gml:featureMember>
+</gml:FeatureCollection>
+"#;
+        let layer = parse_str(xml).unwrap();
+        assert_eq!(
+            layer.features[0].get(&layer.schema, "name").unwrap(),
+            &FieldValue::Text("A & B <3> 'ok'".into())
+        );
+        match &layer.features[0].geometry {
+            Some(Geometry::LineString(pts)) => {
+                assert_eq!(pts.len(), 3, "3D posList of 9 numbers must yield 3 vertices");
+                assert_eq!(pts[0], Coord::xyz(1.0, 2.0, 10.0));
+                assert_eq!(pts[2], Coord::xyz(5.0, 6.0, 30.0));
+            }
+            other => panic!("expected 3D LineString, got {:?}", other),
+        }
     }
 }

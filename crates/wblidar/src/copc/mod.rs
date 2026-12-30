@@ -12,7 +12,7 @@ pub mod reader;
 pub mod writer;
 
 pub use hierarchy::{CopcEntry, CopcHierarchy, VoxelKey};
-pub use range_io::{ByteRangeSource, CachedRangeSource, LocalFileRangeSource};
+pub use range_io::{ByteRangeSource, CachedRangeSource, CallbackRangeSource, LocalFileRangeSource};
 #[cfg(feature = "copc-http")]
 pub use range_io::HttpRangeSource;
 pub use reader::{CopcHierarchyParseMode, CopcReader};

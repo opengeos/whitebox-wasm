@@ -216,7 +216,7 @@
     const tout = document.getElementById("tout"), tdl = document.getElementById("tdl");
     let wasiMod = null, shimMod = null;
     async function loadWasi() {
-      if (!shimMod) shimMod = await import("https://esm.sh/@bjorn3/browser_wasi_shim@0.4.2");
+      if (!shimMod) shimMod = await import(`./vendor/browser_wasi_shim/index.js?v=${V}`);
       if (!wasiMod) {
         tout.textContent = "Downloading WASI runtime (whitebox-cli.wasm, ~5 MB gzipped)…";
         wasiMod = await WebAssembly.compileStreaming(fetch(`./whitebox-cli.wasm?v=${V}`));

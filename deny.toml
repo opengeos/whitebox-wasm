@@ -38,3 +38,16 @@ exceptions = [
 # Check the workspace's own crates too: they are vendored, and their declared
 # licenses are what downstream license checks read.
 ignore = false
+
+[advisories]
+# Fail CI on any security vulnerability or soundness advisory. Ignore only
+# unmaintained-crate notices for transitive dependencies that have no drop-in
+# replacement in the current dependency tree.
+ignore = [
+    # bincode 2.0.1 (used by wbtools_oss): unmaintained notice, no security issue.
+    "RUSTSEC-2025-0141",
+    # chrono 0.4.x (used by arrow-array/parquet and wbtools_oss): unmaintained notice.
+    "RUSTSEC-2026-0543",
+    # paste 1.0.15 (used by nalgebra/simba and rav1e): unmaintained notice.
+    "RUSTSEC-2024-0436",
+]

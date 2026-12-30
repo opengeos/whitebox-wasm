@@ -9,45 +9,58 @@ jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-      - uses: actions/setup-node@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
+        with:
+          tool: wasm-pack
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
-      - name: cargo test (host)
-        # Scope to our crates; the vendored wbprojection ships an authoritative
-        # EPSG/datum fixture suite that needs data files we don't vendor.
-        run: cargo test -p wbgeotiff -p wbvector -p whitebox-wasm
+      - name: cargo test (host crates)
+        run: >-
+          cargo test
+          -p wbcore
+          -p wbgeotiff
+          -p wbhdf
+          -p wblidar
+          -p wbspatialstats
+          -p wbtopology
+          -p wbvector
+          -p whitebox-cli
+          -p whitebox-wasm
+      - name: cargo test (wbraster integration)
+        run: cargo test -p wbraster --test codec_hardening
       - name: cargo test (wbprojection)
         # Two tests read authoritative fixture files that are not vendored.
         run: >-
           cargo test -p wbprojection --lib --
           --skip us_nsrs2007_to_nad83_2011_template_fixture_is_parseable
           --skip epsg_csrs_utm_active_and_realization_codes_roundtrip
-      - name: cargo test (expression tools)
-        # The evaluator behind the raster, vector and LiDAR expression tools.
-        run: cargo test -p wbtools_oss --lib expression
-      - name: cargo test (raster filters)
-        run: cargo test -p wbtools_oss --lib phase3_filters
-      - name: cargo test (HTML reports)
-        run: cargo test -p wbtools_oss --lib rendering
+      - name: cargo test (wbtools_oss)
+        run: cargo test -p wbtools_oss --lib
       - name: wasm-pack build
         run: wasm-pack build crates/whitebox-wasm --release --target web --out-dir pkg
+      - name: Check JS/TS tool wrapper syntax
+        run: |
+          node --check crates/whitebox-wasm/tools.mjs
+          node --check scripts/finalize-pkg.mjs
+          test -s crates/whitebox-wasm/tools.d.ts
       - name: Node smoke test
         run: node examples/node-demo.mjs
   licenses:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
           tool: cargo-deny,cargo-about
       - name: Dependency licenses
         run: cargo deny --locked check licenses
+      - name: Security advisories
+        run: cargo deny --locked check advisories
       - name: Third-party notices
         run: python3 scripts/third_party_notices.py "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"

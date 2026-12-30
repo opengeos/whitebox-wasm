@@ -953,9 +953,63 @@ fn clean_geometry(geometry: &Geometry) -> Option<Geometry> {
 fn field_value_as_f64(value: &FieldValue) -> Option<f64> {
     match value {
         FieldValue::Integer(v) => Some(*v as f64),
-        FieldValue::Float(v) => Some(*v),
+        FieldValue::Float(v) if v.is_finite() => Some(*v),
         _ => None,
     }
+}
+
+fn resolve_burn_field(layer: &Layer, field_arg: Option<&str>) -> Result<(bool, Option<usize>, String), ToolError> {
+    let field_name = match field_arg {
+        Some(raw) if !raw.trim().is_empty() => raw,
+        _ => "FID",
+    };
+    if field_name.eq_ignore_ascii_case("FID") {
+        return Ok((true, None, field_name.to_string()));
+    }
+    let idx = layer.schema.field_index(field_name).ok_or_else(|| {
+        ToolError::Validation(format!(
+            "field '{field_name}' does not exist in input vector layer"
+        ))
+    })?;
+    Ok((false, Some(idx), field_name.to_string()))
+}
+
+fn centered_grid_for_bbox(
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    cell_size: f64,
+) -> (f64, f64, usize, usize) {
+    let x_min = min_x - 0.5 * cell_size;
+    let y_min = min_y - 0.5 * cell_size;
+    let mut cols = ((max_x - x_min) / cell_size).floor().max(0.0) as usize + 1;
+    if x_min + cols as f64 * cell_size <= max_x {
+        cols += 1;
+    }
+    let mut rows = ((max_y - y_min) / cell_size).floor().max(0.0) as usize + 1;
+    if y_min + rows as f64 * cell_size <= max_y {
+        rows += 1;
+    }
+    (x_min, y_min, cols, rows)
+}
+
+fn world_to_pixel_inclusive(raster: &Raster, x: f64, y: f64) -> Option<(isize, isize)> {
+    if !x.is_finite() || !y.is_finite() || raster.cols == 0 || raster.rows == 0 {
+        return None;
+    }
+    let x_max = raster.x_max();
+    let y_max = raster.y_max();
+    if x < raster.x_min || x > x_max || y < raster.y_min || y > y_max {
+        return None;
+    }
+    let col = ((x - raster.x_min) / raster.cell_size_x)
+        .floor()
+        .clamp(0.0, (raster.cols - 1) as f64) as isize;
+    let row = ((y_max - y) / raster.cell_size_y)
+        .floor()
+        .clamp(0.0, (raster.rows - 1) as f64) as isize;
+    Some((col, row))
 }
 
 fn feature_points(geometry: &Geometry) -> Vec<(f64, f64)> {
@@ -1382,7 +1436,7 @@ fn find_best_snap_candidate(
     best
 }
 
-fn rasterize_segment(raster: &mut Raster, start: &Coord, end: &Coord, value: f64) {
+fn rasterize_segment(raster: &mut Raster, start: &Coord, end: &Coord, value: f64) -> bool {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
     let sx = raster.cell_size_x.abs().max(f64::EPSILON);
@@ -1390,14 +1444,17 @@ fn rasterize_segment(raster: &mut Raster, start: &Coord, end: &Coord, value: f64
     let steps = ((dx.abs() / sx).max(dy.abs() / sy).ceil() as usize)
         .saturating_mul(2)
         .max(1);
+    let mut touched = false;
     for step in 0..=steps {
         let t = step as f64 / steps as f64;
         let x = start.x + t * dx;
         let y = start.y + t * dy;
-        if let Some((col, row)) = raster.world_to_pixel(x, y) {
+        if let Some((col, row)) = world_to_pixel_inclusive(raster, x, y) {
             raster.set_unchecked(0, row, col, value);
+            touched = true;
         }
     }
+    touched
 }
 
 fn ring_signed_area(points: &[(f64, f64)]) -> f64 {
@@ -4907,7 +4964,7 @@ impl Tool for VectorLinesToRasterTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input_path = parse_vector_path_arg(args, "input")?;
         let output_path = parse_optional_output_path(args, "output")?;
-        let field_name = parse_optional_string(args, "field")?.unwrap_or("FID");
+        let field_arg = parse_optional_string(args, "field")?;
         let zero_background = args.get("zero_background").and_then(|v| v.as_bool()).unwrap_or(false);
         let cell_size = parse_optional_f64(args, "cell_size")?.unwrap_or(0.0);
         let base_path = parse_optional_string(args, "base")?;
@@ -4927,12 +4984,7 @@ impl Tool for VectorLinesToRasterTool {
 
         let nodata = -32768.0;
         let background = if zero_background { 0.0 } else { nodata };
-        let use_fid = field_name.eq_ignore_ascii_case("FID");
-        let field_idx = if use_fid {
-            None
-        } else {
-            input.schema.field_index(field_name)
-        };
+        let (use_fid, field_idx, field_name) = resolve_burn_field(&input, field_arg)?;
         let data_type = if use_fid { DataType::I32 } else { DataType::F32 };
 
         let mut output = if let Some(base) = base_path {
@@ -4959,14 +5011,14 @@ impl Tool for VectorLinesToRasterTool {
             if auto_cs <= 0.0 {
                 auto_cs = ((bbox.max_x - bbox.min_x).max(bbox.max_y - bbox.min_y) / 500.0).max(1e-9);
             }
-            let cols = ((bbox.max_x - bbox.min_x) / auto_cs).ceil().max(1.0) as usize;
-            let rows = ((bbox.max_y - bbox.min_y) / auto_cs).ceil().max(1.0) as usize;
+            let (x_min, y_min, cols, rows) =
+                centered_grid_for_bbox(bbox.min_x, bbox.max_x, bbox.min_y, bbox.max_y, auto_cs);
             Raster::new(RasterConfig {
                 cols,
                 rows,
                 bands: 1,
-                x_min: bbox.min_x,
-                y_min: bbox.min_y,
+                x_min,
+                y_min,
                 cell_size: auto_cs,
                 cell_size_y: Some(auto_cs),
                 nodata,
@@ -4982,6 +5034,8 @@ impl Tool for VectorLinesToRasterTool {
 
         let total = input.features.len().max(1) as f64;
         let coalescer = PercentCoalescer::new(1, 99);
+        let mut skipped_no_value = 0usize;
+        let mut skipped_outside = 0usize;
         for (feat_idx, feature) in input.features.iter().enumerate() {
             let Some(geometry) = &feature.geometry else {
                 continue;
@@ -4989,27 +5043,49 @@ impl Tool for VectorLinesToRasterTool {
             let burn_value = if use_fid {
                 feat_idx as f64 + 1.0
             } else if let Some(idx) = field_idx {
-                feature
-                    .attributes
-                    .get(idx)
-                    .and_then(field_value_as_f64)
-                    .unwrap_or(feat_idx as f64 + 1.0)
+                match feature.attributes.get(idx).and_then(field_value_as_f64) {
+                    Some(v) => v,
+                    None => {
+                        skipped_no_value += 1;
+                        coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
+                        continue;
+                    }
+                }
             } else {
-                feat_idx as f64 + 1.0
+                unreachable!("non-FID field must resolve to a schema index")
             };
 
             let mut parts: Vec<Vec<Coord>> = Vec::new();
             geometry_line_parts(geometry, &mut parts);
+            let mut touched_any = false;
+            let mut has_segments = false;
             for part in parts {
                 if part.len() < 2 {
                     continue;
                 }
+                has_segments = true;
                 for i in 0..part.len() - 1 {
-                    rasterize_segment(&mut output, &part[i], &part[i + 1], burn_value);
+                    if rasterize_segment(&mut output, &part[i], &part[i + 1], burn_value) {
+                        touched_any = true;
+                    }
                 }
+            }
+            if has_segments && !touched_any {
+                skipped_outside += 1;
             }
 
             coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
+        }
+
+        if skipped_no_value > 0 {
+            ctx.progress.info(&format!(
+                "vector_lines_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{field_name}' values"
+            ));
+        }
+        if skipped_outside > 0 {
+            ctx.progress.info(&format!(
+                "vector_lines_to_raster: skipped {skipped_outside} feature(s) outside the raster grid"
+            ));
         }
 
         write_raster_output(output, output_path, ctx)
@@ -5722,7 +5798,7 @@ impl Tool for VectorPointsToRasterTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input_path = parse_vector_path_arg(args, "input")?;
         let output_path = parse_optional_output_path(args, "output")?;
-        let field = parse_optional_string(args, "field")?.unwrap_or("FID");
+        let field_arg = parse_optional_string(args, "field")?;
         let assign = parse_assign_op(args);
         let zero_background = args.get("zero_background").and_then(|v| v.as_bool()).unwrap_or(false);
         let cell_size = parse_optional_f64(args, "cell_size")?.unwrap_or(0.0);
@@ -5739,12 +5815,7 @@ impl Tool for VectorPointsToRasterTool {
 
         let nodata = -32768.0;
         let background = if zero_background { 0.0 } else { nodata };
-        let use_fid = field.eq_ignore_ascii_case("FID");
-        let field_idx = if use_fid {
-            None
-        } else {
-            input.schema.field_index(field)
-        };
+        let (use_fid, field_idx, field) = resolve_burn_field(&input, field_arg)?;
 
         let data_type = if use_fid || assign.contains("num") {
             DataType::I32
@@ -5777,14 +5848,14 @@ impl Tool for VectorPointsToRasterTool {
             let bbox = input_for_bbox.bbox().ok_or_else(|| {
                 ToolError::Validation("input vector has no geometry extent".to_string())
             })?;
-            let cols = ((bbox.max_x - bbox.min_x) / cell_size).ceil().max(1.0) as usize;
-            let rows = ((bbox.max_y - bbox.min_y) / cell_size).ceil().max(1.0) as usize;
+            let (x_min, y_min, cols, rows) =
+                centered_grid_for_bbox(bbox.min_x, bbox.max_x, bbox.min_y, bbox.max_y, cell_size);
             Raster::new(RasterConfig {
                 cols,
                 rows,
                 bands: 1,
-                x_min: bbox.min_x,
-                y_min: bbox.min_y,
+                x_min,
+                y_min,
                 cell_size,
                 cell_size_y: Some(cell_size),
                 nodata,
@@ -5805,6 +5876,8 @@ impl Tool for VectorPointsToRasterTool {
         } else {
             None
         };
+        let mut skipped_no_value = 0usize;
+        let mut skipped_outside = 0usize;
 
         for (feat_idx, feature) in input.features.iter().enumerate() {
             let Some(geom) = &feature.geometry else {
@@ -5813,19 +5886,25 @@ impl Tool for VectorPointsToRasterTool {
             let value = if use_fid {
                 feat_idx as f64 + 1.0
             } else if let Some(idx) = field_idx {
-                feature
-                    .attributes
-                    .get(idx)
-                    .and_then(field_value_as_f64)
-                    .unwrap_or(feat_idx as f64 + 1.0)
+                match feature.attributes.get(idx).and_then(field_value_as_f64) {
+                    Some(v) => v,
+                    None => {
+                        skipped_no_value += 1;
+                        coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total * 0.9);
+                        continue;
+                    }
+                }
             } else {
-                feat_idx as f64 + 1.0
+                unreachable!("non-FID field must resolve to a schema index")
             };
 
-            for (x, y) in feature_points(geom) {
-                let Some((col, row)) = output.world_to_pixel(x, y) else {
+            let pts = feature_points(geom);
+            let mut inside_any = false;
+            for (x, y) in &pts {
+                let Some((col, row)) = world_to_pixel_inclusive(&output, *x, *y) else {
                     continue;
                 };
+                inside_any = true;
                 let existing = output.get(0, row, col);
                 let incoming = if assign.contains("num") {
                     1.0
@@ -5880,6 +5959,9 @@ impl Tool for VectorPointsToRasterTool {
                         .map_err(|e| ToolError::Execution(format!("failed setting raster value: {e}")))?;
                 }
             }
+            if !pts.is_empty() && !inside_any {
+                skipped_outside += 1;
+            }
 
             coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total * 0.9);
         }
@@ -5896,6 +5978,17 @@ impl Tool for VectorPointsToRasterTool {
                     }
                 }
             }
+        }
+
+        if skipped_no_value > 0 {
+            ctx.progress.info(&format!(
+                "vector_points_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{field}' values"
+            ));
+        }
+        if skipped_outside > 0 {
+            ctx.progress.info(&format!(
+                "vector_points_to_raster: skipped {skipped_outside} feature(s) outside the raster grid"
+            ));
         }
 
         ctx.progress.progress(1.0);
@@ -6879,6 +6972,7 @@ impl Tool for VectorPolygonsToRasterTool {
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
         let _ = parse_vector_path_arg(args, "input")?;
+        let _ = parse_optional_string(args, "field")?;
         let _ = parse_optional_f64(args, "cell_size")?;
         let _ = parse_optional_string(args, "base")?;
         let _ = parse_optional_output_path(args, "output")?;
@@ -6888,7 +6982,7 @@ impl Tool for VectorPolygonsToRasterTool {
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input_path = parse_vector_path_arg(args, "input")?;
         let output_path = parse_optional_output_path(args, "output")?;
-        let field_name = parse_optional_string(args, "field")?.unwrap_or("FID");
+        let field_arg = parse_optional_string(args, "field")?;
         let zero_background = args.get("zero_background").and_then(|v| v.as_bool()).unwrap_or(false);
         let cell_size = parse_optional_f64(args, "cell_size")?.unwrap_or(0.0);
         let base_path = parse_optional_string(args, "base")?;
@@ -6910,12 +7004,7 @@ impl Tool for VectorPolygonsToRasterTool {
 
         let nodata = -32768.0;
         let background = if zero_background { 0.0 } else { nodata };
-        let use_fid = field_name.eq_ignore_ascii_case("FID");
-        let field_idx = if use_fid {
-            None
-        } else {
-            input.schema.field_index(field_name)
-        };
+        let (use_fid, field_idx, field_name) = resolve_burn_field(&input, field_arg)?;
         let data_type = if use_fid { DataType::I32 } else { DataType::F32 };
 
         let mut output = if let Some(base) = base_path {
@@ -6961,6 +7050,8 @@ impl Tool for VectorPolygonsToRasterTool {
 
         let total = input.features.len().max(1) as f64;
         let coalescer = PercentCoalescer::new(1, 99);
+        let mut skipped_no_value = 0usize;
+        let mut skipped_outside = 0usize;
         for (feat_idx, feature) in input.features.iter().enumerate() {
             let Some(geometry) = &feature.geometry else {
                 continue;
@@ -6968,13 +7059,16 @@ impl Tool for VectorPolygonsToRasterTool {
             let burn = if use_fid {
                 feat_idx as f64 + 1.0
             } else if let Some(idx) = field_idx {
-                feature
-                    .attributes
-                    .get(idx)
-                    .and_then(field_value_as_f64)
-                    .unwrap_or(feat_idx as f64 + 1.0)
+                match feature.attributes.get(idx).and_then(field_value_as_f64) {
+                    Some(v) => v,
+                    None => {
+                        skipped_no_value += 1;
+                        coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
+                        continue;
+                    }
+                }
             } else {
-                feat_idx as f64 + 1.0
+                unreachable!("non-FID field must resolve to a schema index")
             };
 
             let polygons: Vec<(Ring, Vec<Ring>)> = match geometry {
@@ -6983,24 +7077,35 @@ impl Tool for VectorPolygonsToRasterTool {
                 _ => Vec::new(),
             };
 
+            let mut overlaps_grid = false;
+            let mut has_rings = false;
             for (exterior, holes) in polygons {
                 if exterior.0.is_empty() {
                     continue;
                 }
+                has_rings = true;
                 let min_x = exterior.0.iter().map(|c| c.x).fold(f64::INFINITY, f64::min);
                 let max_x = exterior.0.iter().map(|c| c.x).fold(f64::NEG_INFINITY, f64::max);
                 let min_y = exterior.0.iter().map(|c| c.y).fold(f64::INFINITY, f64::min);
                 let max_y = exterior.0.iter().map(|c| c.y).fold(f64::NEG_INFINITY, f64::max);
 
-                let (min_col, min_row) = output.world_to_pixel(min_x, max_y).unwrap_or((0, 0));
-                let (max_col, max_row) = output
-                    .world_to_pixel(max_x, min_y)
-                    .unwrap_or((output.cols as isize - 1, output.rows as isize - 1));
+                if max_x < output.x_min
+                    || min_x > output.x_max()
+                    || max_y < output.y_min
+                    || min_y > output.y_max()
+                {
+                    continue;
+                }
+                overlaps_grid = true;
 
-                let c0 = min_col.clamp(0, output.cols as isize - 1);
-                let c1 = max_col.clamp(0, output.cols as isize - 1);
-                let r0 = min_row.clamp(0, output.rows as isize - 1);
-                let r1 = max_row.clamp(0, output.rows as isize - 1);
+                let c0 = (((min_x - output.x_min) / output.cell_size_x).floor() as isize)
+                    .clamp(0, output.cols as isize - 1);
+                let c1 = (((max_x - output.x_min) / output.cell_size_x).floor() as isize)
+                    .clamp(0, output.cols as isize - 1);
+                let r0 = (((output.y_max() - max_y) / output.cell_size_y).floor() as isize)
+                    .clamp(0, output.rows as isize - 1);
+                let r1 = (((output.y_max() - min_y) / output.cell_size_y).floor() as isize)
+                    .clamp(0, output.rows as isize - 1);
 
                 let ext = exterior.0.iter().map(|c| (c.x, c.y)).collect::<Vec<_>>();
                 let hole_rings = holes
@@ -7030,8 +7135,22 @@ impl Tool for VectorPolygonsToRasterTool {
                     }
                 }
             }
+            if has_rings && !overlaps_grid {
+                skipped_outside += 1;
+            }
 
             coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
+        }
+
+        if skipped_no_value > 0 {
+            ctx.progress.info(&format!(
+                "vector_polygons_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{field_name}' values"
+            ));
+        }
+        if skipped_outside > 0 {
+            ctx.progress.info(&format!(
+                "vector_polygons_to_raster: skipped {skipped_outside} feature(s) outside the raster grid"
+            ));
         }
 
         write_raster_output(output, output_path, ctx)
@@ -8049,5 +8168,271 @@ mod raster_to_vector_polygons_tests {
         let _ = vector_memory_store::remove_vector_by_path(&line_vec_path);
         let _ = vector_memory_store::remove_vector_by_path(&poly_path);
         let _ = memory_store::remove_raster_by_id(&mem_id);
+    }
+
+    #[test]
+    fn vector_points_and_lines_to_raster_preserve_edge_features_and_report_outside() {
+        use std::sync::Mutex;
+
+        struct CollectingProgress {
+            messages: Mutex<Vec<String>>,
+        }
+        impl wbcore::ProgressSink for CollectingProgress {
+            fn progress(&self, _fraction: f64) {}
+            fn info(&self, message: &str) {
+                self.messages.lock().unwrap().push(message.to_string());
+            }
+        }
+
+        // Issue #113: 5x5 grid of points spaced 100 m apart in EPSG:31983.
+        let mut pts = Layer::new("pts_5x5".to_string());
+        pts.geom_type = Some(GeometryType::Point);
+        pts.set_crs_epsg(Some(31983));
+        pts.schema.add_field(FieldDef::new("n", FieldType::Integer));
+        let mut val = 1i64;
+        for row in 0..5 {
+            for col in 0..5 {
+                let x = 500000.0 + col as f64 * 100.0;
+                let y = 7700000.0 + row as f64 * 100.0;
+                pts.add_feature(
+                    Some(Geometry::point(x, y)),
+                    &[("n", FieldValue::Integer(val))],
+                )
+                .unwrap();
+                val += 1;
+            }
+        }
+        let pts_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(pts),
+        );
+
+        let sink = CollectingProgress {
+            messages: Mutex::new(Vec::new()),
+        };
+        let caps = AllowAllCapabilities;
+        let ctx = ToolContext { progress: &sink, capabilities: &caps };
+        let mut args = ToolArgs::new();
+        args.insert("input".to_string(), json!(&pts_path));
+        args.insert("field".to_string(), json!("n"));
+        args.insert("assign".to_string(), json!("last"));
+        args.insert("cell_size".to_string(), json!(100.0));
+        let res = VectorPointsToRasterTool.run(&args, &ctx).unwrap();
+        let out_path = res.outputs["path"].as_str().unwrap();
+        let r = read_raster(out_path, "output").unwrap();
+        assert_eq!((r.rows, r.cols), (5, 5));
+        for row in 0..5isize {
+            for col in 0..5isize {
+                let expected = ((4 - row) * 5 + col + 1) as f64;
+                assert_eq!(
+                    r.get(0, row, col),
+                    expected,
+                    "mismatch at row={row}, col={col}"
+                );
+            }
+        }
+        let _ = memory_store::remove_raster_by_path(out_path);
+
+        // With a smaller base raster, outside points are reported.
+        let base = Raster::new(RasterConfig {
+            cols: 2,
+            rows: 2,
+            bands: 1,
+            x_min: 500000.0,
+            y_min: 7700000.0,
+            cell_size: 100.0,
+            cell_size_y: Some(100.0),
+            nodata: -32768.0,
+            data_type: DataType::F32,
+            crs: CrsInfo::default(),
+            metadata: Vec::new(),
+        });
+        let base_id = memory_store::put_raster(base);
+        let base_path = memory_store::make_raster_memory_path(&base_id);
+        let sink2 = CollectingProgress {
+            messages: Mutex::new(Vec::new()),
+        };
+        let ctx2 = ToolContext { progress: &sink2, capabilities: &caps };
+        let mut args2 = ToolArgs::new();
+        args2.insert("input".to_string(), json!(&pts_path));
+        args2.insert("field".to_string(), json!("n"));
+        args2.insert("base".to_string(), json!(&base_path));
+        let res2 = VectorPointsToRasterTool.run(&args2, &ctx2).unwrap();
+        let out_path2 = res2.outputs["path"].as_str().unwrap();
+        let msgs = sink2.messages.lock().unwrap();
+        assert!(
+            msgs.iter().any(|m| m.contains("outside the raster grid")),
+            "expected outside-grid log message, got: {:?}",
+            *msgs
+        );
+        // Point on the exact NE corner (500200, 7700200) of the 2x2 base raster is kept.
+        let r2 = read_raster(out_path2, "output").unwrap();
+        assert_eq!(r2.get(0, 0, 1), 13.0);
+        let _ = memory_store::remove_raster_by_path(out_path2);
+        let _ = memory_store::remove_raster_by_id(&base_id);
+        let _ = vector_memory_store::remove_vector_by_path(&pts_path);
+
+        // Issue #113: three horizontal lines 400 m apart in vector_lines_to_raster.
+        let mut lines = Layer::new("lines_3".to_string());
+        lines.geom_type = Some(GeometryType::LineString);
+        lines.schema.add_field(FieldDef::new("id", FieldType::Integer));
+        for (i, y) in [0.0_f64, 400.0, 800.0].into_iter().enumerate() {
+            lines
+                .add_feature(
+                    Some(Geometry::LineString(vec![
+                        Coord::xy(0.0, y),
+                        Coord::xy(400.0, y),
+                    ])),
+                    &[("id", FieldValue::Integer((i + 1) as i64))],
+                )
+                .unwrap();
+        }
+        let lines_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(lines),
+        );
+        let mut l_args = ToolArgs::new();
+        l_args.insert("input".to_string(), json!(&lines_path));
+        l_args.insert("field".to_string(), json!("id"));
+        l_args.insert("cell_size".to_string(), json!(100.0));
+        let l_res = VectorLinesToRasterTool.run(&l_args, &ctx).unwrap();
+        let l_out_path = l_res.outputs["path"].as_str().unwrap();
+        let lr = read_raster(l_out_path, "output").unwrap();
+        let mut burned = std::collections::BTreeSet::new();
+        for row in 0..lr.rows as isize {
+            for col in 0..lr.cols as isize {
+                let v = lr.get(0, row, col);
+                if !lr.is_nodata(v) {
+                    burned.insert(v as i64);
+                }
+            }
+        }
+        assert_eq!(burned, [1, 2, 3].into_iter().collect());
+        let _ = memory_store::remove_raster_by_path(l_out_path);
+        let _ = vector_memory_store::remove_vector_by_path(&lines_path);
+    }
+
+    #[test]
+    fn vector_to_raster_skips_null_values_and_rejects_unknown_field() {
+        let sink = NoopProgress;
+        let caps = AllowAllCapabilities;
+        let ctx = ToolContext { progress: &sink, capabilities: &caps };
+
+        // Issue #112: three 300 m squares with n = 7, null, 9.
+        let mut polys = Layer::new("squares".to_string());
+        polys.geom_type = Some(GeometryType::Polygon);
+        polys.schema.add_field(FieldDef::new("n", FieldType::Integer));
+        for (i, val) in [FieldValue::Integer(7), FieldValue::Null, FieldValue::Integer(9)]
+            .into_iter()
+            .enumerate()
+        {
+            let x0 = i as f64 * 300.0;
+            let ring = Ring::new(vec![
+                Coord::xy(x0, 0.0),
+                Coord::xy(x0 + 300.0, 0.0),
+                Coord::xy(x0 + 300.0, 300.0),
+                Coord::xy(x0, 300.0),
+                Coord::xy(x0, 0.0),
+            ]);
+            polys
+                .add_feature(
+                    Some(Geometry::Polygon {
+                        exterior: ring,
+                        interiors: Vec::new(),
+                    }),
+                    &[("n", val)],
+                )
+                .unwrap();
+        }
+        let polys_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(polys),
+        );
+
+        let mut args = ToolArgs::new();
+        args.insert("input".to_string(), json!(&polys_path));
+        args.insert("field".to_string(), json!("n"));
+        args.insert("cell_size".to_string(), json!(100.0));
+        let res = VectorPolygonsToRasterTool.run(&args, &ctx).unwrap();
+        let out_path = res.outputs["path"].as_str().unwrap();
+        let r = read_raster(out_path, "output").unwrap();
+        assert_eq!(r.get(0, 1, 1), 7.0);
+        assert!(r.is_nodata(r.get(0, 1, 4)), "null feature must stay nodata, not burn feature index");
+        assert_eq!(r.get(0, 1, 7), 9.0);
+        let _ = memory_store::remove_raster_by_path(out_path);
+
+        // Unknown field returns a validation error naming the field.
+        let mut bad_args = args.clone();
+        bad_args.insert("field".to_string(), json!("nn"));
+        let err = VectorPolygonsToRasterTool.run(&bad_args, &ctx).unwrap_err();
+        assert!(
+            matches!(err, ToolError::Validation(ref msg) if msg.contains("nn")),
+            "expected validation error naming 'nn', got: {err:?}"
+        );
+
+        // Same check for points and lines with null values and unknown field.
+        let mut pts = Layer::new("pts_null".to_string());
+        pts.geom_type = Some(GeometryType::Point);
+        pts.schema.add_field(FieldDef::new("n", FieldType::Integer));
+        for (i, val) in [FieldValue::Integer(7), FieldValue::Null, FieldValue::Integer(9)]
+            .into_iter()
+            .enumerate()
+        {
+            pts.add_feature(Some(Geometry::point(i as f64 * 100.0, 0.0)), &[("n", val)])
+                .unwrap();
+        }
+        let pts_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(pts),
+        );
+        let mut p_args = ToolArgs::new();
+        p_args.insert("input".to_string(), json!(&pts_path));
+        p_args.insert("field".to_string(), json!("n"));
+        p_args.insert("cell_size".to_string(), json!(100.0));
+        let p_res = VectorPointsToRasterTool.run(&p_args, &ctx).unwrap();
+        let p_out = p_res.outputs["path"].as_str().unwrap();
+        let pr = read_raster(p_out, "output").unwrap();
+        assert_eq!(pr.get(0, 0, 0), 7.0);
+        assert!(pr.is_nodata(pr.get(0, 0, 1)));
+        assert_eq!(pr.get(0, 0, 2), 9.0);
+        let _ = memory_store::remove_raster_by_path(p_out);
+
+        p_args.insert("field".to_string(), json!("nn"));
+        let p_err = VectorPointsToRasterTool.run(&p_args, &ctx).unwrap_err();
+        assert!(matches!(p_err, ToolError::Validation(ref msg) if msg.contains("nn")));
+
+        let mut lines = Layer::new("lines_null".to_string());
+        lines.geom_type = Some(GeometryType::LineString);
+        lines.schema.add_field(FieldDef::new("n", FieldType::Integer));
+        for (i, val) in [FieldValue::Integer(7), FieldValue::Null, FieldValue::Integer(9)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = i as f64 * 100.0;
+            lines
+                .add_feature(
+                    Some(Geometry::LineString(vec![Coord::xy(0.0, y), Coord::xy(100.0, y)])),
+                    &[("n", val)],
+                )
+                .unwrap();
+        }
+        let lines_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(lines),
+        );
+        let mut l_args = ToolArgs::new();
+        l_args.insert("input".to_string(), json!(&lines_path));
+        l_args.insert("field".to_string(), json!("n"));
+        l_args.insert("cell_size".to_string(), json!(100.0));
+        let l_res = VectorLinesToRasterTool.run(&l_args, &ctx).unwrap();
+        let l_out = l_res.outputs["path"].as_str().unwrap();
+        let lr = read_raster(l_out, "output").unwrap();
+        assert_eq!(lr.get(0, 0, 0), 9.0);
+        assert!(lr.is_nodata(lr.get(0, 1, 0)));
+        assert_eq!(lr.get(0, 2, 0), 7.0);
+        let _ = memory_store::remove_raster_by_path(l_out);
+
+        l_args.insert("field".to_string(), json!("nn"));
+        let l_err = VectorLinesToRasterTool.run(&l_args, &ctx).unwrap_err();
+        assert!(matches!(l_err, ToolError::Validation(ref msg) if msg.contains("nn")));
+
+        let _ = vector_memory_store::remove_vector_by_path(&polys_path);
+        let _ = vector_memory_store::remove_vector_by_path(&pts_path);
+        let _ = vector_memory_store::remove_vector_by_path(&lines_path);
     }
 }

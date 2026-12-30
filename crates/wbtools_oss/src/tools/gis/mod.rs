@@ -13148,6 +13148,18 @@ fn align_overlay_layers_crs(
     ))
 }
 
+fn paths_refer_to_same_layer(lhs: &str, rhs: &str) -> bool {
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if lhs == rhs {
+        return true;
+    }
+    match (std::fs::canonicalize(lhs), std::fs::canonicalize(rhs)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn load_overlay_layers_aligned(args: &ToolArgs) -> Result<(wbvector::Layer, wbvector::Layer), ToolError> {
     let input_path = parse_required_vector_path_arg(args, "input")?;
     let overlay_path = parse_required_vector_path_arg(args, "overlay")?;
@@ -16949,7 +16961,16 @@ impl Tool for LineIntersectionsTool {
     }
 
     fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
-        let (input, overlay) = load_overlay_layers_aligned(args)?;
+        let input_path = parse_required_vector_path_arg(args, "input")?;
+        let overlay_path = parse_required_vector_path_arg(args, "overlay")?;
+        let same_layer = paths_refer_to_same_layer(&input_path, &overlay_path);
+        let input = read_vector_layer_from_path(input_path.as_str(), "input")?;
+        let overlay = if same_layer {
+            input.clone()
+        } else {
+            read_vector_layer_from_path(overlay_path.as_str(), "overlay")?
+        };
+        let (input, overlay) = align_overlay_layers_crs(input, overlay)?;
         let output_path = parse_vector_path_arg(args, "output")?;
         let eps = parse_overlay_snap_tolerance(args).max(1.0e-12);
 
@@ -16979,6 +17000,9 @@ impl Tool for LineIntersectionsTool {
                 let mut seen = HashSet::<(i64, i64, usize, usize)>::new();
                 let mut line_hits = Vec::<(wbvector::Coord, Vec<wbvector::FieldValue>)>::new();
                 for rhs in &overlay_lines {
+                    if same_layer && lhs.source_index >= rhs.source_index {
+                        continue;
+                    }
                     for i in 1..lhs.coords.len() {
                         for j in 1..rhs.coords.len() {
                             let intersections = segment_intersection_points(
@@ -16999,10 +17023,10 @@ impl Tool for LineIntersectionsTool {
                                 let overlay_attrs = overlay.features[rhs.source_index].attributes.as_slice();
                                 let mut attrs = Vec::<wbvector::FieldValue>::new();
                                 attrs.push(wbvector::FieldValue::Integer(
-                                    input.features[lhs.source_index].fid.max(1) as i64,
+                                    input.features[lhs.source_index].fid as i64,
                                 ));
                                 attrs.push(wbvector::FieldValue::Integer(
-                                    overlay.features[rhs.source_index].fid.max(1) as i64,
+                                    overlay.features[rhs.source_index].fid as i64,
                                 ));
                                 attrs.extend(merged_overlay_attributes(
                                     Some(input_attrs),
@@ -35007,7 +35031,7 @@ impl Tool for NetworkServiceAreaTool {
         Ok(())
     }
 
-    fn run(&self, args: &ToolArgs, _ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
+    fn run(&self, args: &ToolArgs, ctx: &ToolContext) -> Result<ToolRunResult, ToolError> {
         let input = load_vector_arg(args, "input")?;
         let origins = load_vector_arg(args, "origins")?;
         let max_cost = parse_f64_arg(args, "max_cost")?;
@@ -35328,11 +35352,14 @@ impl Tool for NetworkServiceAreaTool {
                 ring_idx: i64,
                 ring_min: f64,
                 ring_max: f64,
-                envelope_coords: Vec<wbvector::Coord>,
-                reachable_segment_lengths: Vec<f64>,
+                polygons: Vec<TopoPolygon>,
             }
 
-            output.geom_type = Some(wbvector::GeometryType::Polygon);
+            output.geom_type = Some(if polygon_merge_origins {
+                wbvector::GeometryType::MultiPolygon
+            } else {
+                wbvector::GeometryType::Polygon
+            });
             output.schema.add_field(wbvector::FieldDef::new("COST_LIMIT", wbvector::FieldType::Float));
             output.schema.add_field(wbvector::FieldDef::new("NODE_COUNT", wbvector::FieldType::Integer));
             output.schema.add_field(wbvector::FieldDef::new("FRONTIER_CT", wbvector::FieldType::Integer));
@@ -35499,18 +35526,21 @@ impl Tool for NetworkServiceAreaTool {
 
                     if let Some(geom) = geom {
                         if polygon_merge_origins {
-                            polygon_records.push(ServiceAreaPolygonRecord {
-                                origin_fid,
-                                cost_limit: *ring_limit,
-                                node_count: reachable_nodes.len() as i64,
-                                frontier_count,
-                                partial_count,
-                                ring_idx: (ring_pos + 1) as i64,
-                                ring_min: ring_lower,
-                                ring_max: *ring_limit,
-                                envelope_coords,
-                                reachable_segment_lengths,
-                            });
+                            let mut polygons = Vec::<TopoPolygon>::new();
+                            extract_polygons_from_geometry(&geom, &mut polygons)?;
+                            if !polygons.is_empty() {
+                                polygon_records.push(ServiceAreaPolygonRecord {
+                                    origin_fid,
+                                    cost_limit: *ring_limit,
+                                    node_count: reachable_nodes.len() as i64,
+                                    frontier_count,
+                                    partial_count,
+                                    ring_idx: (ring_pos + 1) as i64,
+                                    ring_min: ring_lower,
+                                    ring_max: *ring_limit,
+                                    polygons,
+                                });
+                            }
                         } else {
                             let mut attrs = vec![
                                 wbvector::FieldValue::Float(*ring_limit),
@@ -35550,8 +35580,7 @@ impl Tool for NetworkServiceAreaTool {
                     let mut cost_limit = 0.0f64;
                     let mut ring_min = 0.0f64;
                     let mut ring_max = 0.0f64;
-                    let mut envelope_coords = Vec::<wbvector::Coord>::new();
-                    let mut reachable_segment_lengths = Vec::<f64>::new();
+                    let mut ring_polygons = Vec::<TopoPolygon>::new();
                     for record in &records {
                         origin_ids.insert(record.origin_fid);
                         node_count += record.node_count;
@@ -35560,36 +35589,14 @@ impl Tool for NetworkServiceAreaTool {
                         cost_limit = cost_limit.max(record.cost_limit);
                         ring_min = record.ring_min;
                         ring_max = record.ring_max;
-                        envelope_coords.extend(record.envelope_coords.iter().cloned());
-                        reachable_segment_lengths.extend(record.reachable_segment_lengths.iter().copied());
+                        ring_polygons.extend(record.polygons.iter().cloned());
                     }
-                    let merged_geom = if envelope_coords.len() < 3 {
-                        convex_hull_polygon_for_coords(&envelope_coords, eps)
+                    let merged_parts = if ring_polygons.len() <= 1 {
+                        ring_polygons
                     } else {
-                        let mean_seg_len = if reachable_segment_lengths.is_empty() {
-                            eps * 10.0
-                        } else {
-                            reachable_segment_lengths.iter().sum::<f64>()
-                                / reachable_segment_lengths.len() as f64
-                        };
-                        let options = ConcaveHullOptions {
-                            max_edge_length: mean_seg_len.max(eps * 10.0) * 1.5,
-                            epsilon: eps,
-                            ..ConcaveHullOptions::default()
-                        };
-                        let topo_coords: Vec<TopoCoord> = envelope_coords.iter().map(to_topo_coord).collect();
-                        let hull = concave_hull_geometry_with_options(&TopoGeometry::MultiPoint(topo_coords), options);
-                        match hull {
-                            TopoGeometry::Polygon(poly) => Some(wbvector::Geometry::Polygon {
-                                exterior: to_wb_ring(&poly.exterior),
-                                interiors: to_wb_rings(&poly.holes),
-                            }),
-                            TopoGeometry::MultiPolygon(polys) =>
-                                select_polygon_from_multipolygon(&polys, None)
-                                .or_else(|| convex_hull_polygon_for_coords(&envelope_coords, eps)),
-                            _ => convex_hull_polygon_for_coords(&envelope_coords, eps),
-                        }
+                        dissolve_polygon_group(&ring_polygons, eps, ctx)?
                     };
+                    let merged_geom = polygons_to_wb_geometry(merged_parts);
 
                     if let Some(geom) = merged_geom {
                         let mut attrs = vec![
@@ -36684,6 +36691,237 @@ mod tests {
         assert_eq!(service_area_costs(100.0, true), [(100.0, 0.0), (200.0, 100.0)]);
         // From a point on the edge, only the downstream end is reachable.
         assert_eq!(service_area_costs(25.0, true), [(100.0, 75.0)]);
+    }
+
+    #[test]
+    fn line_intersections_self_layer_skips_vertices_and_preserves_zero_based_fids() {
+        // Reproduction from issue #111: zigzag + straight line in UTM coordinates,
+        // with 0-based FIDs (as assigned by Layer::add_feature / FlatGeobuf).
+        let mut layer = wbvector::Layer::new("streets".to_string());
+        layer.geom_type = Some(wbvector::GeometryType::LineString);
+        layer.set_crs_epsg(Some(32723));
+        layer
+            .add_feature(
+                Some(wbvector::Geometry::LineString(vec![
+                    wbvector::Coord::xy(700000.0, 7700000.0),
+                    wbvector::Coord::xy(700050.0, 7700040.0),
+                    wbvector::Coord::xy(700100.0, 7700000.0),
+                    wbvector::Coord::xy(700150.0, 7700040.0),
+                    wbvector::Coord::xy(700200.0, 7700000.0),
+                ])),
+                &[],
+            )
+            .unwrap();
+        layer
+            .add_feature(
+                Some(wbvector::Geometry::LineString(vec![
+                    wbvector::Coord::xy(700075.0, 7699950.0),
+                    wbvector::Coord::xy(700075.0, 7700100.0),
+                ])),
+                &[],
+            )
+            .unwrap();
+        let path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(layer),
+        );
+
+        let mut args = ToolArgs::new();
+        args.insert("input".to_string(), json!(path.clone()));
+        args.insert("overlay".to_string(), json!(path.clone()));
+        let res = run_vector_tool(&LineIntersectionsTool, &args).expect("line_intersections runs");
+        let out = vector_memory_store::get_vector_arc_by_path(
+            res.outputs["path"].as_str().unwrap(),
+        )
+        .expect("output layer");
+
+        assert_eq!(out.features.len(), 1, "expected only the single true crossing");
+        let p1_idx = out.schema.field_index("PARENT1").unwrap();
+        let p2_idx = out.schema.field_index("PARENT2").unwrap();
+        assert_eq!(out.features[0].attributes[p1_idx], wbvector::FieldValue::Integer(0));
+        assert_eq!(out.features[0].attributes[p2_idx], wbvector::FieldValue::Integer(1));
+        if let Some(wbvector::Geometry::Point(c)) = out.features[0].geometry.as_ref() {
+            assert!((c.x - 700075.0).abs() < 1e-6);
+            assert!((c.y - 7700020.0).abs() < 1e-6);
+        } else {
+            panic!("expected point geometry");
+        }
+    }
+
+    #[test]
+    fn service_area_polygon_merge_origins_dissolves_per_origin_polygons() {
+        // Reproduction from issue #114: two disconnected 400x400m street grids
+        // 5 km apart in UTM (EPSG:31983), one origin in the middle of each.
+        let mut lines = wbvector::Layer::new("streets".to_string());
+        lines.geom_type = Some(wbvector::GeometryType::LineString);
+        lines.set_crs_epsg(Some(31983));
+        let mut origins = wbvector::Layer::new("origins".to_string());
+        origins.geom_type = Some(wbvector::GeometryType::Point);
+        origins.set_crs_epsg(Some(31983));
+
+        for ox in [0.0_f64, 5000.0] {
+            for i in 0..5 {
+                for j in 0..5 {
+                    let px = 600000.0 + ox + i as f64 * 100.0;
+                    let py = 7800000.0 + j as f64 * 100.0;
+                    if i < 4 {
+                        lines
+                            .add_feature(
+                                Some(wbvector::Geometry::LineString(vec![
+                                    wbvector::Coord::xy(px, py),
+                                    wbvector::Coord::xy(px + 100.0, py),
+                                ])),
+                                &[],
+                            )
+                            .unwrap();
+                    }
+                    if j < 4 {
+                        lines
+                            .add_feature(
+                                Some(wbvector::Geometry::LineString(vec![
+                                    wbvector::Coord::xy(px, py),
+                                    wbvector::Coord::xy(px, py + 100.0),
+                                ])),
+                                &[],
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            origins
+                .add_feature(
+                    Some(wbvector::Geometry::point(600200.0 + ox, 7800200.0)),
+                    &[],
+                )
+                .unwrap();
+        }
+
+        let lines_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(lines),
+        );
+        let origins_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(origins),
+        );
+
+        let layer_area = |layer: &wbvector::Layer| -> f64 {
+            let mut polys = Vec::<TopoPolygon>::new();
+            for f in &layer.features {
+                if let Some(g) = &f.geometry {
+                    extract_polygons_from_geometry(g, &mut polys).unwrap();
+                }
+            }
+            polys
+                .iter()
+                .map(wbtopology::algorithms::measurements::polygon_area)
+                .sum()
+        };
+
+        let mut args_sep = ToolArgs::new();
+        args_sep.insert("input".to_string(), json!(lines_path.clone()));
+        args_sep.insert("origins".to_string(), json!(origins_path.clone()));
+        args_sep.insert("max_cost".to_string(), json!(200.0));
+        args_sep.insert("output_mode".to_string(), json!("polygons"));
+        args_sep.insert("polygon_merge_origins".to_string(), json!(false));
+        let sep_res = run_vector_tool(&NetworkServiceAreaTool, &args_sep).expect("separate runs");
+        let sep_out = vector_memory_store::get_vector_arc_by_path(
+            sep_res.outputs["path"].as_str().unwrap(),
+        )
+        .unwrap();
+        let sep_area = layer_area(&sep_out);
+        assert_eq!(sep_out.features.len(), 2);
+        assert!((sep_area - 160_000.0).abs() < 1.0, "expected ~160000 m2, got {sep_area}");
+
+        let mut args_merged = args_sep.clone();
+        args_merged.insert("polygon_merge_origins".to_string(), json!(true));
+        let merged_res = run_vector_tool(&NetworkServiceAreaTool, &args_merged).expect("merged runs");
+        let merged_out = vector_memory_store::get_vector_arc_by_path(
+            merged_res.outputs["path"].as_str().unwrap(),
+        )
+        .unwrap();
+        let merged_area = layer_area(&merged_out);
+        assert_eq!(merged_out.features.len(), 1);
+        assert!(
+            matches!(
+                merged_out.features[0].geometry.as_ref(),
+                Some(wbvector::Geometry::MultiPolygon(parts)) if parts.len() == 2
+            ),
+            "disjoint origins should remain two separate polygon parts"
+        );
+        assert!(
+            (merged_area - sep_area).abs() < 1.0,
+            "merged disjoint area ({merged_area}) should match sum of separate areas ({sep_area})"
+        );
+
+        // Also test overlapping origins on the same grid (dissolved area < sum of separate areas)
+        // with multiple rings.
+        let mut overlapping_origins = wbvector::Layer::new("overlapping_origins".to_string());
+        overlapping_origins.geom_type = Some(wbvector::GeometryType::Point);
+        overlapping_origins.set_crs_epsg(Some(31983));
+        overlapping_origins
+            .add_feature(Some(wbvector::Geometry::point(600100.0, 7800200.0)), &[])
+            .unwrap();
+        overlapping_origins
+            .add_feature(Some(wbvector::Geometry::point(600300.0, 7800200.0)), &[])
+            .unwrap();
+        let ov_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(overlapping_origins),
+        );
+
+        let mut ov_sep_args = ToolArgs::new();
+        ov_sep_args.insert("input".to_string(), json!(lines_path.clone()));
+        ov_sep_args.insert("origins".to_string(), json!(ov_path.clone()));
+        ov_sep_args.insert("max_cost".to_string(), json!(200.0));
+        ov_sep_args.insert("ring_costs".to_string(), json!("100,200"));
+        ov_sep_args.insert("output_mode".to_string(), json!("polygons"));
+        ov_sep_args.insert("polygon_merge_origins".to_string(), json!(false));
+        let ov_sep_res = run_vector_tool(&NetworkServiceAreaTool, &ov_sep_args).expect("ov sep runs");
+        let ov_sep_out = vector_memory_store::get_vector_arc_by_path(
+            ov_sep_res.outputs["path"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ov_sep_out.features.len(), 4);
+
+        let mut ov_merged_args = ov_sep_args;
+        ov_merged_args.insert("polygon_merge_origins".to_string(), json!(true));
+        let ov_merged_res = run_vector_tool(&NetworkServiceAreaTool, &ov_merged_args).expect("ov merged runs");
+        let ov_merged_out = vector_memory_store::get_vector_arc_by_path(
+            ov_merged_res.outputs["path"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ov_merged_out.features.len(), 2, "one merged feature per ring");
+        // For the 200 m ring, the two origins overlap, so dissolved area is strictly
+        // less than the sum of their separate areas.
+        let ring2_sep_area: f64 = ov_sep_out
+            .features
+            .iter()
+            .filter(|f| {
+                let idx = ov_sep_out.schema.field_index("RING_IDX").unwrap();
+                f.attributes[idx] == wbvector::FieldValue::Integer(2)
+            })
+            .map(|f| {
+                let mut ps = Vec::new();
+                extract_polygons_from_geometry(f.geometry.as_ref().unwrap(), &mut ps).unwrap();
+                ps.iter()
+                    .map(wbtopology::algorithms::measurements::polygon_area)
+                    .sum::<f64>()
+            })
+            .sum();
+        let ring2_merged_area: f64 = {
+            let idx = ov_merged_out.schema.field_index("RING_IDX").unwrap();
+            let feat = ov_merged_out
+                .features
+                .iter()
+                .find(|f| f.attributes[idx] == wbvector::FieldValue::Integer(2))
+                .unwrap();
+            let mut ps = Vec::new();
+            extract_polygons_from_geometry(feat.geometry.as_ref().unwrap(), &mut ps).unwrap();
+            ps.iter()
+                .map(wbtopology::algorithms::measurements::polygon_area)
+                .sum()
+        };
+        assert!(
+            ring2_merged_area > 0.0 && ring2_merged_area < ring2_sep_area - 1.0,
+            "overlapping origins should dissolve: merged={ring2_merged_area}, sum={ring2_sep_area}"
+        );
     }
 }
 

@@ -207,8 +207,7 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn validate_overpass_endpoint(endpoint: &str) -> Result<(), ToolError> {
-    use std::net::ToSocketAddrs;
+fn validate_overpass_endpoint(endpoint: &str) -> Result<String, ToolError> {
     let trimmed = endpoint.trim();
     let rest = trimmed
         .strip_prefix("https://")
@@ -254,16 +253,39 @@ fn validate_overpass_endpoint(endpoint: &str) -> Result<(), ToolError> {
                 "Overpass endpoint IP '{ip}' is in a private or loopback range (SSRF protection)"
             )));
         }
-    } else if let Ok(addrs) = (host, port).to_socket_addrs() {
-        for addr in addrs {
+    }
+    let _ = port;
+    Ok(trimmed.to_string())
+}
+
+/// Custom `ureq::Resolver` that validates every resolved IP address at
+/// connection time (eliminating DNS-rebinding TOCTOU) and fails closed if
+/// resolution fails or returns any private/loopback/link-local address.
+struct SafeOverpassResolver;
+
+impl ureq::Resolver for SafeOverpassResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("DNS resolution returned no addresses for '{netloc}'"),
+            ));
+        }
+        for addr in &addrs {
             if is_forbidden_ip(addr.ip()) {
-                return Err(ToolError::Validation(format!(
-                    "Overpass endpoint '{host}' resolves to a private or loopback IP (SSRF protection)"
-                )));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Overpass endpoint '{netloc}' resolved to forbidden IP {} (SSRF protection)",
+                        addr.ip()
+                    ),
+                ));
             }
         }
+        Ok(addrs)
     }
-    Ok(())
 }
 
 fn escape_overpass_ql_string(s: &str) -> String {
@@ -293,17 +315,19 @@ fn fetch_overpass(
     timeout_secs: u64,
 ) -> Result<serde_json::Value, ToolError> {
     use std::io::Read;
-    validate_overpass_endpoint(endpoint)?;
+    let endpoint = validate_overpass_endpoint(endpoint)?;
     let body = format!("data={}", url_encode(query));
     let timeout = std::time::Duration::from_secs(timeout_secs);
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(SafeOverpassResolver)
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout(timeout)
         .build();
 
     let do_request = |agent: &ureq::Agent| {
         agent
-            .post(endpoint)
+            .post(&endpoint)
             .set("Content-Type", "application/x-www-form-urlencoded")
             .send_string(&body)
     };

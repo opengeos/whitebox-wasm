@@ -1,5 +1,17 @@
 use num_traits::Float;
 
+fn clamp_into<T: Float>(dst: &mut [T], p1: &[T], min_bounds: &[T], max_bounds: &[T]) {
+    for i in 0..p1.len() {
+        dst[i] = if p1[i] > max_bounds[i] {
+            max_bounds[i]
+        } else if p1[i] < min_bounds[i] {
+            min_bounds[i]
+        } else {
+            p1[i]
+        };
+    }
+}
+
 pub fn distance_to_space<F, T>(p1: &[T], min_bounds: &[T], max_bounds: &[T], distance: &F) -> T
 where
     F: Fn(&[T], &[T]) -> T,
@@ -7,27 +19,11 @@ where
 {
     if p1.len() <= 8 {
         let mut p2 = [T::zero(); 8];
-        for i in 0..p1.len() {
-            p2[i] = if p1[i] > max_bounds[i] {
-                max_bounds[i]
-            } else if p1[i] < min_bounds[i] {
-                min_bounds[i]
-            } else {
-                p1[i]
-            };
-        }
+        clamp_into(&mut p2[..p1.len()], p1, min_bounds, max_bounds);
         return distance(p1, &p2[..p1.len()]);
     }
-    let mut p2 = vec![T::nan(); p1.len()];
-    for i in 0..p1.len() {
-        if p1[i] > max_bounds[i] {
-            p2[i] = max_bounds[i];
-        } else if p1[i] < min_bounds[i] {
-            p2[i] = min_bounds[i];
-        } else {
-            p2[i] = p1[i];
-        }
-    }
+    let mut p2 = vec![T::zero(); p1.len()];
+    clamp_into(&mut p2, p1, min_bounds, max_bounds);
     distance(p1, &p2[..])
 }
 

@@ -38,6 +38,7 @@ pub mod key {
     pub const ProjectionGeoKey: u16 = 3074;
     pub const ProjCoordTransGeoKey: u16 = 3075;
     pub const ProjLinearUnitsGeoKey: u16 = 3076;
+    pub const ProjLinearUnitSizeGeoKey: u16 = 3077;
     pub const ProjStdParallel1GeoKey: u16 = 3078;
     pub const ProjStdParallel2GeoKey: u16 = 3079;
     pub const ProjNatOriginLongGeoKey: u16 = 3080;
@@ -342,7 +343,21 @@ impl GeoKeyDirectory {
                 _ => s.push_str(" +datum=WGS84"),
             },
         }
-        s.push_str(" +units=m +no_defs");
+        match self.get(ProjLinearUnitsGeoKey) {
+            Some(GeoKeyValue::Short(9002)) => s.push_str(" +units=ft"),
+            Some(GeoKeyValue::Short(9003)) => s.push_str(" +units=us-ft"),
+            Some(GeoKeyValue::Short(9014)) => s.push_str(" +units=fath"),
+            Some(GeoKeyValue::Short(9036)) => s.push_str(" +units=km"),
+            Some(GeoKeyValue::Short(32767)) => {
+                if let Some(u) = d(ProjLinearUnitSizeGeoKey).filter(|v| v.is_finite() && *v > 0.0) {
+                    s.push_str(&format!(" +to_meter={u}"));
+                } else {
+                    s.push_str(" +units=m");
+                }
+            }
+            _ => s.push_str(" +units=m"),
+        }
+        s.push_str(" +no_defs");
         Some(s)
     }
 
@@ -625,5 +640,31 @@ mod tests {
         assert!(GeoKeyDirectory::from_proj_string("+proj=stere +lat_0=52 +lon_0=5").is_some());
         assert!(GeoKeyDirectory::from_proj_string("+proj=merc +lat_ts=56.5 +datum=WGS84").is_none());
         assert!(GeoKeyDirectory::from_proj_string("+proj=stere +lat_0=1r +datum=WGS84").is_none());
+    }
+
+    #[test]
+    fn to_proj_string_preserves_linear_units_feet() {
+        use key::*;
+        let gk_ft = GeoKeyBuilder::new()
+            .model_type(ModelType::Projected)
+            .short(ProjectedCSTypeGeoKey, 32767)
+            .short(ProjCoordTransGeoKey, 1)
+            .short(ProjLinearUnitsGeoKey, 9002)
+            .short(GeographicTypeGeoKey, 4269)
+            .double(ProjNatOriginLatGeoKey, 35.0)
+            .double(ProjNatOriginLongGeoKey, -84.0)
+            .build();
+        assert!(gk_ft.to_proj_string().unwrap().contains("+units=ft"));
+
+        let gk_usft = GeoKeyBuilder::new()
+            .model_type(ModelType::Projected)
+            .short(ProjectedCSTypeGeoKey, 32767)
+            .short(ProjCoordTransGeoKey, 1)
+            .short(ProjLinearUnitsGeoKey, 9003)
+            .short(GeographicTypeGeoKey, 4269)
+            .double(ProjNatOriginLatGeoKey, 35.0)
+            .double(ProjNatOriginLongGeoKey, -84.0)
+            .build();
+        assert!(gk_usft.to_proj_string().unwrap().contains("+units=us-ft"));
     }
 }

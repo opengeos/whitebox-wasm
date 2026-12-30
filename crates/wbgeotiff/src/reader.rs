@@ -377,6 +377,14 @@ impl GeoTiff {
     }
 
     fn parse_geo_transform(ifd: &Ifd) -> Option<GeoTransform> {
+        if let Some(matrix) = ifd
+            .get(tag::ModelTransformationTag)
+            .and_then(|e| e.value.as_f64_vec())
+        {
+            if let Some(gt) = GeoTransform::from_transformation_matrix(&matrix) {
+                return Some(gt);
+            }
+        }
         let scale = ifd.get(tag::ModelPixelScaleTag)?.value.as_f64_vec()?;
         let tiepoint = ifd.get(tag::ModelTiepointTag)?.value.as_f64_vec()?;
         GeoTransform::from_scale_tiepoint(&scale, &tiepoint)
@@ -609,17 +617,45 @@ impl GeoTiff {
         self.value_transform
     }
 
-    /// Bounding box in geographic / projected coordinates.
+    /// Bounding box in geographic / projected coordinates (computed across all four corners).
     ///
     /// Returns `None` if no geo-transform is available.
     pub fn bounding_box(&self) -> Option<BoundingBox> {
         let t = self.geo_transform.as_ref()?;
-        let (x0, y0) = t.pixel_to_geo(0.0, 0.0);
-        let (x1, y1) = t.pixel_to_geo(self.info.width as f64, self.info.height as f64);
-        Some(BoundingBox::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
+        Some(t.bounding_box(self.info.width, self.info.height))
     }
 
     // ── Data access ───────────────────────────────────────────────────────────
+
+    /// Read all bands as separate band-sequential byte vectors in a single decode pass.
+    ///
+    /// For chunky multi-band GeoTIFFs this decompresses each tile/strip only once
+    /// and de-interleaves all bands together instead of re-decoding the raster once
+    /// per band.
+    pub fn read_all_bands_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        let spp = self.band_count();
+        if self.info.planar_config == PlanarConfig::Planar {
+            let mut out = Vec::with_capacity(spp);
+            for band in 0..spp {
+                out.push(self.decode_plane(band, 1)?);
+            }
+            return Ok(out);
+        }
+        let raw = self.decode_all_pixels()?;
+        if spp == 1 {
+            return Ok(vec![raw]);
+        }
+        let bps = self.info.bytes_per_sample();
+        let npix = self.info.width as usize * self.info.height as usize;
+        let band_bytes = npix * bps;
+        let mut bands: Vec<Vec<u8>> = (0..spp).map(|_| Vec::with_capacity(band_bytes)).collect();
+        for pixel in raw.chunks_exact(spp * bps) {
+            for b in 0..spp {
+                bands[b].extend_from_slice(&pixel[b * bps..(b + 1) * bps]);
+            }
+        }
+        Ok(bands)
+    }
 
     /// Read all pixel data for a single band as raw bytes.
     ///
@@ -1297,6 +1333,15 @@ impl GeoTiff {
         let mut levels = Vec::with_capacity(ifds.len());
         let mut no_data = None;
         for (i, ifd) in ifds.iter().enumerate() {
+            // Skip TIFF transparency/mask subfiles (NewSubFileType bit 2 = 4)
+            // so overview pyramids do not mix 1-bit masks with data levels.
+            let subfile_type = ifd
+                .get(tag::NewSubFileType)
+                .and_then(|e| e.value.as_u64())
+                .unwrap_or(0);
+            if i > 0 && (subfile_type & 4) != 0 {
+                continue;
+            }
             let info = Self::parse_image_info(ifd)?;
             if i == 0 { no_data = info.no_data; }
             match &info.layout {
@@ -1337,6 +1382,295 @@ impl GeoTiff {
         let proj_string = gk0.as_ref().and_then(|gk| gk.to_proj_string());
         let geo_transform = Self::parse_geo_transform(&ifds[0]);
         Ok(CogLayout { levels, epsg, no_data, geo_transform, proj_string })
+    }
+}
+
+// ── StreamingGeoTiff (Read + Seek windowed reader) ────────────────────────────
+
+/// Streaming, windowed GeoTIFF / BigTIFF reader backed by any `Read + Seek`
+/// source without loading the entire file into memory.
+///
+/// Ideal for >4 GiB BigTIFFs and local/cloud COG sub-window extraction: only
+/// the tiles or strips intersecting the requested window are read and decoded.
+pub struct StreamingGeoTiff<R: Read + Seek> {
+    reader: R,
+    info: ImageInfo,
+    geo_transform: Option<GeoTransform>,
+    geo_keys: Option<GeoKeyDirectory>,
+    value_transform: Option<ValueTransform>,
+    /// Whether this is a BigTIFF (64-bit offsets).
+    pub is_bigtiff: bool,
+    byte_order: ByteOrder,
+}
+
+impl StreamingGeoTiff<std::io::BufReader<File>> {
+    /// Open a GeoTIFF/BigTIFF file for streaming windowed reads.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let file = File::open(path).map_err(GeoTiffError::Io)?;
+        Self::from_reader(std::io::BufReader::new(file))
+    }
+}
+
+impl<R: Read + Seek> StreamingGeoTiff<R> {
+    /// Parse only the TIFF header and first IFD from `reader` without buffering
+    /// image pixel data into memory.
+    pub fn from_reader(reader: R) -> Result<Self> {
+        let mut tiff = TiffReader::new(reader)?;
+        let is_bigtiff = tiff.variant.is_bigtiff();
+        let byte_order = tiff.byte_order;
+        let ifd = tiff.read_ifd(tiff.first_ifd_offset)?;
+        let info = GeoTiff::parse_image_info(&ifd)?;
+        let geo_transform = GeoTiff::parse_geo_transform(&ifd);
+        let geo_keys = GeoTiff::parse_geo_keys(&ifd)?;
+        let value_transform = GeoTiff::parse_value_transform(&ifd);
+        Ok(Self {
+            reader: tiff.into_inner(),
+            info,
+            geo_transform,
+            geo_keys,
+            value_transform,
+            is_bigtiff,
+            byte_order,
+        })
+    }
+
+    /// Image width in pixels.
+    pub fn width(&self) -> u32 { self.info.width }
+    /// Image height in pixels.
+    pub fn height(&self) -> u32 { self.info.height }
+    /// Number of bands (samples per pixel).
+    pub fn band_count(&self) -> usize { self.info.samples_per_pixel as usize }
+    /// Bits per sample.
+    pub fn bits_per_sample(&self) -> u16 { self.info.bits_per_sample }
+    /// Sample format.
+    pub fn sample_format(&self) -> SampleFormat { self.info.sample_format }
+    /// Compression codec.
+    pub fn compression(&self) -> Compression { self.info.compression }
+    /// No-data value, if set.
+    pub fn no_data(&self) -> Option<f64> { self.info.no_data }
+    /// File byte order.
+    pub fn byte_order(&self) -> ByteOrder { self.byte_order }
+    /// Affine geo-transform, if present.
+    pub fn geo_transform(&self) -> Option<&GeoTransform> { self.geo_transform.as_ref() }
+    /// GeoKey directory, if present.
+    pub fn geo_keys(&self) -> Option<&GeoKeyDirectory> { self.geo_keys.as_ref() }
+    /// EPSG code, if present.
+    pub fn epsg(&self) -> Option<u16> { self.geo_keys.as_ref()?.epsg() }
+    /// Value scale/offset transform, if present.
+    pub fn value_transform(&self) -> Option<ValueTransform> { self.value_transform }
+    /// Bounding box across all four corners, if georeferenced.
+    pub fn bounding_box(&self) -> Option<BoundingBox> {
+        Some(self.geo_transform.as_ref()?.bounding_box(self.info.width, self.info.height))
+    }
+
+    /// Read a rectangular pixel window `[col..col+win_w, row..row+win_h]` of
+    /// `band` as raw native-endian bytes (file byte order), reading only the
+    /// intersecting tiles or strips from the underlying stream.
+    pub fn read_window_bytes(
+        &mut self,
+        col: u32,
+        row: u32,
+        win_w: u32,
+        win_h: u32,
+        band: usize,
+    ) -> Result<Vec<u8>> {
+        if band >= self.band_count() {
+            return Err(GeoTiffError::BandOutOfRange {
+                index: band,
+                bands: self.band_count(),
+            });
+        }
+        if win_w == 0 || win_h == 0 {
+            return Ok(Vec::new());
+        }
+        let x1 = col.checked_add(win_w).ok_or_else(|| GeoTiffError::CorruptData {
+            location: "window".into(),
+            message: "window column range overflow".into(),
+        })?;
+        let y1 = row.checked_add(win_h).ok_or_else(|| GeoTiffError::CorruptData {
+            location: "window".into(),
+            message: "window row range overflow".into(),
+        })?;
+        if x1 > self.info.width || y1 > self.info.height {
+            return Err(GeoTiffError::CorruptData {
+                location: "window".into(),
+                message: format!(
+                    "window ({col}..{x1}, {row}..{y1}) exceeds image dimensions {}x{}",
+                    self.info.width, self.info.height
+                ),
+            });
+        }
+
+        let bps = self.info.bytes_per_sample();
+        let is_planar = self.info.planar_config == PlanarConfig::Planar;
+        let chunk_spp = if is_planar { 1 } else { self.info.samples_per_pixel as usize };
+        let sample_band = if is_planar { 0 } else { band };
+        let plane = if is_planar { band } else { 0 };
+        let out_len = (win_w as usize)
+            .checked_mul(win_h as usize)
+            .and_then(|v| v.checked_mul(bps))
+            .ok_or_else(|| GeoTiffError::CorruptData {
+                location: "window".into(),
+                message: "window byte size overflow".into(),
+            })?;
+        let mut out = vec![0u8; out_len];
+
+        match self.info.layout.clone() {
+            ImageLayout::Tiled { tile_width, tile_height, offsets, byte_counts } => {
+                let tw = tile_width as usize;
+                let th = tile_height as usize;
+                let tiles_x = self.info.width.div_ceil(tile_width) as usize;
+                let tiles_y = self.info.height.div_ceil(tile_height) as usize;
+                let tiles_per_plane = tiles_x * tiles_y;
+                let plane_base = plane * tiles_per_plane;
+
+                let tx0 = (col / tile_width) as usize;
+                let tx1 = ((x1 - 1) / tile_width) as usize;
+                let ty0 = (row / tile_height) as usize;
+                let ty1 = ((y1 - 1) / tile_height) as usize;
+                let expected_tile_bytes = tw * th * chunk_spp * bps;
+
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        let idx = plane_base + ty * tiles_x + tx;
+                        let off = *offsets.get(idx).ok_or_else(|| GeoTiffError::CorruptData {
+                            location: "tile".into(),
+                            message: format!("tile index {idx} out of bounds"),
+                        })?;
+                        let bc = *byte_counts.get(idx).ok_or_else(|| GeoTiffError::CorruptData {
+                            location: "tile".into(),
+                            message: format!("tile byte count {idx} out of bounds"),
+                        })?;
+                        if bc == 0 {
+                            continue;
+                        }
+                        let mut raw_chunk = vec![0u8; bc as usize];
+                        self.reader.seek(SeekFrom::Start(off)).map_err(GeoTiffError::Io)?;
+                        self.reader.read_exact(&mut raw_chunk).map_err(GeoTiffError::Io)?;
+                        let mut dec = compression::decompress_with_jpeg_tables(
+                            self.info.compression,
+                            self.info.jpeg_tables.as_deref(),
+                            &raw_chunk,
+                            expected_tile_bytes,
+                        )?;
+                        compression::undo_predictor(
+                            &mut dec,
+                            self.info.predictor,
+                            tw,
+                            th,
+                            chunk_spp,
+                            bps,
+                            self.byte_order,
+                        )?;
+
+                        let tile_x0 = (tx as u32) * tile_width;
+                        let tile_y0 = (ty as u32) * tile_height;
+                        let ix0 = col.max(tile_x0);
+                        let ix1 = x1.min(tile_x0 + tile_width);
+                        let iy0 = row.max(tile_y0);
+                        let iy1 = y1.min(tile_y0 + tile_height);
+
+                        for y in iy0..iy1 {
+                            let src_row = (y - tile_y0) as usize;
+                            let dst_row = (y - row) as usize;
+                            for x in ix0..ix1 {
+                                let src_col = (x - tile_x0) as usize;
+                                let dst_col = (x - col) as usize;
+                                let src_off = ((src_row * tw + src_col) * chunk_spp + sample_band) * bps;
+                                let dst_off = (dst_row * win_w as usize + dst_col) * bps;
+                                if src_off + bps <= dec.len() {
+                                    out[dst_off..dst_off + bps].copy_from_slice(&dec[src_off..src_off + bps]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ImageLayout::Stripped { rows_per_strip, offsets, byte_counts } => {
+                let rps = rows_per_strip as usize;
+                let w = self.info.width as usize;
+                let strips_per_plane = (self.info.height as usize).div_ceil(rps);
+                let plane_base = plane * strips_per_plane;
+
+                let s0 = (row as usize) / rps;
+                let s1 = ((y1 as usize) - 1) / rps;
+
+                for s in s0..=s1 {
+                    let strip_y0 = (s * rps) as u32;
+                    let strip_rows = ((self.info.height as usize).saturating_sub(s * rps)).min(rps);
+                    let idx = plane_base + s;
+                    let off = *offsets.get(idx).ok_or_else(|| GeoTiffError::CorruptData {
+                        location: "strip".into(),
+                        message: format!("strip index {idx} out of bounds"),
+                    })?;
+                    let bc = *byte_counts.get(idx).ok_or_else(|| GeoTiffError::CorruptData {
+                        location: "strip".into(),
+                        message: format!("strip byte count {idx} out of bounds"),
+                    })?;
+                    if bc == 0 {
+                        continue;
+                    }
+                    let expected_strip_bytes = w * strip_rows * chunk_spp * bps;
+                    let mut raw_chunk = vec![0u8; bc as usize];
+                    self.reader.seek(SeekFrom::Start(off)).map_err(GeoTiffError::Io)?;
+                    self.reader.read_exact(&mut raw_chunk).map_err(GeoTiffError::Io)?;
+                    let mut dec = compression::decompress_with_jpeg_tables(
+                        self.info.compression,
+                        self.info.jpeg_tables.as_deref(),
+                        &raw_chunk,
+                        expected_strip_bytes,
+                    )?;
+                    compression::undo_predictor(
+                        &mut dec,
+                        self.info.predictor,
+                        w,
+                        strip_rows,
+                        chunk_spp,
+                        bps,
+                        self.byte_order,
+                    )?;
+
+                    let iy0 = row.max(strip_y0);
+                    let iy1 = y1.min(strip_y0 + strip_rows as u32);
+                    for y in iy0..iy1 {
+                        let src_row = (y - strip_y0) as usize;
+                        let dst_row = (y - row) as usize;
+                        for x in col..x1 {
+                            let src_off = ((src_row * w + x as usize) * chunk_spp + sample_band) * bps;
+                            let dst_off = (dst_row * win_w as usize + (x - col) as usize) * bps;
+                            if src_off + bps <= dec.len() {
+                                out[dst_off..dst_off + bps].copy_from_slice(&dec[src_off..src_off + bps]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Read a rectangular pixel window of `band` converted to `f64` values.
+    pub fn read_window_f64(
+        &mut self,
+        col: u32,
+        row: u32,
+        win_w: u32,
+        win_h: u32,
+        band: usize,
+    ) -> Result<Vec<f64>> {
+        let bytes = self.read_window_bytes(col, row, win_w, win_h, band)?;
+        let bps = self.info.bytes_per_sample();
+        let sf = self.info.sample_format;
+        let bo = self.byte_order;
+        bytes
+            .chunks_exact(bps)
+            .map(|c| sample_to_f64(c, sf, bo))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| GeoTiffError::UnsupportedSampleFormat {
+                bits_per_sample: self.info.bits_per_sample,
+                sample_format: sf.tag_value(),
+            })
     }
 }
 
@@ -2491,5 +2825,56 @@ mod tests {
         let ascii = "\u{00e9}abc|"; // "é" is 2 UTF-8 bytes; offset=1 is mid-char
         let gk = GeoKeyDirectory::parse(&dir, &[], ascii).unwrap();
         assert_eq!(gk.entries.len(), 1);
+    }
+
+    #[test]
+    fn streaming_geotiff_reads_tiled_and_stripped_windows_and_all_bands() {
+        // 3-band 64x48 u16 raster written as tiled COG with Predictor 2 + Zstd
+        let (w, h, bands) = (64u32, 48u32, 3usize);
+        let mut pixels = Vec::with_capacity((w * h) as usize * bands);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push((x + y * 100) as u16);
+                pixels.push((1000 + x * 2 + y) as u16);
+                pixels.push((2000 + y * 3) as u16);
+            }
+        }
+
+        let cog_bytes = crate::CogWriter::new(w, h, bands as u16)
+            .compression(Compression::Zstd)
+            .predictor(crate::compression::PREDICTOR_HORIZONTAL)
+            .tile_size(32)
+            .write_u16_to_vec(&pixels)
+            .unwrap();
+
+        // Single-pass multi-band read matches per-band read
+        let tiff = GeoTiff::from_bytes(&cog_bytes).unwrap();
+        let all_bands = tiff.read_all_bands_bytes().unwrap();
+        assert_eq!(all_bands.len(), 3);
+        assert_eq!(all_bands[1], tiff.read_band_bytes(1).unwrap());
+
+        // Streaming windowed read across tile boundary (col 24..44, row 20..36)
+        let mut stream = StreamingGeoTiff::from_reader(std::io::Cursor::new(&cog_bytes)).unwrap();
+        let win_b1 = stream.read_window_f64(24, 20, 20, 16, 1).unwrap();
+        assert_eq!(win_b1.len(), 20 * 16);
+        for dy in 0..16u32 {
+            for dx in 0..20u32 {
+                let x = 24 + dx;
+                let y = 20 + dy;
+                let expected = (1000 + x * 2 + y) as f64;
+                assert_eq!(win_b1[(dy * 20 + dx) as usize], expected);
+            }
+        }
+
+        // Rotated ModelTransformationTag 4-corner bounding_box
+        let rotated = GeoTransform::from_transformation_matrix(&[
+            0.0, 10.0, 0.0, 100.0,
+            -10.0, 0.0, 0.0, 200.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+        .unwrap();
+        let bb = rotated.bounding_box(4, 2);
+        assert_eq!(bb, BoundingBox::new(100.0, 160.0, 120.0, 200.0));
     }
 }

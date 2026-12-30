@@ -118,6 +118,21 @@ fn is_v2_group(dir: &Path) -> bool {
 ///
 /// Tries the OME-NGFF `.zattrs` `multiscales[0].datasets[].path` convention
 /// first; falls back to scanning consecutive numeric sub-directories.
+fn safe_subpath(base: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return None;
+    }
+    for c in p.components() {
+        match c {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(base.join(p))
+}
+
 pub(crate) fn discover_multiscale_levels_v2(dir: &Path) -> Vec<PathBuf> {
     // Try OME-NGFF .zattrs: multiscales[0].datasets[].path
     if let Ok(s) = fs::read_to_string(dir.join(".zattrs")) {
@@ -132,7 +147,7 @@ pub(crate) fn discover_multiscale_levels_v2(dir: &Path) -> Vec<PathBuf> {
                 let paths: Vec<_> = datasets
                     .iter()
                     .filter_map(|d| d.get("path").and_then(Value::as_str))
-                    .map(|p| dir.join(p))
+                    .filter_map(|p| safe_subpath(dir, p))
                     .filter(|p| p.join(".zarray").exists())
                     .collect();
                 if !paths.is_empty() {
@@ -318,6 +333,7 @@ fn read_from_dir(dir: &Path) -> Result<Raster> {
     let n_chunk_rows = rows.div_ceil(chunk_rows);
     let n_chunk_cols = cols.div_ceil(chunk_cols);
 
+    let is_3d = meta.shape.len() == 3;
     let mut data = vec![nodata; bands * rows * cols];
     let band_plane_len = rows * cols;
     let cb_block_len = chunk_bands * band_plane_len;
@@ -326,7 +342,7 @@ fn read_from_dir(dir: &Path) -> Result<Raster> {
         .try_for_each(|(cb, data_cb)| -> Result<()> {
             for cr in 0..n_chunk_rows {
                 for cc in 0..n_chunk_cols {
-                    let key = if bands > 1 {
+                    let key = if is_3d {
                         chunk_key(&[cb, cr, cc], sep)
                     } else {
                         chunk_key(&[cr, cc], sep)
@@ -336,7 +352,8 @@ fn read_from_dir(dir: &Path) -> Result<Raster> {
                     let this_bands = (bands - cb * chunk_bands).min(chunk_bands);
                     let this_rows = (rows - cr * chunk_rows).min(chunk_rows);
                     let this_cols = (cols - cc * chunk_cols).min(chunk_cols);
-                    let expected_bytes = this_bands * this_rows * this_cols * bpp;
+                    let clipped_bytes = this_bands * this_rows * this_cols * bpp;
+                    let full_chunk_bytes = chunk_bands * chunk_rows * chunk_cols * bpp;
 
                     let raw = if chunk_path.exists() {
                         let compressed = fs::read(&chunk_path)?;
@@ -346,17 +363,24 @@ fn read_from_dir(dir: &Path) -> Result<Raster> {
                         encode_fill_chunk(this_bands * this_rows * this_cols, dtype, endian, fv)
                     };
 
-                    if raw.len() != expected_bytes {
+                    // Spec-compliant Zarr v2 producers pad boundary chunks to the
+                    // full chunk shape `(chunk_bands, chunk_rows, chunk_cols)`.
+                    // Also accept legacy unpadded boundary chunks matching `clipped_bytes`.
+                    let (stride_rows, stride_cols) = if raw.len() == full_chunk_bytes {
+                        (chunk_rows, chunk_cols)
+                    } else if raw.len() == clipped_bytes {
+                        (this_rows, this_cols)
+                    } else {
                         return Err(RasterError::CorruptData(format!(
-                            "chunk {cb},{cr},{cc} size mismatch: expected {expected_bytes}, got {}",
+                            "chunk {cb},{cr},{cc} size mismatch: expected {full_chunk_bytes} (padded) or {clipped_bytes} (unpadded), got {}",
                             raw.len()
                         )));
-                    }
+                    };
 
                     for bb in 0..this_bands {
                         for rr in 0..this_rows {
                             for cc2 in 0..this_cols {
-                                let i_chunk = bb * this_rows * this_cols + rr * this_cols + cc2;
+                                let i_chunk = bb * stride_rows * stride_cols + rr * stride_cols + cc2;
                                 let src = &raw[i_chunk * bpp..(i_chunk + 1) * bpp];
                                 let v = decode_sample(src, dtype, endian)?;
                                 let row = cr * chunk_rows + rr;
@@ -1017,29 +1041,28 @@ fn compress_bytes(compressor: &Option<CompressorSpec>, raw: &[u8]) -> Result<Vec
     }
 }
 
+const MAX_ZARR_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_bounded<R: Read>(reader: R, codec: &str) -> Result<Vec<u8>> {
+    let mut limited = reader.take((MAX_ZARR_CHUNK_BYTES as u64) + 1);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out)?;
+    if out.len() > MAX_ZARR_CHUNK_BYTES {
+        return Err(RasterError::CorruptData(format!(
+            "zarr {codec} chunk exceeds maximum decompressed size of {MAX_ZARR_CHUNK_BYTES} bytes"
+        )));
+    }
+    Ok(out)
+}
+
 fn decompress_bytes(compressor: &Option<CompressorSpec>, bytes: &[u8]) -> Result<Vec<u8>> {
     match compressor {
         None => Ok(bytes.to_vec()),
         Some(c) => match c.id.to_ascii_lowercase().as_str() {
-            "zlib" => {
-                let mut dec = ZlibDecoder::new(bytes);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)?;
-                Ok(out)
-            }
-            "gzip" | "gz" => {
-                let mut dec = GzDecoder::new(bytes);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)?;
-                Ok(out)
-            }
+            "zlib" => read_bounded(ZlibDecoder::new(bytes), "zlib"),
+            "gzip" | "gz" => read_bounded(GzDecoder::new(bytes), "gzip"),
             "zstd" => decode_zstd(bytes),
-            "lz4" => {
-                let mut dec = lz4_flex::frame::FrameDecoder::new(bytes);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)?;
-                Ok(out)
-            }
+            "lz4" => read_bounded(lz4_flex::frame::FrameDecoder::new(bytes), "lz4"),
             other => Err(RasterError::UnsupportedDataType(format!(
                 "unsupported zarr compressor '{other}'"
             ))),

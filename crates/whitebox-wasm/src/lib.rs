@@ -186,16 +186,16 @@ Use geotiff_info for metadata, or stream tiles with CogStream.",
 fn stats_json_from(gt: &GeoTiff) -> String {
     let (w, h, bands) = (gt.width(), gt.height(), gt.band_count());
     let epsg = gt.epsg().map(|e| e.to_string()).unwrap_or_else(|| "null".into());
-    if let Err(e) = guard_full_read(w, h, bands, 8) {
+    if let Err(e) = guard_full_read(w, h, 1, 8) {
         return err_json(&e);
     }
-    let values = match gt.read_all_f64() {
+    let values = match gt.read_band_f64(0) {
         Ok(v) => v,
         Err(e) => return err_json(&format!("read: {e}")),
     };
     let nodata = gt.no_data();
     let (mut min, mut max, mut sum, mut count) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64, 0u64);
-    for &v in values.iter().step_by(bands.max(1)) {
+    for &v in &values {
         if v.is_nan() { continue; }
         if let Some(nd) = nodata { if v == nd { continue; } }
         if v < min { min = v; }

@@ -924,11 +924,19 @@ fn compress_deflate(bytes: &[u8]) -> Result<Vec<u8>> {
 
 fn decompress_deflate(bytes: &[u8]) -> Result<Vec<u8>> {
     use flate2::read::ZlibDecoder;
-    let mut decoder = ZlibDecoder::new(bytes);
+    use std::io::Read;
+    const MAX_GPKG_TILE_BYTES: usize = 64 * 1024 * 1024;
+    let decoder = ZlibDecoder::new(bytes);
+    let mut limited = decoder.take((MAX_GPKG_TILE_BYTES as u64) + 1);
     let mut out = Vec::new();
-    decoder
+    limited
         .read_to_end(&mut out)
         .map_err(|e| RasterError::CorruptData(format!("deflate decode failed: {e}")))?;
+    if out.len() > MAX_GPKG_TILE_BYTES {
+        return Err(RasterError::CorruptData(format!(
+            "deflate tile payload exceeds limit of {MAX_GPKG_TILE_BYTES} bytes"
+        )));
+    }
     Ok(out)
 }
 

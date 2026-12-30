@@ -33,28 +33,36 @@ pub enum ByteOrder {
 }
 
 impl ByteOrder {
-    pub(crate) fn read_u16(self, buf: &[u8; 2]) -> u16 {
+    /// Decode a `u16` in this byte order.
+    pub fn read_u16(self, buf: &[u8; 2]) -> u16 {
         match self { Self::LittleEndian => u16::from_le_bytes(*buf), Self::BigEndian => u16::from_be_bytes(*buf) }
     }
-    pub(crate) fn read_u32(self, buf: &[u8; 4]) -> u32 {
+    /// Decode a `u32` in this byte order.
+    pub fn read_u32(self, buf: &[u8; 4]) -> u32 {
         match self { Self::LittleEndian => u32::from_le_bytes(*buf), Self::BigEndian => u32::from_be_bytes(*buf) }
     }
-    pub(crate) fn read_u64(self, buf: &[u8; 8]) -> u64 {
+    /// Decode a `u64` in this byte order.
+    pub fn read_u64(self, buf: &[u8; 8]) -> u64 {
         match self { Self::LittleEndian => u64::from_le_bytes(*buf), Self::BigEndian => u64::from_be_bytes(*buf) }
     }
-    pub(crate) fn read_i16(self, buf: &[u8; 2]) -> i16 {
+    /// Decode an `i16` in this byte order.
+    pub fn read_i16(self, buf: &[u8; 2]) -> i16 {
         match self { Self::LittleEndian => i16::from_le_bytes(*buf), Self::BigEndian => i16::from_be_bytes(*buf) }
     }
-    pub(crate) fn read_i32(self, buf: &[u8; 4]) -> i32 {
+    /// Decode an `i32` in this byte order.
+    pub fn read_i32(self, buf: &[u8; 4]) -> i32 {
         match self { Self::LittleEndian => i32::from_le_bytes(*buf), Self::BigEndian => i32::from_be_bytes(*buf) }
     }
-    pub(crate) fn read_i64(self, buf: &[u8; 8]) -> i64 {
+    /// Decode an `i64` in this byte order.
+    pub fn read_i64(self, buf: &[u8; 8]) -> i64 {
         match self { Self::LittleEndian => i64::from_le_bytes(*buf), Self::BigEndian => i64::from_be_bytes(*buf) }
     }
-    pub(crate) fn read_f32(self, buf: &[u8; 4]) -> f32 {
+    /// Decode an `f32` in this byte order.
+    pub fn read_f32(self, buf: &[u8; 4]) -> f32 {
         match self { Self::LittleEndian => f32::from_le_bytes(*buf), Self::BigEndian => f32::from_be_bytes(*buf) }
     }
-    pub(crate) fn read_f64(self, buf: &[u8; 8]) -> f64 {
+    /// Decode an `f64` in this byte order.
+    pub fn read_f64(self, buf: &[u8; 8]) -> f64 {
         match self { Self::LittleEndian => f64::from_le_bytes(*buf), Self::BigEndian => f64::from_be_bytes(*buf) }
     }
 
@@ -464,4 +472,7 @@ impl<R: Read + Seek> TiffReader<R> {
 
     #[allow(missing_docs)]
     pub fn inner_mut(&mut self) -> &mut R { &mut self.reader }
+
+    /// Consume the TIFF reader and return the underlying `Read + Seek` stream.
+    pub fn into_inner(self) -> R { self.reader }
 }

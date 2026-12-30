@@ -19,6 +19,28 @@ use super::ifd::ByteOrder;
 use super::tags::Compression;
 use std::io::Cursor;
 
+/// Hard upper bound on a single decompressed strip/tile chunk (256 MiB)
+/// to protect against zip bombs and maliciously crafted length headers.
+pub const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+#[inline]
+fn bounded_output_limit(expected_len: usize) -> Result<usize> {
+    if expected_len > MAX_DECOMPRESSED_CHUNK_BYTES {
+        return Err(GeoTiffError::CompressionError {
+            codec: "Chunk",
+            message: format!(
+                "expected decompressed chunk size {} exceeds limit {}",
+                expected_len, MAX_DECOMPRESSED_CHUNK_BYTES
+            ),
+        });
+    }
+    Ok(if expected_len > 0 {
+        expected_len
+    } else {
+        MAX_DECOMPRESSED_CHUNK_BYTES
+    })
+}
+
 // ── Public dispatch ──────────────────────────────────────────────────────────
 
 /// Compress `input` bytes using the given codec.
@@ -27,6 +49,7 @@ pub fn compress(codec: Compression, input: &[u8]) -> Result<Vec<u8>> {
         Compression::None => Ok(input.to_vec()),
         Compression::Lzw => lzw::compress(input),
         Compression::Deflate => deflate::compress(input),
+        Compression::Zstd => zstd_codec::compress(input),
         Compression::PackBits => packbits::compress(input),
         other => Err(GeoTiffError::UnsupportedCompression(other.tag_value())),
     }
@@ -431,6 +454,7 @@ pub fn decompress(codec: Compression, input: &[u8], expected_len: usize) -> Resu
         Compression::None => Ok(input.to_vec()),
         Compression::Lzw => lzw::decompress(input, expected_len),
         Compression::Deflate => deflate::decompress(input, expected_len),
+        Compression::Zstd => zstd_codec::decompress(input, expected_len),
         Compression::PackBits => packbits::decompress(input, expected_len),
         Compression::Jpeg | Compression::OldJpeg => decompress_jpeg(input, expected_len),
         Compression::WebP => decompress_webp(input, expected_len),
@@ -615,6 +639,142 @@ fn undo_floating_point(
     Ok(())
 }
 
+/// Apply a forward TIFF predictor (Predictor 2 horizontal differencing or
+/// Predictor 3 floating-point byte-plane differencing) in place before
+/// compressing a pixel-interleaved (chunky) tile or strip block.
+pub fn apply_predictor(
+    buf: &mut [u8],
+    predictor: u16,
+    cols: usize,
+    rows: usize,
+    spp: usize,
+    bps: usize,
+    byte_order: ByteOrder,
+) -> Result<()> {
+    match predictor {
+        PREDICTOR_NONE => Ok(()),
+        PREDICTOR_HORIZONTAL => apply_horizontal(buf, cols, rows, spp, bps, byte_order),
+        PREDICTOR_FLOATING_POINT => apply_floating_point(buf, cols, rows, spp, bps, byte_order),
+        other => Err(GeoTiffError::CorruptData {
+            location: "predictor".into(),
+            message: format!("unsupported TIFF Predictor value {other}"),
+        }),
+    }
+}
+
+fn apply_horizontal(
+    buf: &mut [u8],
+    cols: usize,
+    rows: usize,
+    spp: usize,
+    bps: usize,
+    byte_order: ByteOrder,
+) -> Result<()> {
+    let samples = cols.checked_mul(spp).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "horizontal predictor row sample count overflow".into(),
+    })?;
+    let row_bytes = samples.checked_mul(bps).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "horizontal predictor row byte count overflow".into(),
+    })?;
+    if cols <= 1 || row_bytes == 0 || buf.len() < row_bytes {
+        return Ok(());
+    }
+    for row in buf.chunks_exact_mut(row_bytes).take(rows) {
+        match bps {
+            1 => {
+                for i in (spp..row.len()).rev() {
+                    row[i] = row[i].wrapping_sub(row[i - spp]);
+                }
+            }
+            2 => {
+                for i in (spp..samples).rev() {
+                    let p = (i - spp) * 2;
+                    let c = i * 2;
+                    let prev = byte_order.read_u16(row[p..p + 2].try_into().unwrap());
+                    let cur = byte_order.read_u16(row[c..c + 2].try_into().unwrap());
+                    row[c..c + 2].copy_from_slice(&byte_order.u16_bytes(cur.wrapping_sub(prev)));
+                }
+            }
+            4 => {
+                for i in (spp..samples).rev() {
+                    let p = (i - spp) * 4;
+                    let c = i * 4;
+                    let prev = byte_order.read_u32(row[p..p + 4].try_into().unwrap());
+                    let cur = byte_order.read_u32(row[c..c + 4].try_into().unwrap());
+                    row[c..c + 4].copy_from_slice(&byte_order.u32_bytes(cur.wrapping_sub(prev)));
+                }
+            }
+            8 => {
+                for i in (spp..samples).rev() {
+                    let p = (i - spp) * 8;
+                    let c = i * 8;
+                    let prev = byte_order.read_u64(row[p..p + 8].try_into().unwrap());
+                    let cur = byte_order.read_u64(row[c..c + 8].try_into().unwrap());
+                    row[c..c + 8].copy_from_slice(&byte_order.u64_bytes(cur.wrapping_sub(prev)));
+                }
+            }
+            other => {
+                return Err(GeoTiffError::CorruptData {
+                    location: "predictor".into(),
+                    message: format!(
+                        "horizontal predictor with {other}-byte samples is not supported"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_floating_point(
+    buf: &mut [u8],
+    cols: usize,
+    rows: usize,
+    spp: usize,
+    bps: usize,
+    byte_order: ByteOrder,
+) -> Result<()> {
+    if bps != 4 && bps != 8 {
+        return Err(GeoTiffError::CorruptData {
+            location: "predictor".into(),
+            message: format!("floating-point predictor requires 4- or 8-byte samples, got {bps}"),
+        });
+    }
+    let samples = cols.checked_mul(spp).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "floating-point predictor row sample count overflow".into(),
+    })?;
+    let row_bytes = samples.checked_mul(bps).ok_or_else(|| GeoTiffError::CorruptData {
+        location: "predictor".into(),
+        message: "floating-point predictor row byte count overflow".into(),
+    })?;
+    if cols == 0 || row_bytes == 0 || buf.len() < row_bytes {
+        return Ok(());
+    }
+    let stride = spp;
+    let mut planed = vec![0u8; row_bytes];
+    for row in buf.chunks_exact_mut(row_bytes).take(rows) {
+        // 1) Interleave byte planes MSB-first across the row.
+        for s in 0..samples {
+            for byte in 0..bps {
+                let plane = match byte_order {
+                    ByteOrder::LittleEndian => bps - byte - 1,
+                    ByteOrder::BigEndian => byte,
+                };
+                planed[plane * samples + s] = row[bps * s + byte];
+            }
+        }
+        // 2) Byte-wise horizontal differencing (stride = spp).
+        for i in (stride..row_bytes).rev() {
+            planed[i] = planed[i].wrapping_sub(planed[i - stride]);
+        }
+        row.copy_from_slice(&planed);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod predictor_tests {
     use super::*;
@@ -780,16 +940,40 @@ mod lzw {
             })
     }
 
-    /// Decompress PackBits bytes, stopping when `expected_len` output bytes are produced.
+    /// Decompress LZW bytes with a bounded output cap.
     pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+        let limit = bounded_output_limit(expected_len)?;
         let mut decoder = weezl::decode::Decoder::with_tiff_size_switch(BIT_ORDER, MIN_CODE_SIZE);
+        let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(16)).min(1 << 20));
+        let mut remaining = input;
+        let mut scratch = [0u8; 8192];
 
-        let mut output = decoder.decode(input).map_err(|e| GeoTiffError::CompressionError {
-                codec: "LZW",
-                message: e.to_string(),
-            })?;
-        if expected_len > 0 && output.len() > expected_len {
-            output.truncate(expected_len);
+        loop {
+            let res = decoder.decode_bytes(remaining, &mut scratch);
+            if let Err(e) = res.status {
+                return Err(GeoTiffError::CompressionError {
+                    codec: "LZW",
+                    message: e.to_string(),
+                });
+            }
+            if res.consumed_out > 0 {
+                if expected_len > 0 && output.len() + res.consumed_out >= expected_len {
+                    let take = expected_len.saturating_sub(output.len());
+                    output.extend_from_slice(&scratch[..take]);
+                    break;
+                }
+                if output.len() + res.consumed_out > limit {
+                    return Err(GeoTiffError::CompressionError {
+                        codec: "LZW",
+                        message: format!("decompressed LZW chunk exceeds limit of {limit} bytes"),
+                    });
+                }
+                output.extend_from_slice(&scratch[..res.consumed_out]);
+            }
+            remaining = &remaining[res.consumed_in..];
+            if res.consumed_in == 0 && res.consumed_out == 0 {
+                break;
+            }
         }
         Ok(output)
     }
@@ -815,14 +999,58 @@ mod deflate {
     }
 
     pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-        let mut decoder = ZlibDecoder::new(input);
-        // `expected_len` comes from the file header, so bound the reservation by
-        // Deflate's maximum expansion (1032:1) of the bytes actually present.
-        let mut output = Vec::with_capacity(expected_len.min(input.len().saturating_mul(1032)));
-        decoder.read_to_end(&mut output).map_err(|e| GeoTiffError::CompressionError {
+        let limit = bounded_output_limit(expected_len)?;
+        let decoder = ZlibDecoder::new(input);
+        let mut limited = decoder.take((limit as u64).saturating_add(1));
+        let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(64)).min(1 << 20));
+        limited.read_to_end(&mut output).map_err(|e| GeoTiffError::CompressionError {
             codec: "Deflate",
             message: e.to_string(),
         })?;
+        if output.len() > limit {
+            return Err(GeoTiffError::CompressionError {
+                codec: "Deflate",
+                message: format!("decompressed Deflate chunk exceeds limit of {limit} bytes"),
+            });
+        }
+        Ok(output)
+    }
+}
+
+// ── Zstd (TIFF code 50000) ────────────────────────────────────────────────────
+
+mod zstd_codec {
+    use super::*;
+    use std::io::Read;
+
+    pub fn compress(input: &[u8]) -> Result<Vec<u8>> {
+        Ok(ruzstd::encoding::compress_to_vec(
+            input,
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ))
+    }
+
+    pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+        let limit = bounded_output_limit(expected_len)?;
+        let mut source = input;
+        let decoder = ruzstd::decoding::StreamingDecoder::new(&mut source).map_err(|e| {
+            GeoTiffError::CompressionError {
+                codec: "ZSTD",
+                message: e.to_string(),
+            }
+        })?;
+        let mut limited = decoder.take((limit as u64).saturating_add(1));
+        let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(64)).min(1 << 20));
+        limited.read_to_end(&mut output).map_err(|e| GeoTiffError::CompressionError {
+            codec: "ZSTD",
+            message: e.to_string(),
+        })?;
+        if output.len() > limit {
+            return Err(GeoTiffError::CompressionError {
+                codec: "ZSTD",
+                message: format!("decompressed ZSTD chunk exceeds limit of {limit} bytes"),
+            });
+        }
         Ok(output)
     }
 }
@@ -887,12 +1115,13 @@ pub mod packbits {
 
     /// Decompress PackBits-encoded bytes, using `expected_len` as output-size bound.
     pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+        let limit = bounded_output_limit(expected_len)?;
         // `expected_len` comes from the file header, so bound the reservation by
         // PackBits' maximum expansion (two bytes become 128).
-        let mut output = Vec::with_capacity(expected_len.min(input.len().saturating_mul(64)));
+        let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(64)).min(1 << 20));
         let mut i = 0;
 
-        while i < input.len() && output.len() < expected_len {
+        while i < input.len() && output.len() < limit {
             let header = input[i] as i8;
             i += 1;
 
@@ -1081,5 +1310,31 @@ mod codec_tests {
     fn deflate_roundtrip() {
         let data: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
         test_roundtrip(Compression::Deflate, &data);
+    }
+
+    #[test]
+    fn zstd_roundtrip_and_predictor_forward_inverse() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        test_roundtrip(Compression::Zstd, &data);
+
+        // Forward + inverse Predictor 2 (horizontal u16)
+        let u16_orig: Vec<u16> = (0..64u16).map(|i| i * 37 + 10).collect();
+        let mut buf: Vec<u8> = u16_orig.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let expected = buf.clone();
+        apply_predictor(&mut buf, PREDICTOR_HORIZONTAL, 16, 4, 1, 2, ByteOrder::LittleEndian).unwrap();
+        undo_predictor(&mut buf, PREDICTOR_HORIZONTAL, 16, 4, 1, 2, ByteOrder::LittleEndian).unwrap();
+        assert_eq!(buf, expected);
+
+        // Forward + inverse Predictor 3 (floating-point f32)
+        let f32_orig: Vec<f32> = (0..64).map(|i| (i as f32) * 1.25 - 10.5).collect();
+        let mut fbuf: Vec<u8> = f32_orig.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fexpected = fbuf.clone();
+        apply_predictor(&mut fbuf, PREDICTOR_FLOATING_POINT, 16, 4, 1, 4, ByteOrder::LittleEndian).unwrap();
+        undo_predictor(&mut fbuf, PREDICTOR_FLOATING_POINT, 16, 4, 1, 4, ByteOrder::LittleEndian).unwrap();
+        assert_eq!(fbuf, fexpected);
+
+        // Bounded decompression rejects oversized expected_len
+        let err = decompress(Compression::Deflate, &compress(Compression::Deflate, &data).unwrap(), MAX_DECOMPRESSED_CHUNK_BYTES + 1);
+        assert!(err.is_err());
     }
 }

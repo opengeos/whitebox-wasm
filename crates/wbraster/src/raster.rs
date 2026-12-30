@@ -113,7 +113,25 @@ impl std::fmt::Display for DataType {
 /// let z  = view.get(row, col);           // center cell
 /// let zn = view.get(row + dy, col + dx); // neighbour – nodata returned for OOB
 /// ```
+/// Returns `true` when `v` matches the raster's `nodata` sentinel under the
+/// precision semantics of `data_type`.
+///
+/// For `DataType::F32`, both values are compared at 32-bit float precision so
+/// sentinels such as `-3.4028235e38` or `-9999.9` parsed as `f64` match their
+/// stored `f32` representation reliably.
+#[inline]
+pub fn values_match_nodata(v: f64, nodata: f64, data_type: DataType) -> bool {
+    if nodata.is_nan() {
+        return v.is_nan();
+    }
+    if data_type == DataType::F32 && v.is_finite() && nodata.is_finite() {
+        return (v as f32) == (nodata as f32);
+    }
+    (v - nodata).abs() < 1e-10 * nodata.abs().max(1.0)
+}
+
 #[derive(Debug, Clone)]
+/// A read-only 2-D view of a single raster band.
 pub struct BandView {
     data:       Vec<f64>,
     /// Number of rows in the source band.
@@ -139,7 +157,15 @@ impl BandView {
     /// Returns `true` if `v` equals the band's nodata sentinel.
     #[inline]
     pub fn is_nodata(&self, v: f64) -> bool {
-        if self.nodata.is_nan() { v.is_nan() } else { v == self.nodata }
+        if self.nodata.is_nan() {
+            v.is_nan()
+        } else {
+            (v - self.nodata).abs() < 1e-10 * self.nodata.abs().max(1.0)
+                || (v.is_finite()
+                    && self.nodata.is_finite()
+                    && (v as f32) == (self.nodata as f32)
+                    && self.nodata.abs() >= 1e30)
+        }
     }
 
     /// Direct reference to the underlying flat buffer (`row * cols + col` indexing).
@@ -1793,13 +1819,13 @@ impl Raster {
     }
 
     /// Returns `true` if `v` equals this raster's nodata sentinel.
+    ///
+    /// For `DataType::F32` rasters, comparison uses `f32` precision so sentinels
+    /// such as `-3.4028235e38` or `-9999.9` parsed as `f64` match their stored
+    /// `f32` values consistently.
     #[inline]
     pub fn is_nodata(&self, v: f64) -> bool {
-        if self.nodata.is_nan() {
-            v.is_nan()
-        } else {
-            (v - self.nodata).abs() < 1e-10 * self.nodata.abs().max(1.0)
-        }
+        values_match_nodata(v, self.nodata, self.data_type)
     }
 
     // ─── Geometry helpers ─────────────────────────────────────────────────

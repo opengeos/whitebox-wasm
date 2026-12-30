@@ -35,3 +35,6 @@ wbprojection = { path = "../wbprojection", version = "0.3.0" }
 wbgeotiff = { path = "../wbgeotiff", version = "0.1.2" }
 wbhdf = { path = "../wbhdf", version = "0.1.0" }
 
+[dev-dependencies]
+tempfile = "3"
+

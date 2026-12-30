@@ -66,32 +66,30 @@ pub fn read_contiguous_f32_window_in_file(
     element_count: usize,
     endianness: Endianness,
 ) -> WbhdfResult<Vec<f32>> {
+    use std::io::{Read, Seek, SeekFrom};
     let byte_len = element_count.checked_mul(4).ok_or_else(|| {
         WbhdfError::InvalidInput(format!(
             "contiguous f32 window size overflow: element_count={element_count}"
         ))
     })?;
-
-    let start = usize::try_from(byte_offset).map_err(|_| {
-        WbhdfError::InvalidInput(format!(
-            "contiguous f32 window offset does not fit usize: offset={byte_offset}"
-        ))
-    })?;
-    let end = start.checked_add(byte_len).ok_or_else(|| {
+    let end = byte_offset.checked_add(byte_len as u64).ok_or_else(|| {
         WbhdfError::InvalidInput(format!(
             "contiguous f32 window end overflow: offset={byte_offset}, elements={element_count}"
         ))
     })?;
 
-    let bytes = fs::read(container_path)?;
-    if end > bytes.len() {
+    let mut file = fs::File::open(container_path)?;
+    let file_len = file.metadata()?.len();
+    if end > file_len {
         return Err(WbhdfError::InvalidInput(format!(
-            "contiguous f32 window out of bounds: offset={byte_offset}, elements={element_count}, file_size={}",
-            bytes.len()
+            "contiguous f32 window out of bounds: offset={byte_offset}, elements={element_count}, file_size={file_len}"
         )));
     }
+    file.seek(SeekFrom::Start(byte_offset))?;
+    let mut buf = vec![0u8; byte_len];
+    file.read_exact(&mut buf)?;
 
-    decode_f32_slice(&bytes[start..end], endianness)
+    decode_f32_slice(&buf, endianness)
         .map_err(|err| WbhdfError::InvalidInput(format!("contiguous f32 decode failed: {err}")))
 }
 
@@ -102,32 +100,30 @@ pub fn read_contiguous_f64_window_in_file(
     element_count: usize,
     endianness: Endianness,
 ) -> WbhdfResult<Vec<f64>> {
+    use std::io::{Read, Seek, SeekFrom};
     let byte_len = element_count.checked_mul(8).ok_or_else(|| {
         WbhdfError::InvalidInput(format!(
             "contiguous f64 window size overflow: element_count={element_count}"
         ))
     })?;
-
-    let start = usize::try_from(byte_offset).map_err(|_| {
-        WbhdfError::InvalidInput(format!(
-            "contiguous f64 window offset does not fit usize: offset={byte_offset}"
-        ))
-    })?;
-    let end = start.checked_add(byte_len).ok_or_else(|| {
+    let end = byte_offset.checked_add(byte_len as u64).ok_or_else(|| {
         WbhdfError::InvalidInput(format!(
             "contiguous f64 window end overflow: offset={byte_offset}, elements={element_count}"
         ))
     })?;
 
-    let bytes = fs::read(container_path)?;
-    if end > bytes.len() {
+    let mut file = fs::File::open(container_path)?;
+    let file_len = file.metadata()?.len();
+    if end > file_len {
         return Err(WbhdfError::InvalidInput(format!(
-            "contiguous f64 window out of bounds: offset={byte_offset}, elements={element_count}, file_size={}",
-            bytes.len()
+            "contiguous f64 window out of bounds: offset={byte_offset}, elements={element_count}, file_size={file_len}"
         )));
     }
+    file.seek(SeekFrom::Start(byte_offset))?;
+    let mut buf = vec![0u8; byte_len];
+    file.read_exact(&mut buf)?;
 
-    decode_f64_slice(&bytes[start..end], endianness)
+    decode_f64_slice(&buf, endianness)
         .map_err(|err| WbhdfError::InvalidInput(format!("contiguous f64 decode failed: {err}")))
 }
 

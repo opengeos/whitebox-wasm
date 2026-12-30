@@ -331,9 +331,29 @@ impl GeoKeyDirectory {
         if let Some(v) = lat0 { s.push_str(&format!(" +lat_0={v}")); }
         if let Some(v) = lon0 { s.push_str(&format!(" +lon_0={v}")); }
         if let Some(v) = d(ProjScaleAtNatOriginGeoKey) { s.push_str(&format!(" +k_0={v}")); }
-        s.push_str(&format!(" +x_0={} +y_0={}",
-            d(ProjFalseEastingGeoKey).or_else(|| d(ProjFalseOriginEastingGeoKey)).unwrap_or(0.0),
-            d(ProjFalseNorthingGeoKey).or_else(|| d(ProjFalseOriginNorthingGeoKey)).unwrap_or(0.0)));
+        let (to_meter, units_param): (f64, String) = match self.get(ProjLinearUnitsGeoKey) {
+            Some(GeoKeyValue::Short(9002)) => (0.3048, " +units=ft".into()),
+            Some(GeoKeyValue::Short(9003)) => (1200.0 / 3937.0, " +units=us-ft".into()),
+            Some(GeoKeyValue::Short(9014)) => (1.8288, " +units=fath".into()),
+            Some(GeoKeyValue::Short(9036)) => (1000.0, " +units=km".into()),
+            Some(GeoKeyValue::Short(32767)) => {
+                if let Some(u) = d(ProjLinearUnitSizeGeoKey).filter(|v| v.is_finite() && *v > 0.0) {
+                    (u, format!(" +to_meter={u}"))
+                } else {
+                    (1.0, " +units=m".into())
+                }
+            }
+            _ => (1.0, " +units=m".into()),
+        };
+        let x0 = d(ProjFalseEastingGeoKey)
+            .or_else(|| d(ProjFalseOriginEastingGeoKey))
+            .unwrap_or(0.0)
+            * to_meter;
+        let y0 = d(ProjFalseNorthingGeoKey)
+            .or_else(|| d(ProjFalseOriginNorthingGeoKey))
+            .unwrap_or(0.0)
+            * to_meter;
+        s.push_str(&format!(" +x_0={x0} +y_0={y0}"));
         match self.get(GeographicTypeGeoKey) {
             Some(GeoKeyValue::Short(4326)) => s.push_str(" +datum=WGS84"),
             Some(GeoKeyValue::Short(4269)) => s.push_str(" +datum=NAD83"),
@@ -343,20 +363,7 @@ impl GeoKeyDirectory {
                 _ => s.push_str(" +datum=WGS84"),
             },
         }
-        match self.get(ProjLinearUnitsGeoKey) {
-            Some(GeoKeyValue::Short(9002)) => s.push_str(" +units=ft"),
-            Some(GeoKeyValue::Short(9003)) => s.push_str(" +units=us-ft"),
-            Some(GeoKeyValue::Short(9014)) => s.push_str(" +units=fath"),
-            Some(GeoKeyValue::Short(9036)) => s.push_str(" +units=km"),
-            Some(GeoKeyValue::Short(32767)) => {
-                if let Some(u) = d(ProjLinearUnitSizeGeoKey).filter(|v| v.is_finite() && *v > 0.0) {
-                    s.push_str(&format!(" +to_meter={u}"));
-                } else {
-                    s.push_str(" +units=m");
-                }
-            }
-            _ => s.push_str(" +units=m"),
-        }
+        s.push_str(&units_param);
         s.push_str(" +no_defs");
         Some(s)
     }
@@ -653,8 +660,11 @@ mod tests {
             .short(GeographicTypeGeoKey, 4269)
             .double(ProjNatOriginLatGeoKey, 35.0)
             .double(ProjNatOriginLongGeoKey, -84.0)
+            .double(ProjFalseEastingGeoKey, 1000.0)
             .build();
-        assert!(gk_ft.to_proj_string().unwrap().contains("+units=ft"));
+        let proj_ft = gk_ft.to_proj_string().unwrap();
+        assert!(proj_ft.contains("+units=ft"));
+        assert!(proj_ft.contains("+x_0=304.8"));
 
         let gk_usft = GeoKeyBuilder::new()
             .model_type(ModelType::Projected)

@@ -16648,6 +16648,18 @@ fn segment_intersection_points(
     out
 }
 
+/// A ring's vertices as a closed line. A `Ring` doesn't repeat its first vertex, so its last edge
+/// is only there once that vertex is put back at the end.
+fn closed_ring_coords(ring: &wbvector::Ring) -> Vec<wbvector::Coord> {
+    let mut coords = ring.coords().to_vec();
+    if let (Some(first), Some(last)) = (coords.first().cloned(), coords.last()) {
+        if first.x != last.x || first.y != last.y {
+            coords.push(first);
+        }
+    }
+    coords
+}
+
 fn collect_lines_from_geometry(
     geometry: &wbvector::Geometry,
     source_index: usize,
@@ -16677,14 +16689,14 @@ fn collect_lines_from_geometry(
             if exterior.coords().len() >= 2 {
                 out.push(IndexedLine {
                     source_index,
-                    coords: exterior.coords().to_vec(),
+                    coords: closed_ring_coords(exterior),
                 });
             }
             for ring in interiors {
                 if ring.coords().len() >= 2 {
                     out.push(IndexedLine {
                         source_index,
-                        coords: ring.coords().to_vec(),
+                        coords: closed_ring_coords(ring),
                     });
                 }
             }
@@ -16694,14 +16706,14 @@ fn collect_lines_from_geometry(
                 if exterior.coords().len() >= 2 {
                     out.push(IndexedLine {
                         source_index,
-                        coords: exterior.coords().to_vec(),
+                        coords: closed_ring_coords(exterior),
                     });
                 }
                 for ring in interiors {
                     if ring.coords().len() >= 2 {
                         out.push(IndexedLine {
                             source_index,
-                            coords: ring.coords().to_vec(),
+                            coords: closed_ring_coords(ring),
                         });
                     }
                 }
@@ -35871,6 +35883,92 @@ mod tests {
         let dy_cells = (utm.y_max() - utm_cropped.y_max()) / utm.cell_size_y;
         assert!((dx_cells - dx_cells.round()).abs() < 1e-9, "x origin off-grid: {dx_cells}");
         assert!((dy_cells - dy_cells.round()).abs() < 1e-9, "y origin off-grid: {dy_cells}");
+    }
+
+    /// Readers store a polygon ring without repeating its first vertex, so its last edge has to be
+    /// put back when the ring is used as linework.
+    #[test]
+    fn polygon_boundaries_keep_their_closing_edge_as_linework() {
+        const OX: f64 = 716_000.0;
+        const OY: f64 = 7_700_000.0;
+        // Counter-clockwise from the south-east corner, so the closing edge is the south side.
+        let square = |min: f64, max: f64, repeat_first: bool| {
+            let mut coords = vec![
+                wbvector::Coord::xy(OX + max, OY + min),
+                wbvector::Coord::xy(OX + max, OY + max),
+                wbvector::Coord::xy(OX + min, OY + max),
+                wbvector::Coord::xy(OX + min, OY + min),
+            ];
+            if repeat_first {
+                coords.push(coords[0].clone());
+            }
+            wbvector::Ring::new(coords)
+        };
+        let store = |geom_type, geometries: Vec<wbvector::Geometry>| {
+            let mut layer = wbvector::Layer::new("layer".to_string());
+            layer.geom_type = Some(geom_type);
+            layer.set_crs_epsg(Some(31983));
+            for (i, geometry) in geometries.into_iter().enumerate() {
+                layer.push(wbvector::Feature {
+                    fid: i as u64 + 1,
+                    geometry: Some(geometry),
+                    attributes: vec![],
+                });
+            }
+            vector_memory_store::make_vector_memory_path(&vector_memory_store::put_vector(layer))
+        };
+        let run = |tool: &dyn Tool, mut args: ToolArgs| {
+            args.insert("output".to_string(), json!(IMPLICIT_MEMORY_VECTOR_OUTPUT_PATH));
+            let sink = RecordingProgressSink::new();
+            let ctx = ToolContext { progress: &sink, capabilities: &AllowAllCapabilities };
+            let res = tool.run(&args, &ctx).expect("tool runs");
+            let path = res.outputs["path"].as_str().expect("output path");
+            read_vector_layer_from_path(path, "output").expect("read output")
+        };
+
+        // One horizontal and one vertical line, each crossing the square from side to side.
+        let cross = store(
+            wbvector::GeometryType::LineString,
+            vec![
+                wbvector::Geometry::LineString(vec![
+                    wbvector::Coord::xy(OX - 10.0, OY + 50.0),
+                    wbvector::Coord::xy(OX + 110.0, OY + 50.0),
+                ]),
+                wbvector::Geometry::LineString(vec![
+                    wbvector::Coord::xy(OX + 50.0, OY - 10.0),
+                    wbvector::Coord::xy(OX + 50.0, OY + 110.0),
+                ]),
+            ],
+        );
+        for repeat_first in [false, true] {
+            let exterior = square(0.0, 100.0, repeat_first);
+            let hole = square(20.0, 40.0, repeat_first);
+            let polygon = |interiors| wbvector::Geometry::Polygon { exterior: exterior.clone(), interiors };
+            let multi = |interiors| wbvector::Geometry::MultiPolygon(vec![(exterior.clone(), interiors)]);
+            // The cross makes four faces, and the hole, inside the south-west one, a fifth.
+            for (geom_type, geometry, faces, crossings) in [
+                (wbvector::GeometryType::Polygon, polygon(vec![]), 4, 4),
+                (wbvector::GeometryType::Polygon, polygon(vec![hole.clone()]), 5, 4),
+                (wbvector::GeometryType::MultiPolygon, multi(vec![]), 4, 4),
+                (wbvector::GeometryType::MultiPolygon, multi(vec![hole.clone()]), 5, 4),
+            ] {
+                let label = format!("{geom_type:?}, first vertex repeated: {repeat_first}, {faces} faces");
+                let area = store(geom_type, vec![geometry]);
+
+                let mut args = ToolArgs::new();
+                args.insert("inputs".to_string(), json!([cross.clone(), area.clone()]));
+                assert_eq!(run(&PolygonizeTool, args).features.len(), faces, "polygonize: {label}");
+
+                let mut args = ToolArgs::new();
+                args.insert("input".to_string(), json!(cross.clone()));
+                args.insert("overlay".to_string(), json!(area));
+                assert_eq!(
+                    run(&LineIntersectionsTool, args).features.len(),
+                    crossings,
+                    "line_intersections: {label}"
+                );
+            }
+        }
     }
 
     #[test]

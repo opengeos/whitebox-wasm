@@ -38,6 +38,7 @@ pub mod key {
     pub const ProjectionGeoKey: u16 = 3074;
     pub const ProjCoordTransGeoKey: u16 = 3075;
     pub const ProjLinearUnitsGeoKey: u16 = 3076;
+    pub const ProjLinearUnitSizeGeoKey: u16 = 3077;
     pub const ProjStdParallel1GeoKey: u16 = 3078;
     pub const ProjStdParallel2GeoKey: u16 = 3079;
     pub const ProjNatOriginLongGeoKey: u16 = 3080;
@@ -330,9 +331,29 @@ impl GeoKeyDirectory {
         if let Some(v) = lat0 { s.push_str(&format!(" +lat_0={v}")); }
         if let Some(v) = lon0 { s.push_str(&format!(" +lon_0={v}")); }
         if let Some(v) = d(ProjScaleAtNatOriginGeoKey) { s.push_str(&format!(" +k_0={v}")); }
-        s.push_str(&format!(" +x_0={} +y_0={}",
-            d(ProjFalseEastingGeoKey).or_else(|| d(ProjFalseOriginEastingGeoKey)).unwrap_or(0.0),
-            d(ProjFalseNorthingGeoKey).or_else(|| d(ProjFalseOriginNorthingGeoKey)).unwrap_or(0.0)));
+        let (to_meter, units_param): (f64, String) = match self.get(ProjLinearUnitsGeoKey) {
+            Some(GeoKeyValue::Short(9002)) => (0.3048, " +units=ft".into()),
+            Some(GeoKeyValue::Short(9003)) => (1200.0 / 3937.0, " +units=us-ft".into()),
+            Some(GeoKeyValue::Short(9014)) => (1.8288, " +units=fath".into()),
+            Some(GeoKeyValue::Short(9036)) => (1000.0, " +units=km".into()),
+            Some(GeoKeyValue::Short(32767)) => {
+                if let Some(u) = d(ProjLinearUnitSizeGeoKey).filter(|v| v.is_finite() && *v > 0.0) {
+                    (u, format!(" +to_meter={u}"))
+                } else {
+                    (1.0, " +units=m".into())
+                }
+            }
+            _ => (1.0, " +units=m".into()),
+        };
+        let x0 = d(ProjFalseEastingGeoKey)
+            .or_else(|| d(ProjFalseOriginEastingGeoKey))
+            .unwrap_or(0.0)
+            * to_meter;
+        let y0 = d(ProjFalseNorthingGeoKey)
+            .or_else(|| d(ProjFalseOriginNorthingGeoKey))
+            .unwrap_or(0.0)
+            * to_meter;
+        s.push_str(&format!(" +x_0={x0} +y_0={y0}"));
         match self.get(GeographicTypeGeoKey) {
             Some(GeoKeyValue::Short(4326)) => s.push_str(" +datum=WGS84"),
             Some(GeoKeyValue::Short(4269)) => s.push_str(" +datum=NAD83"),
@@ -342,7 +363,8 @@ impl GeoKeyDirectory {
                 _ => s.push_str(" +datum=WGS84"),
             },
         }
-        s.push_str(" +units=m +no_defs");
+        s.push_str(&units_param);
+        s.push_str(" +no_defs");
         Some(s)
     }
 
@@ -625,5 +647,34 @@ mod tests {
         assert!(GeoKeyDirectory::from_proj_string("+proj=stere +lat_0=52 +lon_0=5").is_some());
         assert!(GeoKeyDirectory::from_proj_string("+proj=merc +lat_ts=56.5 +datum=WGS84").is_none());
         assert!(GeoKeyDirectory::from_proj_string("+proj=stere +lat_0=1r +datum=WGS84").is_none());
+    }
+
+    #[test]
+    fn to_proj_string_preserves_linear_units_feet() {
+        use key::*;
+        let gk_ft = GeoKeyBuilder::new()
+            .model_type(ModelType::Projected)
+            .short(ProjectedCSTypeGeoKey, 32767)
+            .short(ProjCoordTransGeoKey, 1)
+            .short(ProjLinearUnitsGeoKey, 9002)
+            .short(GeographicTypeGeoKey, 4269)
+            .double(ProjNatOriginLatGeoKey, 35.0)
+            .double(ProjNatOriginLongGeoKey, -84.0)
+            .double(ProjFalseEastingGeoKey, 1000.0)
+            .build();
+        let proj_ft = gk_ft.to_proj_string().unwrap();
+        assert!(proj_ft.contains("+units=ft"));
+        assert!(proj_ft.contains("+x_0=304.8"));
+
+        let gk_usft = GeoKeyBuilder::new()
+            .model_type(ModelType::Projected)
+            .short(ProjectedCSTypeGeoKey, 32767)
+            .short(ProjCoordTransGeoKey, 1)
+            .short(ProjLinearUnitsGeoKey, 9003)
+            .short(GeographicTypeGeoKey, 4269)
+            .double(ProjNatOriginLatGeoKey, 35.0)
+            .double(ProjNatOriginLongGeoKey, -84.0)
+            .build();
+        assert!(gk_usft.to_proj_string().unwrap().contains("+units=us-ft"));
     }
 }

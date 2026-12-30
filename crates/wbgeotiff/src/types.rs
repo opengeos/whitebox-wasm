@@ -119,6 +119,40 @@ impl GeoTransform {
             -sy,
         ))
     }
+
+    /// Build a `GeoTransform` from the 16-element TIFF `ModelTransformationTag` (34264)
+    /// 4x4 row-major affine matrix:
+    /// `X = m[0]*col + m[1]*row + m[3]`, `Y = m[4]*col + m[5]*row + m[7]`.
+    pub fn from_transformation_matrix(m: &[f64]) -> Option<Self> {
+        if m.len() < 16 {
+            return None;
+        }
+        Some(Self::new(m[3], m[0], m[1], m[7], m[4], m[5]))
+    }
+
+    /// Compute the axis-aligned bounding box covering all four raster corners,
+    /// handling rotated and sheared affine transforms accurately.
+    pub fn bounding_box(&self, width: u32, height: u32) -> BoundingBox {
+        let w = width as f64;
+        let h = height as f64;
+        let corners = [
+            self.pixel_to_geo(0.0, 0.0),
+            self.pixel_to_geo(w, 0.0),
+            self.pixel_to_geo(0.0, h),
+            self.pixel_to_geo(w, h),
+        ];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        BoundingBox::new(min_x, min_y, max_x, max_y)
+    }
 }
 
 impl Default for GeoTransform {

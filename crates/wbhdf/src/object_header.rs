@@ -245,18 +245,27 @@ pub fn parse_continuation_chunk_in_file(
 }
 
 pub fn read_contiguous_layout_bytes_in_file(path: &Path, layout: &LayoutMessage) -> WbhdfResult<Vec<u8>> {
-    let bytes = fs::read(path)?;
-    let start = layout.data_address as usize;
-    let size = layout.data_size as usize;
-    let end = start.saturating_add(size);
-
-    if end > bytes.len() {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let end = layout
+        .data_address
+        .checked_add(layout.data_size)
+        .ok_or_else(|| {
+            WbhdfError::UnsupportedLayout("contiguous layout offset + size overflow".to_string())
+        })?;
+    if end > file_len {
         return Err(WbhdfError::UnsupportedLayout(
             "contiguous layout extends beyond container bytes".to_string(),
         ));
     }
-
-    Ok(bytes[start..end].to_vec())
+    let size = usize::try_from(layout.data_size).map_err(|_| {
+        WbhdfError::UnsupportedLayout("contiguous layout size exceeds usize".to_string())
+    })?;
+    file.seek(SeekFrom::Start(layout.data_address))?;
+    let mut buf = vec![0u8; size];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 fn find_object_header_signatures(bytes: &[u8]) -> Vec<usize> {
@@ -286,7 +295,7 @@ fn parse_v2_header_at(bytes: &[u8], offset: usize) -> Option<ObjectHeaderV2> {
         _ => 8,
     };
 
-    let prefix_metadata_len = timestamp_field_len(flags);
+    let prefix_metadata_len = v2_prefix_optional_fields_len(flags);
     let chunk_size_offset = offset + 6 + prefix_metadata_len;
     if bytes.len() < chunk_size_offset + size_len {
         return None;
@@ -298,7 +307,7 @@ fn parse_v2_header_at(bytes: &[u8], offset: usize) -> Option<ObjectHeaderV2> {
     }
 
     let prefix_len = 6 + prefix_metadata_len + size_len;
-    let messages = parse_v2_messages(bytes, offset, prefix_len, chunk0_size as usize);
+    let messages = parse_v2_messages(bytes, offset, prefix_len, chunk0_size as usize, flags);
     let continuations = parse_header_continuations(bytes, &messages);
     let dataspaces = parse_dataspace_messages(bytes, &messages);
     let datatypes = parse_datatype_messages(bytes, &messages);
@@ -407,30 +416,41 @@ fn parse_v1_fill_value_messages(
         .collect()
 }
 
-fn timestamp_field_len(flags: u8) -> usize {
+/// Optional v2 object-header prefix fields between `flags` and `chunk0_size`:
+/// - bit 5 (`0x20`): 16 bytes of access/modification/change/birth timestamps
+/// - bit 4 (`0x10`): 4 bytes of non-default attribute storage phase change values
+fn v2_prefix_optional_fields_len(flags: u8) -> usize {
+    let mut extra = 0usize;
     if flags & 0x20 != 0 {
-        16
-    } else {
-        0
+        extra += 16;
     }
+    if flags & 0x10 != 0 {
+        extra += 4;
+    }
+    extra
 }
+
 fn parse_v2_messages(
     bytes: &[u8],
     object_header_offset: usize,
     prefix_len: usize,
     chunk0_size: usize,
+    header_flags: u8,
 ) -> Vec<ObjectHeaderMessageHeader> {
     let mut messages = Vec::new();
     let chunk_end = object_header_offset
         .saturating_add(prefix_len)
         .saturating_add(chunk0_size);
     let mut cursor = object_header_offset.saturating_add(prefix_len);
+    // HDF5 v2 bit 2 (0x04): 2-byte attribute creation order field follows the
+    // 4-byte message header for every message in this object header.
+    let msg_header_len = if header_flags & 0x04 != 0 { 6 } else { 4 };
 
-    while cursor + 4 <= bytes.len() && cursor + 4 <= chunk_end {
+    while cursor + msg_header_len <= bytes.len() && cursor + msg_header_len <= chunk_end {
         let type_id = bytes[cursor];
         let size = u16::from_le_bytes([bytes[cursor + 1], bytes[cursor + 2]]);
         let flags = bytes[cursor + 3];
-        let data_offset = cursor + 4;
+        let data_offset = cursor + msg_header_len;
         let next_cursor = data_offset.saturating_add(size as usize);
 
         if size == 0 && type_id == 0 {
@@ -1158,5 +1178,32 @@ mod tests {
                 value_bytes: vec![0xff, 0xff, 0x7f, 0x7f],
             }
         );
+    }
+
+    #[test]
+    fn parse_v2_header_handles_phase_change_and_creation_order_flags() {
+        // OHDR v2 with flags = 0x14 (0x10 non-default phase change + 0x04 creation order tracked,
+        // size_len = 1 byte).
+        // Prefix: "OHDR" (4) + ver=2 (1) + flags=0x14 (1) + phase_change (4) + chunk0_size=8 (1) = 11 bytes.
+        // Message: type=0x01 (1) + size=2 (2) + msg_flags=0 (1) + creation_order (2) + payload [0xAA, 0xBB] (2) = 8 bytes.
+        let bytes = [
+            b'O', b'H', b'D', b'R',
+            2, 0x14,
+            8, 0, 6, 0, // non-default attribute phase change values (4 bytes)
+            8,          // chunk0_size = 8
+            0x01, 2, 0, 0, // msg type=1, size=2, flags=0
+            0x05, 0x00,    // 2-byte creation order
+            0xAA, 0xBB,    // 2-byte payload
+        ];
+        let hdr = ObjectHeader::parse(&bytes).expect("v2 header with 0x14 flags should parse");
+        assert_eq!(hdr.v2_headers.len(), 1);
+        let v2 = &hdr.v2_headers[0];
+        assert_eq!(v2.prefix_len, 11);
+        assert_eq!(v2.chunk0_size, 8);
+        assert_eq!(v2.messages.len(), 1);
+        assert_eq!(v2.messages[0].type_id, 0x01);
+        assert_eq!(v2.messages[0].size, 2);
+        assert_eq!(v2.messages[0].data_offset, 17);
+        assert_eq!(&bytes[v2.messages[0].data_offset..v2.messages[0].data_offset + 2], &[0xAA, 0xBB]);
     }
 }

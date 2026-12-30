@@ -136,6 +136,8 @@ pub enum Compression {
     Jpeg,
     /// Deflate (zlib) — Adobe variant, TIFF code 8.
     Deflate,
+    /// Zstandard compression, TIFF code 50000.
+    Zstd,
     /// WebP compression, TIFF code 50001.
     WebP,
     /// JPEG-XL compression, TIFF code 50002.
@@ -156,6 +158,7 @@ impl Compression {
             Self::OldJpeg => 6,
             Self::Jpeg => 7,
             Self::Deflate => 8,
+            Self::Zstd => 50000,
             Self::WebP => 50001,
             Self::JpegXl => 50002,
             Self::PackBits => 32773,
@@ -172,6 +175,7 @@ impl Compression {
             6 => Self::OldJpeg,
             7 => Self::Jpeg,
             8 | 32946 => Self::Deflate, // 32946 is the "old" deflate code
+            50000 => Self::Zstd,
             50001 => Self::WebP,
             50002 => Self::JpegXl,
             32773 => Self::PackBits,
@@ -188,6 +192,7 @@ impl Compression {
             Self::OldJpeg => "OldJPEG",
             Self::Jpeg => "JPEG",
             Self::Deflate => "Deflate",
+            Self::Zstd => "ZSTD",
             Self::WebP => "WebP",
             Self::JpegXl => "JPEG-XL",
             Self::PackBits => "PackBits",

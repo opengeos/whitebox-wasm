@@ -74,9 +74,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crs_info::CrsInfo;
 use crate::error::{Result, RasterError};
@@ -116,15 +113,9 @@ const HFA_COMPRESS_RLC: u32 = 1;
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-/// Read an ERDAS IMAGINE `.img` file (read-only).
+/// Read an ERDAS IMAGINE `.img` file (read-only, pure Rust).
 pub fn read(path: &str) -> Result<Raster> {
-    match read_native(path) {
-        Ok(raster) => Ok(raster),
-        Err(native_err) => match read_via_gdal_translate(path) {
-            Ok(raster) => Ok(raster),
-            Err(_) => Err(native_err),
-        },
-    }
+    read_native(path)
 }
 
 fn read_native(path: &str) -> Result<Raster> {
@@ -297,28 +288,6 @@ fn read_native(path: &str) -> Result<Raster> {
         ..Default::default()
     };
     Raster::from_data(cfg, all_data)
-}
-
-fn read_via_gdal_translate(path: &str) -> Result<Raster> {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp_path: PathBuf = std::env::temp_dir().join(format!("wbw_hfa_fallback_{unique}.tif"));
-
-    let status = Command::new("gdal_translate")
-        .args(["-of", "GTiff", path, temp_path.to_string_lossy().as_ref()])
-        .status();
-
-    let status = match status {
-        Ok(status) if status.success() => status,
-        _ => return Err(RasterError::CorruptData("HFA: native parser failed and GDAL fallback was unavailable".into())),
-    };
-    let _ = status;
-
-    let result = super::geotiff::read(temp_path.to_string_lossy().as_ref());
-    let _ = std::fs::remove_file(&temp_path);
-    result
 }
 
 fn read_root_and_entry_header_len(raw: &[u8]) -> Result<(usize, usize)> {
@@ -712,8 +681,18 @@ fn read_tiled_pixels(
     }
     let d = &raw[off..off + dms.data_size.min(raw.len() - off)];
 
-    let num_virtual_blocks = read_i32_le(d, 0) as usize;
-    if num_virtual_blocks == 0 || d.len() < DMS_HEADER + num_virtual_blocks * BLOCK_INFO_SIZE {
+    let num_virtual_blocks_i32 = read_i32_le(d, 0);
+    if num_virtual_blocks_i32 <= 0 {
+        return Err(RasterError::CorruptData(format!(
+            "HFA: invalid RasterDMS numVirtualBlocks {num_virtual_blocks_i32}"
+        )));
+    }
+    let num_virtual_blocks = num_virtual_blocks_i32 as usize;
+    let required_bytes = num_virtual_blocks
+        .checked_mul(BLOCK_INFO_SIZE)
+        .and_then(|v| v.checked_add(DMS_HEADER))
+        .ok_or_else(|| RasterError::CorruptData("HFA: RasterDMS block table size overflow".into()))?;
+    if d.len() < required_bytes {
         return Err(RasterError::CorruptData(format!(
             "HFA: RasterDMS block count {num_virtual_blocks} inconsistent with node data size {}", d.len()
         )));

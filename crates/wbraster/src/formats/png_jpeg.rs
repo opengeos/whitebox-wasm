@@ -31,6 +31,8 @@ struct WorldFile {
     f: f64,
 }
 
+const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+
 /// Read a PNG raster with optional world-file georeferencing and `.prj` CRS sidecar.
 /// 
 /// PNG files are read in RGB/RGBA format and treated as single-band rasters.
@@ -38,11 +40,18 @@ struct WorldFile {
 /// CRS information is loaded from accompanying `.prj` sidecar file if available.
 pub fn read_png(path: &str) -> Result<Raster> {
     let file = File::open(path)?;
-    let decoder = png::Decoder::new(BufReader::new(file));
+    let mut limits = png::Limits::default();
+    limits.bytes = MAX_DECODED_IMAGE_BYTES;
+    let decoder = png::Decoder::new_with_limits(BufReader::new(file), limits);
     let mut reader = decoder.read_info().map_err(|e| RasterError::CorruptData(format!("PNG decode error: {e}")))?;
     let out_size = reader
         .output_buffer_size()
         .ok_or_else(|| RasterError::CorruptData("PNG decode error: unknown output buffer size".into()))?;
+    if out_size > MAX_DECODED_IMAGE_BYTES {
+        return Err(RasterError::CorruptData(format!(
+            "PNG decoded size {out_size} exceeds limit of {MAX_DECODED_IMAGE_BYTES} bytes"
+        )));
+    }
     let mut buf = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut buf)
@@ -129,12 +138,30 @@ pub fn read_png(path: &str) -> Result<Raster> {
 pub fn read_jpeg(path: &str) -> Result<Raster> {
     let file = File::open(path)?;
     let mut decoder = jpeg_decoder::Decoder::new(BufReader::new(file));
-    let pixels = decoder
-        .decode()
-        .map_err(|e| RasterError::CorruptData(format!("JPEG decode error: {e}")))?;
+    decoder
+        .read_info()
+        .map_err(|e| RasterError::CorruptData(format!("JPEG header error: {e}")))?;
     let info = decoder
         .info()
         .ok_or_else(|| RasterError::CorruptData("JPEG decode error: missing image info".into()))?;
+    let channels = match info.pixel_format {
+        PixelFormat::L8 => 1usize,
+        PixelFormat::RGB24 => 3usize,
+        PixelFormat::CMYK32 => 4usize,
+        _ => 4usize,
+    };
+    let est_bytes = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|n| n.checked_mul(channels))
+        .ok_or_else(|| RasterError::CorruptData("JPEG dimensions overflow".into()))?;
+    if est_bytes > MAX_DECODED_IMAGE_BYTES {
+        return Err(RasterError::CorruptData(format!(
+            "JPEG decoded size {est_bytes} exceeds limit of {MAX_DECODED_IMAGE_BYTES} bytes"
+        )));
+    }
+    let pixels = decoder
+        .decode()
+        .map_err(|e| RasterError::CorruptData(format!("JPEG decode error: {e}")))?;
 
     let cols = info.width as usize;
     let rows = info.height as usize;

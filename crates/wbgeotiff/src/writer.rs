@@ -137,6 +137,7 @@ pub struct GeoTiffWriter {
     pub(crate) no_data:         Option<f64>,
     pub(crate) software:        Option<String>,
     pub(crate) jpeg_quality:    u8,
+    pub(crate) predictor:       u16,
     /// Write as BigTIFF (magic=43, 8-byte offsets).  Recommended for files >4 GB.
     pub(crate) bigtiff:         bool,
     /// SubFileType tag value (0 = main image, 1 = overview).
@@ -160,6 +161,7 @@ impl GeoTiffWriter {
             no_data:         None,
             software:        Some("geotiff-rs".into()),
             jpeg_quality:    85,
+            predictor:       compression::PREDICTOR_NONE,
             bigtiff:         false,
             sub_file_type:   0,
         }
@@ -179,6 +181,11 @@ impl GeoTiffWriter {
     /// Set JPEG quality in range 1..=100 (used when `Compression::Jpeg` is selected).
     pub fn jpeg_quality(mut self, quality: u8) -> Self {
         self.jpeg_quality = quality.clamp(1, 100);
+        self
+    }
+    /// Set TIFF predictor (1 = none, 2 = horizontal differencing, 3 = floating point).
+    pub fn predictor(mut self, predictor: u16) -> Self {
+        self.predictor = predictor;
         self
     }
     /// Enable BigTIFF output (required for files > ~4 GB).
@@ -291,7 +298,10 @@ impl GeoTiffWriter {
 
     fn validate(&self, n: usize) -> Result<()> {
         let expected = self.width as usize * self.height as usize * self.bands as usize;
-        if n != expected { Err(GeoTiffError::DataSizeMismatch { expected, actual: n }) } else { Ok(()) }
+        if n != expected {
+            return Err(GeoTiffError::DataSizeMismatch { expected, actual: n });
+        }
+        self.validate_compression_settings(self.bands as usize)
     }
 
     // ── Core writer ───────────────────────────────────────────────────────────
@@ -350,7 +360,21 @@ impl GeoTiffWriter {
             let row_end = (row_start + rps).min(self.height as usize);
             let raw = &pixel_bytes[row_start * row_bytes..row_end * row_bytes];
             let chunk_h = (row_end - row_start) as u32;
-            self.compress_chunk(raw, self.width, chunk_h, spp)
+            if self.predictor > compression::PREDICTOR_NONE {
+                let mut pred = raw.to_vec();
+                compression::apply_predictor(
+                    &mut pred,
+                    self.predictor,
+                    self.width as usize,
+                    row_end - row_start,
+                    spp,
+                    bps_b,
+                    BO,
+                )?;
+                self.compress_chunk(&pred, self.width, chunk_h, spp)
+            } else {
+                self.compress_chunk(raw, self.width, chunk_h, spp)
+            }
             })
             .collect();
         let chunks = chunks?;
@@ -396,6 +420,17 @@ impl GeoTiffWriter {
                     let len = copy_w * spp * bps_b;
                     tile[dst_off..dst_off + len]
                         .copy_from_slice(&pixel_bytes[src_off..src_off + len]);
+                }
+                if self.predictor > compression::PREDICTOR_NONE {
+                    compression::apply_predictor(
+                        &mut tile,
+                        self.predictor,
+                        tw,
+                        th,
+                        spp,
+                        bps_b,
+                        BO,
+                    )?;
                 }
                 self.compress_chunk(&tile, tile_width, tile_height, spp)
             })
@@ -453,6 +488,9 @@ impl GeoTiffWriter {
         push_rational(&mut tags, tag::XResolution, 72, 1);
         push_rational(&mut tags, tag::YResolution,  72, 1);
         push_short(&mut tags, tag::PlanarConfiguration, self.planar_config.tag_value() as u32);
+        if self.predictor > compression::PREDICTOR_NONE {
+            push_short(&mut tags, tag::Predictor, self.predictor as u32);
+        }
         // One SampleFormat value per sample, like BitsPerSample: readers such
         // as geotiff.js index it by sample and fail on band 2+ of a short array.
         push_shorts(&mut tags, tag::SampleFormat, &vec![self.sample_format.tag_value(); spp]);
@@ -521,6 +559,46 @@ impl GeoTiffWriter {
                     tag: "SamplesPerPixel",
                     value: spp as u64,
                 });
+            }
+        }
+        if self.predictor > compression::PREDICTOR_NONE {
+            if matches!(
+                self.compression,
+                Compression::Jpeg | Compression::WebP | Compression::JpegXl
+            ) {
+                return Err(GeoTiffError::CompressionError {
+                    codec: "Predictor",
+                    message: format!(
+                        "TIFF predictor {} cannot be combined with lossy pixel codec {:?}",
+                        self.predictor, self.compression
+                    ),
+                });
+            }
+            match self.predictor {
+                compression::PREDICTOR_HORIZONTAL => {
+                    if !matches!(self.bits_per_sample, 8 | 16 | 32 | 64) {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                compression::PREDICTOR_FLOATING_POINT => {
+                    if self.sample_format != SampleFormat::IeeeFloat
+                        || !matches!(self.bits_per_sample, 32 | 64)
+                    {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(GeoTiffError::UnsupportedTagValue {
+                        tag: "Predictor",
+                        value: other as u64,
+                    });
+                }
             }
         }
         Ok(())

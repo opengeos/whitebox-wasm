@@ -109,7 +109,7 @@ pub(crate) fn discover_multiscale_levels_v3(dir: &Path) -> Vec<std::path::PathBu
                 let paths: Vec<_> = datasets
                     .iter()
                     .filter_map(|d| d.get("path").and_then(Value::as_str))
-                    .map(|p| dir.join(p))
+                    .filter_map(|p| super::zarr::safe_subpath(dir, p))
                     .filter(|p| p.join("zarr.json").exists())
                     .collect();
                 if !paths.is_empty() {
@@ -176,7 +176,8 @@ pub(crate) fn read_from_dir(dir: &Path) -> Result<Raster> {
         .as_ref()
         .ok_or_else(|| RasterError::CorruptData("zarr.json missing required 'codecs'".into()))?;
     let (codec_endian, compressor, transpose_spec) = parse_codec_pipeline(codecs, default_endian)?;
-    let ndim = if bands > 1 { 3 } else { 2 };
+    let is_3d = shape.len() == 3;
+    let ndim = shape.len();
     let transpose_order: Option<Vec<usize>> = match transpose_spec {
         TransposeSpec::None | TransposeSpec::C => None,
         TransposeSpec::F => {
@@ -230,7 +231,7 @@ pub(crate) fn read_from_dir(dir: &Path) -> Result<Raster> {
                     let this_bands = (bands - cb * chunk_bands).min(chunk_bands);
                     let this_rows = (rows - cr * chunk_rows).min(chunk_rows);
                     let this_cols = (cols - cc * chunk_cols).min(chunk_cols);
-                    let chunk_path = if bands > 1 {
+                    let chunk_path = if is_3d {
                         resolve_chunk_path(dir, &encoding_name, &encoding_sep, &[cb, cr, cc])
                     } else {
                         resolve_chunk_path(dir, &encoding_name, &encoding_sep, &[cr, cc])
@@ -239,22 +240,22 @@ pub(crate) fn read_from_dir(dir: &Path) -> Result<Raster> {
                     let chunk_data = if chunk_path.exists() {
                         let chunk_bytes = fs::read(&chunk_path)?;
                         let raw = decompress_bytes(&compressor, &chunk_bytes)?;
+                        let bpp = dtype.size_bytes();
+                        let this_size = this_bands * this_rows * this_cols;
+                        let full_size = chunk_bands * chunk_rows * chunk_cols;
+                        let n_stored = raw.len() / bpp;
+                        let this_shape: Vec<usize> = if is_3d {
+                            vec![this_bands, this_rows, this_cols]
+                        } else {
+                            vec![this_rows, this_cols]
+                        };
+                        let full_shape: Vec<usize> = if is_3d {
+                            vec![chunk_bands, chunk_rows, chunk_cols]
+                        } else {
+                            vec![chunk_rows, chunk_cols]
+                        };
                         if let Some(ref order) = transpose_order {
-                            let bpp = dtype.size_bytes();
-                            let this_size = this_bands * this_rows * this_cols;
-                            let full_size = chunk_bands * chunk_rows * chunk_cols;
-                            let n_stored = raw.len() / bpp;
-                            let this_shape: Vec<usize> = if bands > 1 {
-                                vec![this_bands, this_rows, this_cols]
-                            } else {
-                                vec![this_rows, this_cols]
-                            };
-                            let full_shape: Vec<usize> = if bands > 1 {
-                                vec![chunk_bands, chunk_rows, chunk_cols]
-                            } else {
-                                vec![chunk_rows, chunk_cols]
-                            };
-                            if n_stored == full_size {
+                            if n_stored == full_size && raw.len() == full_size * bpp {
                                 // Standard padded chunk (spec-compliant producers always pad
                                 // boundary chunks to the full chunk shape before encoding).
                                 let decoded = decode_typed_buffer(&raw, full_size, dtype, codec_endian)?;
@@ -264,7 +265,7 @@ pub(crate) fn read_from_dir(dir: &Path) -> Result<Raster> {
                                 } else {
                                     extract_valid_subchunk(&untransposed, &full_shape, &this_shape)
                                 }
-                            } else if n_stored == this_size {
+                            } else if n_stored == this_size && raw.len() == this_size * bpp {
                                 // Unpadded boundary chunk (non-spec-compliant producer but
                                 // encountered in the wild; handle gracefully).
                                 let decoded = decode_typed_buffer(&raw, this_size, dtype, codec_endian)?;
@@ -276,10 +277,13 @@ pub(crate) fn read_from_dir(dir: &Path) -> Result<Raster> {
                                     full_size, this_size, bpp, raw.len()
                                 )));
                             }
+                        } else if n_stored == full_size && raw.len() == full_size * bpp && this_size != full_size {
+                            let decoded = decode_typed_buffer(&raw, full_size, dtype, codec_endian)?;
+                            extract_valid_subchunk(&decoded, &full_shape, &this_shape)
                         } else {
                             decode_typed_buffer(
                                 &raw,
-                                this_bands * this_rows * this_cols,
+                                this_size,
                                 dtype,
                                 codec_endian,
                             )?
@@ -1497,29 +1501,28 @@ fn compress_bytes(compressor: &Option<(String, Option<i32>)>, raw: &[u8]) -> Res
     }
 }
 
+const MAX_ZARR_V3_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_bounded_v3<R: Read>(reader: R, codec: &str) -> Result<Vec<u8>> {
+    let mut limited = reader.take((MAX_ZARR_V3_CHUNK_BYTES as u64) + 1);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out)?;
+    if out.len() > MAX_ZARR_V3_CHUNK_BYTES {
+        return Err(RasterError::CorruptData(format!(
+            "zarr v3 {codec} chunk exceeds maximum decompressed size of {MAX_ZARR_V3_CHUNK_BYTES} bytes"
+        )));
+    }
+    Ok(out)
+}
+
 fn decompress_bytes(compressor: &Option<(String, Option<i32>)>, bytes: &[u8]) -> Result<Vec<u8>> {
     match compressor {
         None => Ok(bytes.to_vec()),
         Some((name, _level)) => match name.to_ascii_lowercase().as_str() {
-            "zlib" => {
-                let mut dec = ZlibDecoder::new(bytes);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)?;
-                Ok(out)
-            }
-            "gzip" | "gz" => {
-                let mut dec = GzDecoder::new(bytes);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)?;
-                Ok(out)
-            }
+            "zlib" => read_bounded_v3(ZlibDecoder::new(bytes), "zlib"),
+            "gzip" | "gz" => read_bounded_v3(GzDecoder::new(bytes), "gzip"),
             "zstd" => decode_zstd(bytes),
-            "lz4" => {
-                let mut dec = lz4_flex::frame::FrameDecoder::new(bytes);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)?;
-                Ok(out)
-            }
+            "lz4" => read_bounded_v3(lz4_flex::frame::FrameDecoder::new(bytes), "lz4"),
             other => Err(RasterError::UnsupportedDataType(format!(
                 "unsupported zarr compressor '{other}'"
             ))),
@@ -1545,11 +1548,7 @@ pub(crate) fn encode_zstd(raw: &[u8], level: i32) -> Result<Vec<u8>> {
 
 pub(crate) fn decode_zstd(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut source = bytes;
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut source)
+    let decoder = ruzstd::decoding::StreamingDecoder::new(&mut source)
         .map_err(|e| RasterError::Other(format!("zstd decode error: {e}")))?;
-    let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(|e| RasterError::Other(format!("zstd decode error: {e}")))?;
-    Ok(out)
+    read_bounded_v3(decoder, "zstd")
 }

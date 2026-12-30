@@ -3,25 +3,40 @@ use flate2::read::GzDecoder;
 use flate2::read::ZlibDecoder;
 use std::io::Read;
 
-/// Decompresses GZIP payload bytes.
+/// Hard cap on a single decompressed HDF5 chunk (256 MiB) to guard against zip bombs.
+pub const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decompresses GZIP payload bytes with a bounded output cap.
 pub fn decompress_gzip(compressed: &[u8]) -> WbhdfResult<Vec<u8>> {
-    let mut decoder = GzDecoder::new(compressed);
+    let decoder = GzDecoder::new(compressed);
+    let mut limited = decoder.take((MAX_DECOMPRESSED_CHUNK_BYTES as u64) + 1);
     let mut decompressed = Vec::new();
-    decoder.read_to_end(&mut decompressed).map_err(|err| {
+    limited.read_to_end(&mut decompressed).map_err(|err| {
         WbhdfError::UnsupportedFilter(format!("GZIP decode failed: {err}"))
     })?;
+    if decompressed.len() > MAX_DECOMPRESSED_CHUNK_BYTES {
+        return Err(WbhdfError::UnsupportedFilter(format!(
+            "GZIP payload exceeds maximum decompressed chunk size of {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
+        )));
+    }
     Ok(decompressed)
 }
 
-/// Decompresses zlib-wrapped DEFLATE payload bytes.
+/// Decompresses zlib-wrapped DEFLATE payload bytes with a bounded output cap.
 ///
 /// HDF5 deflate-filter chunks are zlib streams in practice, not gzip wrappers.
 pub fn decompress_zlib(compressed: &[u8]) -> WbhdfResult<Vec<u8>> {
-    let mut decoder = ZlibDecoder::new(compressed);
+    let decoder = ZlibDecoder::new(compressed);
+    let mut limited = decoder.take((MAX_DECOMPRESSED_CHUNK_BYTES as u64) + 1);
     let mut decompressed = Vec::new();
-    decoder.read_to_end(&mut decompressed).map_err(|err| {
+    limited.read_to_end(&mut decompressed).map_err(|err| {
         WbhdfError::UnsupportedFilter(format!("zlib decode failed: {err}"))
     })?;
+    if decompressed.len() > MAX_DECOMPRESSED_CHUNK_BYTES {
+        return Err(WbhdfError::UnsupportedFilter(format!(
+            "zlib payload exceeds maximum decompressed chunk size of {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
+        )));
+    }
     Ok(decompressed)
 }
 

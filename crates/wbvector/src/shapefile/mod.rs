@@ -103,7 +103,14 @@ pub fn read<P: AsRef<Path>>(path: P) -> Result<Layer> {
         } else { None };
 
         let attrs = if ridx < dbf_rows.len() {
-            dbf_rows[ridx].clone()
+            match &dbf_rows[ridx] {
+                Some(row) => row.clone(),
+                None => {
+                    // Record marked deleted (0x2A) in DBF: skip matching SHP record to keep alignment.
+                    ridx += 1;
+                    continue;
+                }
+            }
         } else {
             vec![FieldValue::Null; schema.len()]
         };
@@ -198,7 +205,7 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
         }
         SHP_POLYLINE | SHP_POLYLINE_M | SHP_POLYLINE_Z => {
             if data.len() < 44 { return Err(GeoError::NotShapefile("PolyLine too short".into())); }
-            let (parts, points) = read_parts_points(data, 36, 40, 44)?;
+            let (parts, points) = read_parts_points(data, 36, 40, 44, shape_type == SHP_POLYLINE_Z)?;
             if parts.len() == 1 {
                 Ok(Geometry::LineString(points))
             } else {
@@ -207,7 +214,7 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
         }
         SHP_POLYGON | SHP_POLYGON_M | SHP_POLYGON_Z => {
             if data.len() < 44 { return Err(GeoError::NotShapefile("Polygon too short".into())); }
-            let (parts, points) = read_parts_points(data, 36, 40, 44)?;
+            let (parts, points) = read_parts_points(data, 36, 40, 44, shape_type == SHP_POLYGON_Z)?;
             let rings: Vec<Ring> = split_parts(&points, &parts)
                 .into_iter()
                 .map(|mut cs| {
@@ -223,14 +230,28 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
                 let has_positive = rings.iter().any(|ring| ring.signed_area() > 0.0);
                 let has_negative = rings.iter().any(|ring| ring.signed_area() < 0.0);
                 if has_positive && has_negative {
-                    // Mixed winding: keep the legacy exterior/hole split.
                     let (exteriors, holes) = partition_rings(rings);
                     if exteriors.len() <= 1 {
                         let exterior = exteriors.into_iter().next().unwrap_or_default();
                         Ok(Geometry::Polygon { exterior, interiors: holes })
                     } else {
-                        // Multiple exterior rings → MultiPolygon (simplified: no hole assignment)
-                        let polys = exteriors.into_iter().map(|e| (e, vec![])).collect();
+                        // Assign each hole ring to its smallest enclosing exterior ring.
+                        let mut polys: Vec<(Ring, Vec<Ring>)> = exteriors.into_iter().map(|e| (e, vec![])).collect();
+                        for hole in holes {
+                            if let Some(sample) = hole.0.first() {
+                                let owner = polys
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, (ext, _))| point_in_ring_2d(sample, ext))
+                                    .min_by(|(_, (a, _)), (_, (b, _))| {
+                                        a.signed_area().abs().total_cmp(&b.signed_area().abs())
+                                    })
+                                    .map(|(idx, _)| idx);
+                                if let Some(idx) = owner {
+                                    polys[idx].1.push(hole);
+                                }
+                            }
+                        }
                         Ok(Geometry::MultiPolygon(polys))
                     }
                 } else {
@@ -251,8 +272,21 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
             if data.len() < required {
                 return Err(GeoError::NotShapefile("MultiPoint record truncated".into()));
             }
+            let z_arr_off = required.checked_add(16);
+            let has_z = shape_type == SHP_MULTIPOINT_Z
+                && z_arr_off
+                    .and_then(|off| n.checked_mul(8).and_then(|b| off.checked_add(b)))
+                    .is_some_and(|end| end <= data.len());
             let pts = (0..n)
-                .map(|i| { let off = 40 + i * 16; Coord::xy(rd(off), rd(off + 8)) })
+                .map(|i| {
+                    let off = 40 + i * 16;
+                    if has_z {
+                        let z = rd(z_arr_off.unwrap() + i * 8);
+                        Coord::xyz(rd(off), rd(off + 8), z)
+                    } else {
+                        Coord::xy(rd(off), rd(off + 8))
+                    }
+                })
                 .collect();
             Ok(Geometry::MultiPoint(pts))
         }
@@ -260,7 +294,34 @@ fn parse_shape(data: &[u8]) -> Result<Geometry> {
     }
 }
 
-fn read_parts_points(data: &[u8], np_off: usize, npt_off: usize, arr_off: usize) -> Result<(Vec<usize>, Vec<Coord>)> {
+fn point_in_ring_2d(p: &Coord, ring: &Ring) -> bool {
+    let cs = &ring.0;
+    if cs.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = cs.len() - 1;
+    for i in 0..cs.len() {
+        let yi = cs[i].y;
+        let yj = cs[j].y;
+        if (yi > p.y) != (yj > p.y) {
+            let x_int = cs[i].x + (p.y - yi) * (cs[j].x - cs[i].x) / (yj - yi);
+            if p.x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn read_parts_points(
+    data: &[u8],
+    np_off: usize,
+    npt_off: usize,
+    arr_off: usize,
+    read_z: bool,
+) -> Result<(Vec<usize>, Vec<Coord>)> {
     let num_parts = usize::try_from(i32_le(data, np_off))
         .map_err(|_| GeoError::NotShapefile("negative num_parts".into()))?;
     let num_points = usize::try_from(i32_le(data, npt_off))
@@ -289,8 +350,22 @@ fn read_parts_points(data: &[u8], np_off: usize, npt_off: usize, arr_off: usize)
         parts.push(idx);
     }
 
+    let z_arr_off = total_required.checked_add(16);
+    let has_z = read_z
+        && z_arr_off
+            .and_then(|off| num_points.checked_mul(8).and_then(|b| off.checked_add(b)))
+            .is_some_and(|end| end <= data.len());
+
     let points: Vec<Coord> = (0..num_points)
-        .map(|i| { let off = pts_off + i * 16; Coord::xy(f64_le(data, off), f64_le(data, off + 8)) })
+        .map(|i| {
+            let off = pts_off + i * 16;
+            if has_z {
+                let z = f64_le(data, z_arr_off.unwrap() + i * 8);
+                Coord::xyz(f64_le(data, off), f64_le(data, off + 8), z)
+            } else {
+                Coord::xy(f64_le(data, off), f64_le(data, off + 8))
+            }
+        })
         .collect();
 
     Ok((parts, points))
@@ -471,7 +546,7 @@ fn shp_header(buf: &mut Vec<u8>, shape_type: i32, bb: &BBox, file_len_words: u32
 // dBASE III+ (.dbf) reader
 // ══════════════════════════════════════════════════════════════════════════════
 
-fn read_dbf(data: &[u8]) -> Result<(crate::feature::Schema, Vec<Vec<FieldValue>>)> {
+fn read_dbf(data: &[u8]) -> Result<(crate::feature::Schema, Vec<Option<Vec<FieldValue>>>)> {
     use crate::feature::Schema;
 
     if data.len() < 32 {
@@ -523,14 +598,17 @@ fn read_dbf(data: &[u8]) -> Result<(crate::feature::Schema, Vec<Vec<FieldValue>>
     }
     let max_possible = (data.len() - data_start) / record_len;
     let actual_records = num_records.min(max_possible);
-    let mut rows: Vec<Vec<FieldValue>> = Vec::with_capacity(actual_records.min(65_536));
+    let mut rows: Vec<Option<Vec<FieldValue>>> = Vec::with_capacity(actual_records.min(65_536));
 
     for r in 0..actual_records {
         let rec_off = data_start + r * record_len;
         if rec_off + record_len > data.len() { break; }
         let rec = &data[rec_off..rec_off + record_len];
 
-        if rec[0] == 0x2A { continue; } // deleted record
+        if rec[0] == 0x2A {
+            rows.push(None);
+            continue;
+        } // deleted record (keep 1:1 index alignment with .shp)
 
         let mut row: Vec<FieldValue> = Vec::with_capacity(field_meta.len());
         for &(off, len, ftype, decimals) in &field_meta {
@@ -564,7 +642,7 @@ fn read_dbf(data: &[u8]) -> Result<(crate::feature::Schema, Vec<Vec<FieldValue>>
             };
             row.push(val);
         }
-        rows.push(row);
+        rows.push(Some(row));
     }
 
     Ok((schema, rows))
@@ -850,5 +928,69 @@ mod tests {
 
         assert!(!prj.trim().is_empty());
         assert!(prj.contains("PROJCS") || prj.contains("GEOGCS"));
+    }
+
+    #[test]
+    fn multipolygon_assigns_holes_to_enclosing_exterior() {
+        // Two exterior squares (CW in shapefile) + one hole (CCW) inside the second square.
+        let ext1 = vec![
+            Coord::xy(0.0, 0.0), Coord::xy(0.0, 10.0), Coord::xy(10.0, 10.0), Coord::xy(10.0, 0.0), Coord::xy(0.0, 0.0),
+        ];
+        let ext2 = vec![
+            Coord::xy(20.0, 0.0), Coord::xy(20.0, 10.0), Coord::xy(30.0, 10.0), Coord::xy(30.0, 0.0), Coord::xy(20.0, 0.0),
+        ];
+        let hole2 = vec![
+            Coord::xy(22.0, 2.0), Coord::xy(28.0, 2.0), Coord::xy(28.0, 8.0), Coord::xy(22.0, 8.0), Coord::xy(22.0, 2.0),
+        ];
+        let all_pts: Vec<Coord> = ext1.iter().chain(ext2.iter()).chain(hole2.iter()).cloned().collect();
+        let parts = [0i32, 5, 10];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&SHP_POLYGON.to_le_bytes());
+        buf.extend_from_slice(&0.0f64.to_le_bytes());
+        buf.extend_from_slice(&0.0f64.to_le_bytes());
+        buf.extend_from_slice(&30.0f64.to_le_bytes());
+        buf.extend_from_slice(&10.0f64.to_le_bytes());
+        buf.extend_from_slice(&(parts.len() as i32).to_le_bytes());
+        buf.extend_from_slice(&(all_pts.len() as i32).to_le_bytes());
+        for p in parts {
+            buf.extend_from_slice(&p.to_le_bytes());
+        }
+        for c in &all_pts {
+            buf.extend_from_slice(&c.x.to_le_bytes());
+            buf.extend_from_slice(&c.y.to_le_bytes());
+        }
+
+        let geom = parse_shape(&buf).expect("parse multipolygon with hole");
+        match geom {
+            Geometry::MultiPolygon(polys) => {
+                assert_eq!(polys.len(), 2);
+                assert_eq!(polys[0].1.len(), 0, "first exterior should have no holes");
+                assert_eq!(polys[1].1.len(), 1, "second exterior should contain its hole");
+            }
+            other => panic!("expected MultiPolygon, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn deleted_dbf_record_preserves_alignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deleted_align");
+        let layer = point_layer();
+        write(&layer, &path).unwrap();
+
+        // Mark first DBF record as deleted (0x2A).
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        let header_bytes = u16::from_le_bytes([dbf[8], dbf[9]]) as usize;
+        dbf[header_bytes] = 0x2A;
+        std::fs::write(&dbf_path, &dbf).unwrap();
+
+        let out = read(&path).unwrap();
+        assert_eq!(out.len(), 1, "deleted feature should be skipped cleanly");
+        assert_eq!(
+            out[0].get(&out.schema, "name").unwrap(),
+            &FieldValue::Text("beta".into()),
+            "second feature must keep its own attribute row"
+        );
     }
 }

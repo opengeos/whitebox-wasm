@@ -252,8 +252,11 @@ fn layer_with_crs_options_internal(
 
     maybe_warn_area_of_use_mismatch(layer, src, dst, options.warn_on_area_of_use_mismatch);
 
-    let mut out = layer.clone();
-    out.features.clear();
+    let mut out = Layer::new(layer.name.clone());
+    out.schema = layer.schema.clone();
+    out.geom_type = layer.geom_type;
+    out.crs = layer.crs.clone();
+    out.features = Vec::with_capacity(layer.features.len());
     let total_features = layer.features.len();
 
     for (index, feat) in layer.features.iter().enumerate() {
@@ -815,7 +818,11 @@ fn split_simple_ring_at_antimeridian(coords: &[Coord]) -> Vec<Vec<Coord>> {
             .map(|mut r| {
                 for p in &mut r {
                     p.x -= 360.0;
-                    p.x = wbprojection::normalize_longitude(p.x);
+                    if (p.x - 180.0).abs() > 1e-12 && (p.x + 180.0).abs() > 1e-12 {
+                        p.x = wbprojection::normalize_longitude(p.x);
+                    } else {
+                        p.x = p.x.clamp(-180.0, 180.0);
+                    }
                 }
                 r
             })
@@ -828,7 +835,11 @@ fn split_simple_ring_at_antimeridian(coords: &[Coord]) -> Vec<Vec<Coord>> {
             .map(|mut r| {
                 for p in &mut r {
                     p.x += 360.0;
-                    p.x = wbprojection::normalize_longitude(p.x);
+                    if (p.x - 180.0).abs() > 1e-12 && (p.x + 180.0).abs() > 1e-12 {
+                        p.x = wbprojection::normalize_longitude(p.x);
+                    } else {
+                        p.x = p.x.clamp(-180.0, 180.0);
+                    }
                 }
                 r
             })

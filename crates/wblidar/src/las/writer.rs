@@ -198,7 +198,7 @@ impl<W: Write + Seek> PointWriter for LasWriter<W> {
         if fmt.is_v14() || fmt.is_v15() {
             // LAS 1.4 and 1.5 layout (both use same core structure)
             let ret_byte = (p.return_number & 0x0F) | ((p.number_of_returns & 0x0F) << 4);
-            let flg_byte = (p.flags & 0x1F)
+            let flg_byte = (p.flags & 0x3F)
                 | (u8::from(p.scan_direction_flag) << 6)
                 | (u8::from(p.edge_of_flight_line) << 7);
             le::write_u8(&mut self.inner, ret_byte)?;

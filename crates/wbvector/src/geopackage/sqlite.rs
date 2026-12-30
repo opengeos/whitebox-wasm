@@ -438,6 +438,29 @@ impl Db {
         Ok(rowid)
     }
 
+    /// Insert a row with an explicit strictly-ascending positive `rowid`.
+    pub fn insert_with_rowid(&mut self, table: &str, rowid: i64, values: Vec<SqlVal>) -> Result<i64> {
+        let root = self.tables.get(table)
+            .map(|m| m.root_page)
+            .ok_or_else(|| GeoError::GpkgSchema(format!("table '{table}' not found")))?;
+        let min_next = if let Some(v) = self.next_rowid.get(table).copied() {
+            v
+        } else {
+            let rows = self.scan_btree_with_rowid(root, if root == 1 { 100 } else { 0 })?;
+            rows.iter().map(|(rid, _)| *rid).max().unwrap_or(0) + 1
+        };
+        if rowid < min_next {
+            return Err(GeoError::Sqlite(format!(
+                "explicit rowid {rowid} must be >= next rowid {min_next} for table '{table}'"
+            )));
+        }
+        let cell = self.build_leaf_cell_with_overflow(rowid as u64, &values)?;
+        let leaf = self.find_rightmost_leaf(root, if root == 1 { 100 } else { 0 });
+        self.insert_cell(leaf, cell)?;
+        self.next_rowid.insert(table.to_owned(), rowid.saturating_add(1));
+        Ok(rowid)
+    }
+
     fn find_rightmost_leaf(&self, page_no: usize, ho: usize) -> usize {
         if page_no == 0 || page_no > self.pages.len() { return page_no; }
         let page = &self.pages[page_no - 1];

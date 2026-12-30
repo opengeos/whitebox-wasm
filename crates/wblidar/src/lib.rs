@@ -45,6 +45,7 @@ pub use frontend::{
 	read,
 	read_columns,
 	read_columns_chunked,
+	read_columns_from_bytes,
 	read_point_count,
 	read_with_diagnostics,
 	rewrite_columns_chunked,

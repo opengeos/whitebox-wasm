@@ -93,23 +93,31 @@ impl<R: Read + Seek> PointReader for LasReader<R> {
 fn decode_point(buf: &[u8], out: &mut PointRecord, hdr: &LasHeader) -> Result<()> {
     *out = PointRecord::default();
     match hdr.point_data_format {
-        PointDataFormat::Pdrf0 => decode_pdrf0(buf, out, hdr),
-        PointDataFormat::Pdrf1 => decode_pdrf1(buf, out, hdr),
-        PointDataFormat::Pdrf2 => decode_pdrf2(buf, out, hdr),
-        PointDataFormat::Pdrf3 => decode_pdrf3(buf, out, hdr),
-        PointDataFormat::Pdrf4 => decode_pdrf4(buf, out, hdr),
-        PointDataFormat::Pdrf5 => decode_pdrf5(buf, out, hdr),
-        PointDataFormat::Pdrf6 => decode_pdrf6(buf, out, hdr),
-        PointDataFormat::Pdrf7 => decode_pdrf7(buf, out, hdr),
-        PointDataFormat::Pdrf8 => decode_pdrf8(buf, out, hdr),
-        PointDataFormat::Pdrf9 => decode_pdrf9(buf, out, hdr),
-        PointDataFormat::Pdrf10 => decode_pdrf10(buf, out, hdr),
-        PointDataFormat::Pdrf11 => decode_pdrf11(buf, out, hdr),
-        PointDataFormat::Pdrf12 => decode_pdrf12(buf, out, hdr),
-        PointDataFormat::Pdrf13 => decode_pdrf13(buf, out, hdr),
-        PointDataFormat::Pdrf14 => decode_pdrf14(buf, out, hdr),
-        PointDataFormat::Pdrf15 => decode_pdrf15(buf, out, hdr),
+        PointDataFormat::Pdrf0 => decode_pdrf0(buf, out, hdr)?,
+        PointDataFormat::Pdrf1 => decode_pdrf1(buf, out, hdr)?,
+        PointDataFormat::Pdrf2 => decode_pdrf2(buf, out, hdr)?,
+        PointDataFormat::Pdrf3 => decode_pdrf3(buf, out, hdr)?,
+        PointDataFormat::Pdrf4 => decode_pdrf4(buf, out, hdr)?,
+        PointDataFormat::Pdrf5 => decode_pdrf5(buf, out, hdr)?,
+        PointDataFormat::Pdrf6 => decode_pdrf6(buf, out, hdr)?,
+        PointDataFormat::Pdrf7 => decode_pdrf7(buf, out, hdr)?,
+        PointDataFormat::Pdrf8 => decode_pdrf8(buf, out, hdr)?,
+        PointDataFormat::Pdrf9 => decode_pdrf9(buf, out, hdr)?,
+        PointDataFormat::Pdrf10 => decode_pdrf10(buf, out, hdr)?,
+        PointDataFormat::Pdrf11 => decode_pdrf11(buf, out, hdr)?,
+        PointDataFormat::Pdrf12 => decode_pdrf12(buf, out, hdr)?,
+        PointDataFormat::Pdrf13 => decode_pdrf13(buf, out, hdr)?,
+        PointDataFormat::Pdrf14 => decode_pdrf14(buf, out, hdr)?,
+        PointDataFormat::Pdrf15 => decode_pdrf15(buf, out, hdr)?,
     }
+    let core_size = hdr.point_data_format.core_size() as usize;
+    if buf.len() > core_size {
+        let extra = &buf[core_size..];
+        let copy_len = extra.len().min(out.extra_bytes.data.len());
+        out.extra_bytes.data[..copy_len].copy_from_slice(&extra[..copy_len]);
+        out.extra_bytes.len = copy_len as u8;
+    }
+    Ok(())
 }
 
 // ── Helper: read XYZ from a little-endian buffer starting at offset 0 ────────
@@ -157,7 +165,7 @@ fn decode_flags_v14(buf: &[u8], off: usize, out: &mut PointRecord) {
     out.user_data           = buf[off + 3];
     out.scan_angle          = i16::from_le_bytes(buf[off+4..off+6].try_into().unwrap());
     out.point_source_id     = u16::from_le_bytes(buf[off+6..off+8].try_into().unwrap());
-    out.flags               = flg_byte & 0x1F; // scanner channel + flags
+    out.flags               = flg_byte & 0x3F; // classification flags (0..3) + scanner channel (4..5)
     out.scan_direction_flag = (flg_byte >> 6) & 1 != 0;
     out.edge_of_flight_line = (flg_byte >> 7) != 0;
 }
@@ -547,6 +555,40 @@ mod tests {
         assert_eq!(pw.byte_offset, 11111);
         assert_eq!(pw.packet_size, 64);
         assert_eq!(p.thermal_rgb, Some(ThermalRgb { thermal: 9999, red: 8888, green: 7777, blue: 6666 }));
+        Ok(())
+    }
+
+    #[test]
+    fn las14_preserves_scanner_channel_bit5_and_extra_bytes() -> crate::Result<()> {
+        let mut extra = crate::point::ExtraBytes::default();
+        extra.len = 4;
+        extra.data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let input = PointRecord {
+            x: 12.5,
+            y: 34.5,
+            z: 56.5,
+            // Bit 5 (0x20) = high bit of LAS 1.4 scanner channel (channel = 3 -> bits 4..5 = 0x30)
+            flags: 0x30 | 0x04,
+            extra_bytes: extra,
+            ..PointRecord::default()
+        };
+
+        let mut cfg = WriterConfig::default();
+        cfg.point_data_format = PointDataFormat::Pdrf6;
+        cfg.extra_bytes_per_point = 4;
+        let mut cursor = Cursor::new(Vec::<u8>::new());
+        {
+            let mut w = LasWriter::new(&mut cursor, cfg)?;
+            w.write_point(&input)?;
+            w.finish()?;
+        }
+        cursor.set_position(0);
+        let mut reader = LasReader::new(&mut cursor)?;
+        let mut got = PointRecord::default();
+        assert!(reader.read_point(&mut got)?);
+        assert_eq!(got.flags & 0x30, 0x30, "LAS 1.4 2-bit scanner channel (bits 4..5) must round-trip");
+        assert_eq!(got.extra_bytes.len, 4);
+        assert_eq!(&got.extra_bytes.data[..4], &[0xAA, 0xBB, 0xCC, 0xDD]);
         Ok(())
     }
 }

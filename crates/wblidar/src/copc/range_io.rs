@@ -344,9 +344,112 @@ impl Seek for HttpRangeSource {
     }
 }
 
+/// Callback-driven random-access byte source for browser/WASM HTTP Range or `Blob.slice` streaming.
+///
+/// The closure receives `(offset, len)` and must return exactly `len` bytes
+/// starting at `offset`.
+pub struct CallbackRangeSource<F> {
+    total_len: u64,
+    cursor: u64,
+    fetcher: F,
+}
+
+impl<F> CallbackRangeSource<F>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    /// Create a range source with known `total_len` and a range-fetch callback.
+    #[must_use]
+    pub fn new(total_len: u64, fetcher: F) -> Self {
+        Self {
+            total_len,
+            cursor: 0,
+            fetcher,
+        }
+    }
+}
+
+impl<F> ByteRangeSource for CallbackRangeSource<F>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    fn len(&mut self) -> Result<u64> {
+        Ok(self.total_len)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+            crate::Error::InvalidValue {
+                field: "copc.range_offset",
+                detail: "byte range offset + length overflowed u64".to_string(),
+            }
+        })?;
+        if end > self.total_len {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("requested range {offset}..{end} exceeds length {}", self.total_len),
+            )));
+        }
+        let bytes = (self.fetcher)(offset, buf.len())?;
+        if bytes.len() != buf.len() {
+            return Err(crate::Error::SizeMismatch {
+                context: "CallbackRangeSource::read_exact_at",
+                expected: buf.len(),
+                actual: bytes.len(),
+            });
+        }
+        buf.copy_from_slice(&bytes);
+        Ok(())
+    }
+}
+
+impl<F> Read for CallbackRangeSource<F>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.cursor >= self.total_len {
+            return Ok(0);
+        }
+        let remaining = (self.total_len - self.cursor) as usize;
+        let to_read = buf.len().min(remaining);
+        self.read_exact_at(self.cursor, &mut buf[..to_read])
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        self.cursor = self.cursor.saturating_add(to_read as u64);
+        Ok(to_read)
+    }
+}
+
+impl<F> Seek for CallbackRangeSource<F>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let base: i128 = match pos {
+            SeekFrom::Start(v) => {
+                self.cursor = v;
+                return Ok(self.cursor);
+            }
+            SeekFrom::Current(v) => i128::from(self.cursor) + i128::from(v),
+            SeekFrom::End(v) => i128::from(self.total_len) + i128::from(v),
+        };
+        if base < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative seek",
+            ));
+        }
+        self.cursor = base as u64;
+        Ok(self.cursor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ByteRangeSource, CachedRangeSource};
+    use super::{ByteRangeSource, CachedRangeSource, CallbackRangeSource};
     use std::io::Cursor;
 
     #[test]
@@ -369,6 +472,26 @@ mod tests {
         cached.read_exact_at(2, &mut b)?;
         assert_eq!(&a, &[3, 4]);
         assert_eq!(&b, &[3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn callback_range_source_reads_and_seeks() -> crate::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let backing = vec![10u8, 20, 30, 40, 50, 60];
+        let mut src = CallbackRangeSource::new(backing.len() as u64, |off, len| {
+            let start = off as usize;
+            Ok(backing[start..start + len].to_vec())
+        });
+        assert_eq!(src.len()?, 6);
+        let mut exact = [0u8; 2];
+        src.read_exact_at(3, &mut exact)?;
+        assert_eq!(exact, [40, 50]);
+
+        src.seek(SeekFrom::Start(1))?;
+        let mut seq = [0u8; 3];
+        src.read_exact(&mut seq)?;
+        assert_eq!(seq, [20, 30, 40]);
         Ok(())
     }
 }

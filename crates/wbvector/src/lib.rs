@@ -333,12 +333,154 @@ impl VectorFormat {
 			Self::Shapefile => shapefile::write(layer, path),
 		}
 	}
+
+	/// Detect format from in-memory bytes using magic headers and text sniffing.
+	pub fn detect_bytes(data: &[u8]) -> Result<Self> {
+		if data.len() >= flatgeobuf::MAGIC.len() && data[..3] == flatgeobuf::MAGIC[..3] && data[3] <= 0x04 {
+			return Ok(Self::FlatGeobuf);
+		}
+		if data.starts_with(b"SQLite format 3\0") {
+			return Ok(Self::GeoPackage);
+		}
+		if data.starts_with(b"PAR1") {
+			#[cfg(feature = "geoparquet")]
+			{
+				return Ok(Self::GeoParquet);
+			}
+			#[cfg(not(feature = "geoparquet"))]
+			{
+				return Err(GeoError::NotImplemented(
+					"GeoParquet support requires enabling the `geoparquet` feature".into(),
+				));
+			}
+		}
+		if data.starts_with(b"PK\x03\x04") {
+			#[cfg(feature = "kmz")]
+			{
+				return Ok(Self::Kmz);
+			}
+			#[cfg(not(feature = "kmz"))]
+			{
+				return Err(GeoError::NotImplemented(
+					"KMZ support requires enabling the `kmz` feature".into(),
+				));
+			}
+		}
+		let prefix = &data[..data.len().min(4096)];
+		let txt = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+		if txt.contains("<kml") {
+			return Ok(Self::Kml);
+		}
+		if txt.contains("<gpx") {
+			return Ok(Self::Gpx);
+		}
+		if txt.contains("<gml") || txt.contains("opengis.net/gml") {
+			return Ok(Self::Gml);
+		}
+		if txt.contains("\"type\"") && txt.contains("\"topology\"") {
+			return Ok(Self::TopoJson);
+		}
+		if txt.contains("\"type\"")
+			&& (txt.contains("\"featurecollection\"") || txt.contains("\"feature\""))
+		{
+			return Ok(Self::GeoJson);
+		}
+		Err(GeoError::UnknownFormat("in-memory vector bytes".into()))
+	}
+
+	/// Parse a [`Layer`] directly from in-memory bytes without filesystem I/O.
+	pub fn from_bytes(&self, data: &[u8]) -> Result<Layer> {
+		let as_utf8 = || {
+			std::str::from_utf8(data).map_err(|e| {
+				GeoError::Io(std::io::Error::new(
+					std::io::ErrorKind::InvalidData,
+					format!("invalid UTF-8: {e}"),
+				))
+			})
+		};
+		match self {
+			Self::FlatGeobuf => flatgeobuf::from_bytes(data),
+			Self::GeoJson => geojson::parse_str(as_utf8()?),
+			Self::TopoJson => topojson::parse_str(as_utf8()?),
+			Self::GeoPackage => geopackage::from_bytes(data.to_vec()),
+			Self::Gml => gml::parse_str(as_utf8()?),
+			Self::Gpx => gpx::parse_str(as_utf8()?),
+			Self::Kml => kml::parse_str(as_utf8()?),
+			#[cfg(feature = "kmz")]
+			Self::Kmz => kmz::from_bytes(data),
+			#[cfg(feature = "geoparquet")]
+			Self::GeoParquet => Err(GeoError::NotImplemented(
+				"in-memory GeoParquet reading is not yet implemented".into(),
+			)),
+			Self::MapInfoMif => mapinfo::parse_pair_str(as_utf8()?, ""),
+			#[cfg(feature = "osmpbf")]
+			Self::OsmPbf => Err(GeoError::NotImplemented(
+				"in-memory OSM PBF reading is not implemented".into(),
+			)),
+			Self::Shapefile => Err(GeoError::NotImplemented(
+				"Shapefile requires .shp/.dbf sidecar files; use shapefile::read".into(),
+			)),
+		}
+	}
+
+	/// Serialize a [`Layer`] directly to in-memory bytes without filesystem I/O.
+	pub fn to_bytes(&self, layer: &Layer) -> Result<Vec<u8>> {
+		match self {
+			Self::FlatGeobuf => Ok(flatgeobuf::to_bytes(layer)),
+			Self::GeoJson => Ok(geojson::to_string(layer).into_bytes()),
+			Self::TopoJson => Ok(topojson::to_string(layer)?.into_bytes()),
+			Self::GeoPackage => geopackage::to_bytes(layer),
+			Self::Gml => Ok(gml::to_string(layer).into_bytes()),
+			Self::Gpx => Ok(gpx::to_string(layer)?.into_bytes()),
+			Self::Kml => Ok(kml::to_string(layer).into_bytes()),
+			#[cfg(feature = "kmz")]
+			Self::Kmz => kmz::to_bytes(layer),
+			#[cfg(feature = "geoparquet")]
+			Self::GeoParquet => Err(GeoError::NotImplemented(
+				"in-memory GeoParquet writing is not yet implemented".into(),
+			)),
+			Self::MapInfoMif => {
+				let (mif, _) = mapinfo::to_pair_string(layer)?;
+				Ok(mif.into_bytes())
+			}
+			#[cfg(feature = "osmpbf")]
+			Self::OsmPbf => Err(GeoError::NotImplemented(
+				"OSM PBF writer is not implemented".into(),
+			)),
+			Self::Shapefile => Err(GeoError::NotImplemented(
+				"Shapefile requires .shp/.shx/.dbf sidecar files; use shapefile::write".into(),
+			)),
+		}
+	}
 }
 
 /// Generic vector read with automatic format sniffing.
 pub fn read<P: AsRef<std::path::Path>>(path: P) -> Result<Layer> {
 	let fmt = VectorFormat::detect(path.as_ref())?;
 	fmt.read(path)
+}
+
+/// Generic in-memory vector read with automatic format sniffing.
+pub fn from_bytes(data: &[u8]) -> Result<Layer> {
+	let fmt = VectorFormat::detect_bytes(data)?;
+	fmt.from_bytes(data)
+}
+
+/// Generic in-memory vector read with bounding-box filtering.
+///
+/// Uses the packed Hilbert R-tree directly when reading indexed FlatGeobuf
+/// bytes, and falls back to layer bbox filtering for other formats.
+pub fn from_bytes_bbox(data: &[u8], query: &BBox) -> Result<Layer> {
+	let fmt = VectorFormat::detect_bytes(data)?;
+	match fmt {
+		VectorFormat::FlatGeobuf => flatgeobuf::from_bytes_bbox(data, query),
+		other => Ok(other.from_bytes(data)?.filter_bbox(query)),
+	}
+}
+
+/// Generic in-memory vector serialization when the target format is known.
+pub fn to_bytes(layer: &Layer, format: VectorFormat) -> Result<Vec<u8>> {
+	format.to_bytes(layer)
 }
 
 /// Generic vector write when the target format is known.
@@ -396,5 +538,59 @@ fn sniff_json(path: &std::path::Path) -> Result<Option<VectorFormat>> {
 		return Ok(Some(VectorFormat::GeoJson));
 	}
 	Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn in_memory_bytes_and_rtree_bbox_roundtrip() {
+		let mut layer = Layer::new("grid")
+			.with_geom_type(GeometryType::Point)
+			.with_crs_epsg(4326);
+		layer.add_field(FieldDef::new("id", FieldType::Integer));
+		layer.add_field(FieldDef::new("tag", FieldType::Text));
+		for i in 0..40 {
+			let x = (i % 10) as f64;
+			let y = (i / 10) as f64;
+			layer
+				.add_feature(
+					Some(Geometry::point(x, y)),
+					&[
+						("id", FieldValue::Integer(i as i64)),
+						("tag", FieldValue::Text(format!("p{i}"))),
+					],
+				)
+				.unwrap();
+		}
+
+		// Round-trip via crate-level to_bytes / from_bytes across single-file formats.
+		for fmt in [
+			VectorFormat::FlatGeobuf,
+			VectorFormat::GeoJson,
+			VectorFormat::GeoPackage,
+			VectorFormat::Gml,
+			VectorFormat::Gpx,
+			VectorFormat::Kml,
+		] {
+			let bytes = to_bytes(&layer, fmt).expect("to_bytes");
+			let detected = VectorFormat::detect_bytes(&bytes).expect("detect_bytes");
+			assert_eq!(detected, fmt, "format sniffing mismatch for {fmt:?}");
+			let parsed = from_bytes(&bytes).expect("from_bytes");
+			assert_eq!(parsed.len(), 40, "feature count mismatch for {fmt:?}");
+		}
+
+		// Indexed FlatGeobuf R-tree bbox filtering.
+		let fgb = to_bytes(&layer, VectorFormat::FlatGeobuf).unwrap();
+		let query = BBox::new(2.0, 1.0, 4.0, 2.0);
+		let subset = from_bytes_bbox(&fgb, &query).unwrap();
+		// x in {2,3,4} (3) * y in {1,2} (2) = 6 points
+		assert_eq!(subset.len(), 6);
+		for f in &subset.features {
+			let bb = f.geometry.as_ref().unwrap().bbox().unwrap();
+			assert!(bb.intersects(&query));
+		}
+	}
 }
 

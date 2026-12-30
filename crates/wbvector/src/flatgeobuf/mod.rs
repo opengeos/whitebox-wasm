@@ -313,6 +313,220 @@ pub fn from_bytes(data: &[u8]) -> Result<Layer> {
     from_bytes_with_expected_count(data, None)
 }
 
+/// Parse FlatGeobuf from a byte slice, returning only features intersecting `query`.
+///
+/// When the file includes a packed Hilbert R-tree spatial index, only matching
+/// subtrees and feature records are visited and decoded. Otherwise this falls
+/// back to scanning and filtering all features by bounding box.
+pub fn from_bytes_bbox(data: &[u8], query: &BBox) -> Result<Layer> {
+    if data.len() < 12 || !has_compatible_magic(&data[0..8]) {
+        return Err(GeoError::NotFlatGeobuf(
+            format!("bad magic {:?}", &data[..8.min(data.len())])
+        ));
+    }
+    let hdr_size = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    if 12 + hdr_size > data.len() {
+        return Err(GeoError::NotFlatGeobuf("header extends beyond EOF".into()));
+    }
+    let hdr_data = &data[12..12 + hdr_size];
+    let hdr_opt = hg::root_as_header(hdr_data)
+        .ok()
+        .or_else(|| hg::size_prefixed_root_as_header(hdr_data).ok());
+
+    if let Some(hdr) = hdr_opt {
+        if let Some(layer) = try_from_bytes_rtree_bbox(data, hdr_size, hdr, query)? {
+            return Ok(layer);
+        }
+    }
+
+    let full = from_bytes(data)?;
+    Ok(full.filter_bbox(query))
+}
+
+fn try_from_bytes_rtree_bbox(
+    data: &[u8],
+    hdr_size: usize,
+    hdr: hg::Header<'_>,
+    query: &BBox,
+) -> Result<Option<Layer>> {
+    let node_size_u16 = hdr.index_node_size();
+    let features_count = hdr.features_count();
+    if node_size_u16 == 0 || features_count == 0 {
+        return Ok(None);
+    }
+    let Ok(num_items) = usize::try_from(features_count) else {
+        return Ok(None);
+    };
+    let node_size = node_size_u16.clamp(2, 65535) as usize;
+    let index_size = packed_index_size(num_items, node_size_u16);
+    if index_size == 0 {
+        return Ok(None);
+    }
+    let base_pos = 12usize.saturating_add(hdr_size);
+    let Some(feature_base) = base_pos.checked_add(index_size) else {
+        return Err(GeoError::NotFlatGeobuf("index extends beyond EOF".into()));
+    };
+    if feature_base > data.len() {
+        return Err(GeoError::NotFlatGeobuf("index extends beyond EOF".into()));
+    }
+
+    let level_bounds = PackedIndexTree::generate_level_bounds(num_items, node_size);
+    let total_nodes = level_bounds.first().map(|r| r.end).unwrap_or(0);
+    if total_nodes == 0 || total_nodes.checked_mul(40) != Some(index_size) {
+        return Ok(None);
+    }
+
+    let read_node = |idx: usize| -> Option<IndexNodeItem> {
+        let off = base_pos.checked_add(idx.checked_mul(40)?)?;
+        let end = off.checked_add(40)?;
+        if end > feature_base {
+            return None;
+        }
+        Some(IndexNodeItem {
+            min_x: f64::from_le_bytes(data[off..off + 8].try_into().ok()?),
+            min_y: f64::from_le_bytes(data[off + 8..off + 16].try_into().ok()?),
+            max_x: f64::from_le_bytes(data[off + 16..off + 24].try_into().ok()?),
+            max_y: f64::from_le_bytes(data[off + 24..off + 32].try_into().ok()?),
+            offset: u64::from_le_bytes(data[off + 32..off + 40].try_into().ok()?),
+        })
+    };
+
+    let root_level = level_bounds.len() - 1;
+    let mut stack: Vec<(usize, usize)> = vec![(root_level, level_bounds[root_level].start)];
+    let mut matching_offsets: Vec<u64> = Vec::new();
+
+    while let Some((level, node_idx)) = stack.pop() {
+        let Some(node) = read_node(node_idx) else {
+            return Ok(None);
+        };
+        let node_bbox = BBox::new(node.min_x, node.min_y, node.max_x, node.max_y);
+        if !node_bbox.intersects(query) {
+            continue;
+        }
+        if level == 0 {
+            matching_offsets.push(node.offset);
+        } else {
+            let child_bounds = &level_bounds[level - 1];
+            let Ok(child_start) = usize::try_from(node.offset) else {
+                return Ok(None);
+            };
+            if child_start < child_bounds.start || child_start >= child_bounds.end {
+                return Ok(None);
+            }
+            let child_end = child_start.saturating_add(node_size).min(child_bounds.end);
+            for child_idx in (child_start..child_end).rev() {
+                stack.push((level - 1, child_idx));
+            }
+        }
+    }
+
+    let mut layer = Layer::new(hdr.name().unwrap_or("layer"));
+    layer.geom_type = geom_type_from_code(hdr.geometry_type().0);
+    if let Some(fg_crs) = hdr.crs() {
+        let code = fg_crs.code();
+        if code > 0 {
+            layer.set_crs_epsg(Some(code as u32));
+        }
+        if layer.crs_epsg().is_none() {
+            if let Some(code_string) = fg_crs.code_string() {
+                layer.set_crs_epsg(crs::epsg_from_srs_reference(code_string));
+            }
+        }
+        if layer.crs_epsg().is_none() {
+            if let Some(name) = fg_crs.name() {
+                layer.set_crs_epsg(crs::epsg_from_srs_reference(name));
+            }
+        }
+        if let Some(wkt) = fg_crs.wkt() {
+            let trimmed = wkt.trim();
+            if !trimmed.is_empty() {
+                layer.set_crs_wkt(Some(trimmed.to_owned()));
+            }
+        }
+    }
+    if layer.crs_epsg().is_none() {
+        layer.set_crs_epsg(layer.crs_wkt().and_then(crs::epsg_from_wkt_lenient));
+    }
+    if layer.crs_wkt().is_none() {
+        layer.set_crs_wkt(layer.crs_epsg().and_then(crs::ogc_wkt_from_epsg));
+    }
+
+    let mut columns: Vec<FgbColumn> = Vec::new();
+    if let Some(cols) = hdr.columns() {
+        for i in 0..cols.len() {
+            let c = cols.get(i);
+            let name = c.name().to_string();
+            let col_type = c.type_().0;
+            columns.push(FgbColumn {
+                name: name.clone(),
+                col_type,
+                _nullable: c.nullable(),
+                width: c.width(),
+            });
+            let ft = col_type_to_field_type(col_type);
+            let mut fd = FieldDef::new(name, ft).width(c.width().max(0) as usize);
+            fd.nullable = c.nullable();
+            if c.precision() > 0 {
+                fd.precision = c.precision() as usize;
+            }
+            layer.add_field(fd);
+        }
+    }
+
+    matching_offsets.sort_unstable();
+    matching_offsets.dedup();
+
+    for (fidx, rel_off) in matching_offsets.into_iter().enumerate() {
+        let Ok(rel) = usize::try_from(rel_off) else {
+            return Ok(None);
+        };
+        let Some(pos) = feature_base.checked_add(rel) else {
+            return Ok(None);
+        };
+        if pos + 4 > data.len() {
+            return Ok(None);
+        }
+        let feat_size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let frame_start = pos + 4;
+        let Some(frame_end) = frame_start.checked_add(feat_size) else {
+            return Ok(None);
+        };
+        if feat_size == 0 || frame_end > data.len() {
+            return Ok(None);
+        }
+        let feat_buf = &data[frame_start..frame_end];
+        let extended_end = frame_end.saturating_add(16).min(data.len());
+        let feat_buf_extended = &data[frame_start..extended_end];
+        let Some((feat, _)) = parse_feature_record_compat(feat_buf, feat_buf_extended) else {
+            return Ok(None);
+        };
+        let geometry = feat.geometry().and_then(|g| decode_geom_standard(g).ok());
+        if !geometry
+            .as_ref()
+            .and_then(|g| g.bbox())
+            .map_or(false, |b| b.intersects(query))
+        {
+            continue;
+        }
+        let attrs = if let Some(props) = feat.properties() {
+            let mut p = Vec::with_capacity(props.len());
+            for i in 0..props.len() {
+                p.push(props.get(i));
+            }
+            decode_props(&p, &columns)
+        } else {
+            vec![FieldValue::Null; columns.len()]
+        };
+        layer.push(Feature {
+            fid: fidx as u64,
+            geometry,
+            attributes: attrs,
+        });
+    }
+
+    Ok(Some(layer))
+}
+
 fn from_bytes_with_expected_count(data: &[u8], expected_count_override: Option<usize>) -> Result<Layer> {
     if data.len() < 12 || !has_compatible_magic(&data[0..8]) {
         return Err(GeoError::NotFlatGeobuf(
@@ -622,7 +836,7 @@ fn from_bytes_standard(
         }
     }
 
-    if best_features.is_none() || hdr.index_node_size() > 0 {
+    if best_features.is_none() {
         // Compatibility path: scan for a record start that yields the strongest
         // structurally valid feature stream when indexed producer layouts vary.
         let scan_start = base_pos;
@@ -1144,10 +1358,10 @@ fn packed_index_size(num_items: usize, node_size: u16) -> usize {
     let mut num_nodes = n;
     loop {
         n = n.div_ceil(node_size_min);
-        num_nodes += n;
+        num_nodes = num_nodes.saturating_add(n);
         if n == 1 { break; }
     }
-    num_nodes * std::mem::size_of::<(f64, f64, f64, f64, u64)>()
+    num_nodes.saturating_mul(std::mem::size_of::<(f64, f64, f64, f64, u64)>())
 }
 
 fn from_bytes_indexed_exact(data: &[u8], expected_count: usize) -> Result<Layer> {
@@ -1159,10 +1373,13 @@ fn from_bytes_indexed_exact(data: &[u8], expected_count: usize) -> Result<Layer>
     }
 
     let hdr_size = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-    if 12 + hdr_size > data.len() {
+    let hdr_end = 12usize
+        .checked_add(hdr_size)
+        .ok_or_else(|| GeoError::NotFlatGeobuf("header size overflow".into()))?;
+    if hdr_end > data.len() {
         return Err(GeoError::NotFlatGeobuf("header extends beyond EOF".into()));
     }
-    let hdr_data = &data[12..12 + hdr_size];
+    let hdr_data = &data[12..hdr_end];
     let hdr = hg::root_as_header(hdr_data)
         .or_else(|_| hg::size_prefixed_root_as_header(hdr_data))
         .map_err(|_| GeoError::NotFlatGeobuf("invalid FlatGeobuf header".into()))?;
@@ -1865,48 +2082,66 @@ fn decode_props(data: &[u8], columns: &[FgbColumn]) -> Vec<FieldValue> {
                 if pos >= data.len() { break; }
                 (FieldValue::Boolean(data[pos] != 0), 1)
             }
-            ct::BYTE | ct::UBYTE => {
+            ct::BYTE => {
+                if pos >= data.len() { break; }
+                (FieldValue::Integer(data[pos] as i8 as i64), 1)
+            }
+            ct::UBYTE => {
                 if pos >= data.len() { break; }
                 (FieldValue::Integer(data[pos] as i64), 1)
             }
-            ct::SHORT | ct::USHORT => {
-                if pos + 2 > data.len() { break; }
+            ct::SHORT => {
+                if pos.checked_add(2).is_none_or(|e| e > data.len()) { break; }
                 (FieldValue::Integer(i16::from_le_bytes(data[pos..pos+2].try_into().unwrap()) as i64), 2)
             }
-            ct::INT | ct::UINT => {
-                if pos + 4 > data.len() { break; }
+            ct::USHORT => {
+                if pos.checked_add(2).is_none_or(|e| e > data.len()) { break; }
+                (FieldValue::Integer(u16::from_le_bytes(data[pos..pos+2].try_into().unwrap()) as i64), 2)
+            }
+            ct::INT => {
+                if pos.checked_add(4).is_none_or(|e| e > data.len()) { break; }
                 (FieldValue::Integer(i32::from_le_bytes(data[pos..pos+4].try_into().unwrap()) as i64), 4)
             }
-            ct::LONG | ct::ULONG => {
-                if pos + 8 > data.len() { break; }
+            ct::UINT => {
+                if pos.checked_add(4).is_none_or(|e| e > data.len()) { break; }
+                (FieldValue::Integer(u32::from_le_bytes(data[pos..pos+4].try_into().unwrap()) as i64), 4)
+            }
+            ct::LONG => {
+                if pos.checked_add(8).is_none_or(|e| e > data.len()) { break; }
                 (FieldValue::Integer(i64::from_le_bytes(data[pos..pos+8].try_into().unwrap())), 8)
             }
+            ct::ULONG => {
+                if pos.checked_add(8).is_none_or(|e| e > data.len()) { break; }
+                let u = u64::from_le_bytes(data[pos..pos+8].try_into().unwrap());
+                let val = i64::try_from(u).map(FieldValue::Integer).unwrap_or(FieldValue::Float(u as f64));
+                (val, 8)
+            }
             ct::FLOAT => {
-                if pos + 4 > data.len() { break; }
+                if pos.checked_add(4).is_none_or(|e| e > data.len()) { break; }
                 (FieldValue::Float(f32::from_le_bytes(data[pos..pos+4].try_into().unwrap()) as f64), 4)
             }
             ct::DOUBLE => {
-                if pos + 8 > data.len() { break; }
+                if pos.checked_add(8).is_none_or(|e| e > data.len()) { break; }
                 (FieldValue::Float(f64::from_le_bytes(data[pos..pos+8].try_into().unwrap())), 8)
             }
             ct::STRING | ct::JSON => {
-                if pos + 4 > data.len() { break; }
+                if pos.checked_add(4).is_none_or(|e| e > data.len()) { break; }
                 let len = u32::from_le_bytes(data[pos..pos+4].try_into().unwrap()) as usize; pos += 4;
-                if pos + len > data.len() { break; }
+                if pos.checked_add(len).is_none_or(|e| e > data.len()) { break; }
                 let s = String::from_utf8_lossy(&data[pos..pos+len]).to_string();
                 (FieldValue::Text(s), len)
             }
             ct::DATETIME => {
-                if pos + 4 > data.len() { break; }
+                if pos.checked_add(4).is_none_or(|e| e > data.len()) { break; }
                 let len = u32::from_le_bytes(data[pos..pos+4].try_into().unwrap()) as usize; pos += 4;
-                if pos + len > data.len() { break; }
+                if pos.checked_add(len).is_none_or(|e| e > data.len()) { break; }
                 let s = String::from_utf8_lossy(&data[pos..pos+len]).to_string();
                 (FieldValue::DateTime(s), len)
             }
             ct::BINARY => {
-                if pos + 4 > data.len() { break; }
+                if pos.checked_add(4).is_none_or(|e| e > data.len()) { break; }
                 let len = u32::from_le_bytes(data[pos..pos+4].try_into().unwrap()) as usize; pos += 4;
-                if pos + len > data.len() { break; }
+                if pos.checked_add(len).is_none_or(|e| e > data.len()) { break; }
                 (FieldValue::Blob(data[pos..pos+len].to_vec()), len)
             }
             _ => break,

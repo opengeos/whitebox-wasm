@@ -21,7 +21,6 @@ resolver = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
-anyhow = "1"
 
 # kdtree 0.8.0 ships `criterion` as a normal dependency (a packaging bug), and
 # criterion has a `compile_error!` for wasm+rayon. This vendored copy drops the

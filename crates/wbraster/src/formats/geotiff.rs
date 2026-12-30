@@ -221,7 +221,7 @@ pub fn read(path: &str) -> Result<Raster> {
     if applied_transform
         && ((total_scale - 1.0).abs() > f64::EPSILON || total_offset.abs() > f64::EPSILON)
     {
-        data = apply_linear_value_transform(data, nodata, total_scale, total_offset);
+        data = apply_linear_value_transform(data, data_type, nodata, total_scale, total_offset);
         data_type = DataType::F64;
         metadata.push(("geotiff_values_normalized".into(), "true".into()));
         metadata.push(("geotiff_values_total_scale".into(), total_scale.to_string()));
@@ -403,16 +403,14 @@ pub fn write_with_options(raster: &Raster, path: &str, opts: &GeoTiffWriteOption
 
 fn map_data_type(sample_format: gt::SampleFormat, bits: u16) -> Result<DataType> {
     match (sample_format, bits) {
-        // Some rasters store reduced-precision integer samples (e.g. NBITS=15)
-        // in a wider integer container. Promote to the containing native type.
-        (gt::SampleFormat::Uint, 1..=8) => Ok(DataType::U8),
-        (gt::SampleFormat::Uint, 9..=16) => Ok(DataType::U16),
-        (gt::SampleFormat::Uint, 17..=32) => Ok(DataType::U32),
-        (gt::SampleFormat::Uint, 33..=64) => Ok(DataType::U64),
-        (gt::SampleFormat::Int, 1..=8) => Ok(DataType::I8),
-        (gt::SampleFormat::Int, 9..=16) => Ok(DataType::I16),
-        (gt::SampleFormat::Int, 17..=32) => Ok(DataType::I32),
-        (gt::SampleFormat::Int, 33..=64) => Ok(DataType::I64),
+        (gt::SampleFormat::Uint, 8) => Ok(DataType::U8),
+        (gt::SampleFormat::Uint, 16) => Ok(DataType::U16),
+        (gt::SampleFormat::Uint, 32) => Ok(DataType::U32),
+        (gt::SampleFormat::Uint, 64) => Ok(DataType::U64),
+        (gt::SampleFormat::Int, 8) => Ok(DataType::I8),
+        (gt::SampleFormat::Int, 16) => Ok(DataType::I16),
+        (gt::SampleFormat::Int, 32) => Ok(DataType::I32),
+        (gt::SampleFormat::Int, 64) => Ok(DataType::I64),
         (gt::SampleFormat::IeeeFloat, 32) => Ok(DataType::F32),
         (gt::SampleFormat::IeeeFloat, 64) => Ok(DataType::F64),
         _ => Err(RasterError::UnsupportedDataType(format!(
@@ -423,164 +421,125 @@ fn map_data_type(sample_format: gt::SampleFormat, bits: u16) -> Result<DataType>
 }
 
 fn read_native_data(tiff: &gt::GeoTiff, data_type: DataType, npix: usize, bands: usize) -> Result<RasterData> {
+    if bands == 1 {
+        return match data_type {
+            DataType::U8 => Ok(RasterData::U8(
+                tiff.read_band_u8(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::I8 => Ok(RasterData::I8(
+                tiff.read_band_i8(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::U16 => Ok(RasterData::U16(
+                tiff.read_band_u16(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::I16 => Ok(RasterData::I16(
+                tiff.read_band_i16(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::U32 => Ok(RasterData::U32(
+                tiff.read_band_u32(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::I32 => Ok(RasterData::I32(
+                tiff.read_band_i32(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::U64 => Ok(RasterData::U64(
+                tiff.read_band_u64(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::I64 => Ok(RasterData::I64(
+                tiff.read_band_i64(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::F32 => Ok(RasterData::F32(
+                tiff.read_band_f32(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+            DataType::F64 => Ok(RasterData::F64(
+                tiff.read_band_f64(0)
+                    .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
+            )),
+        };
+    }
+
+    // Multi-band fast path: decode all tiles/strips once and de-interleave all
+    // bands in a single pass instead of re-decoding the raster once per band.
+    let all_bands = tiff
+        .read_all_bands_bytes()
+        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?;
+    let bo = tiff.byte_order();
     match data_type {
         DataType::U8 => {
-            if bands == 1 {
-                return Ok(RasterData::U8(
-                    tiff.read_band_u8(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_u8(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend_from_slice(&b);
             }
             Ok(RasterData::U8(out))
         }
         DataType::I8 => {
-            if bands == 1 {
-                return Ok(RasterData::I8(
-                    tiff.read_band_i8(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_i8(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.into_iter().map(|v| v as i8));
             }
             Ok(RasterData::I8(out))
         }
         DataType::U16 => {
-            if bands == 1 {
-                return Ok(RasterData::U16(
-                    tiff.read_band_u16(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_u16(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(2).map(|c| bo.read_u16(c.try_into().unwrap())));
             }
             Ok(RasterData::U16(out))
         }
         DataType::I16 => {
-            if bands == 1 {
-                return Ok(RasterData::I16(
-                    tiff.read_band_i16(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_i16(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(2).map(|c| bo.read_i16(c.try_into().unwrap())));
             }
             Ok(RasterData::I16(out))
         }
         DataType::U32 => {
-            if bands == 1 {
-                return Ok(RasterData::U32(
-                    tiff.read_band_u32(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_u32(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(4).map(|c| bo.read_u32(c.try_into().unwrap())));
             }
             Ok(RasterData::U32(out))
         }
         DataType::I32 => {
-            if bands == 1 {
-                return Ok(RasterData::I32(
-                    tiff.read_band_i32(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_i32(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(4).map(|c| bo.read_i32(c.try_into().unwrap())));
             }
             Ok(RasterData::I32(out))
         }
         DataType::U64 => {
-            if bands == 1 {
-                return Ok(RasterData::U64(
-                    tiff.read_band_u64(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_u64(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(8).map(|c| bo.read_u64(c.try_into().unwrap())));
             }
             Ok(RasterData::U64(out))
         }
         DataType::I64 => {
-            if bands == 1 {
-                return Ok(RasterData::I64(
-                    tiff.read_band_i64(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_i64(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(8).map(|c| bo.read_i64(c.try_into().unwrap())));
             }
             Ok(RasterData::I64(out))
         }
         DataType::F32 => {
-            if bands == 1 {
-                return Ok(RasterData::F32(
-                    tiff.read_band_f32(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_f32(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(4).map(|c| bo.read_f32(c.try_into().unwrap())));
             }
             Ok(RasterData::F32(out))
         }
         DataType::F64 => {
-            if bands == 1 {
-                return Ok(RasterData::F64(
-                    tiff.read_band_f64(0)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                ));
-            }
             let mut out = Vec::with_capacity(npix * bands);
-            for band in 0..bands {
-                out.extend(
-                    tiff.read_band_f64(band)
-                        .map_err(|e| RasterError::Other(format!("GeoTIFF decode error: {e}")))?,
-                );
+            for b in all_bands {
+                out.extend(b.chunks_exact(8).map(|c| bo.read_f64(c.try_into().unwrap())));
             }
             Ok(RasterData::F64(out))
         }
@@ -613,16 +572,16 @@ fn vertical_units_to_meters_factor(tiff: &gt::GeoTiff) -> Option<f64> {
     Some(factor)
 }
 
-fn apply_linear_value_transform(data: RasterData, nodata: f64, scale: f64, offset: f64) -> RasterData {
-    let nodata_is_nan = nodata.is_nan();
+fn apply_linear_value_transform(
+    data: RasterData,
+    data_type: DataType,
+    nodata: f64,
+    scale: f64,
+    offset: f64,
+) -> RasterData {
     let mut out = data.to_f64_vec();
     for value in &mut out {
-        let is_nodata = if nodata_is_nan {
-            value.is_nan()
-        } else {
-            (*value - nodata).abs() <= f64::EPSILON
-        };
-        if !is_nodata {
+        if !crate::raster::values_match_nodata(*value, nodata, data_type) {
             *value = *value * scale + offset;
         }
     }
@@ -1064,11 +1023,16 @@ mod tests {
     }
 
     #[test]
-    fn map_data_type_accepts_subword_integer_bit_depths() {
-        assert_eq!(map_data_type(gt::SampleFormat::Uint, 15).unwrap(), DataType::U16);
-        assert_eq!(map_data_type(gt::SampleFormat::Uint, 31).unwrap(), DataType::U32);
-        assert_eq!(map_data_type(gt::SampleFormat::Int, 15).unwrap(), DataType::I16);
-        assert_eq!(map_data_type(gt::SampleFormat::Int, 31).unwrap(), DataType::I32);
+    fn map_data_type_rejects_unsupported_subword_bit_depths() {
+        assert_eq!(map_data_type(gt::SampleFormat::Uint, 8).unwrap(), DataType::U8);
+        assert_eq!(map_data_type(gt::SampleFormat::Uint, 16).unwrap(), DataType::U16);
+        assert_eq!(map_data_type(gt::SampleFormat::Uint, 32).unwrap(), DataType::U32);
+        assert_eq!(map_data_type(gt::SampleFormat::Int, 16).unwrap(), DataType::I16);
+        assert_eq!(map_data_type(gt::SampleFormat::Int, 32).unwrap(), DataType::I32);
+        assert!(map_data_type(gt::SampleFormat::Uint, 15).is_err());
+        assert!(map_data_type(gt::SampleFormat::Uint, 31).is_err());
+        assert!(map_data_type(gt::SampleFormat::Int, 15).is_err());
+        assert!(map_data_type(gt::SampleFormat::Int, 31).is_err());
         assert!(map_data_type(gt::SampleFormat::IeeeFloat, 15).is_err());
     }
 }

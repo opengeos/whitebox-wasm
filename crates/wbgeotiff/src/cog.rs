@@ -83,6 +83,7 @@ pub struct CogWriter {
     geo_keys:        Option<GeoKeyDirectory>,
     no_data:         Option<f64>,
     jpeg_quality:    u8,
+    predictor:       u16,
     resampling:      Resampling,
     /// Explicit overview levels; `None` = auto-generate power-of-two levels.
     overview_levels: Option<Vec<u32>>,
@@ -104,6 +105,7 @@ impl CogWriter {
             geo_keys:        None,
             no_data:         None,
             jpeg_quality:    85,
+            predictor:       compression::PREDICTOR_NONE,
             resampling:      Resampling::Average,
             overview_levels: None,
             bigtiff:         false,
@@ -123,6 +125,11 @@ impl CogWriter {
     /// Set JPEG quality in range 1..=100 (used when `Compression::Jpeg` is selected).
     pub fn jpeg_quality(mut self, quality: u8) -> Self {
         self.jpeg_quality = quality.clamp(1, 100);
+        self
+    }
+    /// Set TIFF predictor (1 = none, 2 = horizontal differencing, 3 = floating point).
+    pub fn predictor(mut self, predictor: u16) -> Self {
+        self.predictor = predictor;
         self
     }
     /// Set the overview resampling method used when generating reduced-resolution levels.
@@ -449,15 +456,20 @@ impl CogWriter {
             if cursor % 2 != 0 { cursor += 1; }
         }
 
-        // Tile data section follows `levels` order.
-        let mut tile_start_offsets: Vec<Vec<u64>> = Vec::with_capacity(num_ifds);
-        for level in levels.iter() {
+        // Tile data section: per the COG specification, coarsest overview tile
+        // payloads come first (levels[1..]) and full-resolution tile payloads
+        // (levels[0]) come last so HTTP range requests can fetch overviews at
+        // the start of the data region.
+        let payload_order: Vec<usize> = (1..num_ifds).chain(std::iter::once(0)).collect();
+        let mut tile_start_offsets: Vec<Vec<u64>> = vec![Vec::new(); num_ifds];
+        for &lvl_idx in &payload_order {
+            let level = &levels[lvl_idx];
             let mut offsets = Vec::with_capacity(level.tiles.len());
             for tile in &level.tiles {
                 offsets.push(cursor);
                 cursor += tile.len() as u64;
             }
-            tile_start_offsets.push(offsets);
+            tile_start_offsets[lvl_idx] = offsets;
         }
 
         // Phase 3: re-build IFD blobs with real offsets
@@ -499,9 +511,9 @@ impl CogWriter {
             if buf.len() % 2 != 0 { buf.push(0); }
         }
 
-        // ── Write tile data ───────────────────────────────────────────────────
-        for level in levels.iter() {
-            for tile in &level.tiles {
+        // ── Write tile data (overviews coarsest->finest, then full-res last) ──
+        for &lvl_idx in &payload_order {
+            for tile in &levels[lvl_idx].tiles {
                 buf.extend_from_slice(tile);
             }
         }
@@ -622,6 +634,9 @@ impl CogWriter {
             push_longs(&mut tags, tag::TileByteCounts, &tile_bc_u32);
         }
         push_short(&mut tags, tag::PlanarConfiguration, 1);
+        if self.predictor > compression::PREDICTOR_NONE {
+            push_short(&mut tags, tag::Predictor, self.predictor as u32);
+        }
         // One SampleFormat value per sample, like BitsPerSample: readers such
         // as geotiff.js index it by sample and fail on band 2+ of a short array.
         push_shorts(&mut tags, tag::SampleFormat, &vec![self.sample_format.tag_value(); spp]);
@@ -766,6 +781,17 @@ impl CogWriter {
                             .copy_from_slice(&pixel_bytes[src_off..src_off + len]);
                     }
                 }
+                if self.predictor > compression::PREDICTOR_NONE {
+                    compression::apply_predictor(
+                        &mut tile,
+                        self.predictor,
+                        ts,
+                        ts,
+                        spp,
+                        bps_b,
+                        BO,
+                    )?;
+                }
                 out.push(self.compress_chunk(&tile, ts as u32, ts as u32, spp)?);
             }
         }
@@ -813,6 +839,46 @@ impl CogWriter {
                     tag: "SamplesPerPixel",
                     value: spp as u64,
                 });
+            }
+        }
+        if self.predictor > compression::PREDICTOR_NONE {
+            if matches!(
+                self.compression,
+                Compression::Jpeg | Compression::WebP | Compression::JpegXl
+            ) {
+                return Err(GeoTiffError::CompressionError {
+                    codec: "Predictor",
+                    message: format!(
+                        "TIFF predictor {} cannot be combined with lossy pixel codec {:?}",
+                        self.predictor, self.compression
+                    ),
+                });
+            }
+            match self.predictor {
+                compression::PREDICTOR_HORIZONTAL => {
+                    if !matches!(self.bits_per_sample, 8 | 16 | 32 | 64) {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                compression::PREDICTOR_FLOATING_POINT => {
+                    if self.sample_format != SampleFormat::IeeeFloat
+                        || !matches!(self.bits_per_sample, 32 | 64)
+                    {
+                        return Err(GeoTiffError::UnsupportedSampleFormat {
+                            bits_per_sample: self.bits_per_sample,
+                            sample_format: self.sample_format.tag_value(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(GeoTiffError::UnsupportedTagValue {
+                        tag: "Predictor",
+                        value: other as u64,
+                    });
+                }
             }
         }
         Ok(())
@@ -869,9 +935,12 @@ impl CogWriter {
             return explicit.clone();
         }
         // Generate power-of-two levels until the overview fits in one tile
-        let min_dim = self.width.min(self.height) as f64;
-        let ts = self.tile_size as f64;
-        let num_levels = (min_dim / ts).log2().ceil() as u32;
+        // along both axes (max dimension <= tile_size).
+        let max_dim = self.width.max(self.height);
+        if max_dim <= self.tile_size {
+            return Vec::new();
+        }
+        let num_levels = ((max_dim as f64) / (self.tile_size as f64)).log2().ceil() as u32;
         (0..num_levels).map(|i| 2u32.pow(i + 1)).collect()
     }
 
@@ -1393,5 +1462,78 @@ mod tests {
         assert!(CogWriter::new(8, 8, 1).overview_levels(vec![4, 2]).write_u8_to_vec(&data).is_err());
         assert!(CogWriter::new(8, 8, 1).overview_levels(vec![2, 2]).write_u8_to_vec(&data).is_err());
         assert!(CogWriter::new(8, 8, 1).write_u8_to_vec(&[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn cog_tile_payloads_place_overviews_before_full_resolution_and_strip_uses_max_dim() {
+        // Wide strip 1024x128 with tile_size=256: max_dim=1024 -> 2 overview levels [2, 4].
+        let strip_writer = CogWriter::new(1024, 128, 1).tile_size(256);
+        assert_eq!(strip_writer.compute_overview_levels(), vec![2, 4]);
+
+        let (w, h) = (128u32, 128u32);
+        let data: Vec<f32> = (0..(w * h)).map(|i| i as f32 * 0.25).collect();
+        let bytes = CogWriter::new(w, h, 1)
+            .compression(Compression::Zstd)
+            .predictor(compression::PREDICTOR_FLOATING_POINT)
+            .tile_size(32)
+            .overview_levels(vec![2, 4])
+            .write_f32_to_vec(&data)
+            .unwrap();
+
+        let layout = GeoTiff::parse_cog_layout(&bytes).unwrap();
+        assert_eq!(layout.levels.len(), 3);
+        let full_min_off = *layout.levels[0].tile_offsets.iter().min().unwrap();
+        let ov_coarse_max_off = *layout.levels[1].tile_offsets.iter().max().unwrap();
+        let ov_fine_max_off = *layout.levels[2].tile_offsets.iter().max().unwrap();
+        assert!(
+            ov_coarse_max_off < ov_fine_max_off && ov_fine_max_off < full_min_off,
+            "COG tile payloads must place coarsest overview first and full-resolution last"
+        );
+
+        let rt = GeoTiff::from_bytes(&bytes).unwrap();
+        assert_eq!(rt.compression(), Compression::Zstd);
+        assert_eq!(rt.read_band_f32(0).unwrap(), data);
+    }
+
+    #[test]
+    fn cog_and_geotiff_writers_reject_incompatible_predictors() {
+        let rgb = vec![128u8; 16 * 16 * 3];
+        // Lossy codecs must reject predictors up front rather than corrupting image data.
+        assert!(
+            CogWriter::new(16, 16, 3)
+                .compression(Compression::Jpeg)
+                .predictor(compression::PREDICTOR_HORIZONTAL)
+                .write_u8_to_vec(&rgb)
+                .is_err()
+        );
+        assert!(
+            CogWriter::new(16, 16, 3)
+                .compression(Compression::WebP)
+                .predictor(compression::PREDICTOR_HORIZONTAL)
+                .write_u8_to_vec(&rgb)
+                .is_err()
+        );
+        // Floating-point predictor requires floating-point samples.
+        assert!(
+            CogWriter::new(16, 16, 1)
+                .compression(Compression::Deflate)
+                .predictor(compression::PREDICTOR_FLOATING_POINT)
+                .write_u8_to_vec(&vec![1u8; 256])
+                .is_err()
+        );
+        assert!(
+            crate::GeoTiffWriter::new(16, 16, 1)
+                .compression(Compression::Jpeg)
+                .predictor(compression::PREDICTOR_HORIZONTAL)
+                .write_f32_to_writer(std::io::Cursor::new(Vec::new()), &vec![1.0f32; 256])
+                .is_err()
+        );
+        assert!(
+            crate::GeoTiffWriter::new(16, 16, 1)
+                .compression(Compression::Deflate)
+                .predictor(99)
+                .write_f32_to_writer(std::io::Cursor::new(Vec::new()), &vec![1.0f32; 256])
+                .is_err()
+        );
     }
 }

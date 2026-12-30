@@ -134,9 +134,10 @@ pub struct TableMeta {
 
 /// An in-memory SQLite 3 database.
 pub struct Db {
-    pages:     Vec<Vec<u8>>,   // 0-indexed; page 1 = pages[0]
-    page_size: usize,
-    tables:    HashMap<String, TableMeta>,
+    pages:      Vec<Vec<u8>>,   // 0-indexed; page 1 = pages[0]
+    page_size:  usize,
+    tables:     HashMap<String, TableMeta>,
+    next_rowid: HashMap<String, i64>,
 }
 
 impl Db {
@@ -160,7 +161,7 @@ impl Db {
             off += page_size;
         }
 
-        let mut db = Self { pages, page_size, tables: HashMap::new() };
+        let mut db = Self { pages, page_size, tables: HashMap::new(), next_rowid: HashMap::new() };
         db.load_schema()?;
         Ok(db)
     }
@@ -193,7 +194,7 @@ impl Db {
         p1[103..105].copy_from_slice(&0u16.to_be_bytes()); // ncells = 0
         p1[105..107].copy_from_slice(&(ps as u16).to_be_bytes()); // content area
 
-        Self { pages: vec![p1], page_size: ps, tables: HashMap::new() }
+        Self { pages: vec![p1], page_size: ps, tables: HashMap::new(), next_rowid: HashMap::new() }
     }
 
     /// Serialise to bytes.
@@ -242,14 +243,29 @@ impl Db {
 
     fn scan_btree(&self, page_no: usize, header_offset: usize) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
-        self.walk_page(page_no, header_offset, &mut rows)?;
+        let mut visited = std::collections::HashSet::new();
+        self.walk_page(page_no, header_offset, 0, &mut visited, &mut rows)?;
         Ok(rows)
     }
 
-    fn walk_page(&self, page_no: usize, ho: usize, rows: &mut Vec<Row>) -> Result<()> {
+    fn walk_page(
+        &self,
+        page_no: usize,
+        ho: usize,
+        depth: usize,
+        visited: &mut std::collections::HashSet<usize>,
+        rows: &mut Vec<Row>,
+    ) -> Result<()> {
+        const MAX_BTREE_DEPTH: usize = 64;
         if page_no == 0 || page_no > self.pages.len() { return Ok(()); }
+        if depth >= MAX_BTREE_DEPTH {
+            return Err(RasterError::CorruptData("SQLite B-tree depth exceeds limit".into()));
+        }
+        if !visited.insert(page_no) {
+            return Err(RasterError::CorruptData(format!("SQLite B-tree cycle detected at page {page_no}")));
+        }
         let page = &self.pages[page_no - 1];
-        if page.len() < ho + 8 { return Ok(()); }
+        if page.len() < ho.saturating_add(8) { return Ok(()); }
 
         let page_type = page[ho];
         let n_cells   = u16::from_be_bytes([page[ho+3], page[ho+4]]) as usize;
@@ -269,6 +285,7 @@ impl Db {
             }
             0x05 => {
                 // Interior table page — recurse into children
+                if page.len() < ho.saturating_add(12) { return Ok(()); }
                 let cell_arr_start = ho + 12;
                 let right_child = u32::from_be_bytes([page[ho+8], page[ho+9], page[ho+10], page[ho+11]]) as usize;
                 for i in 0..n_cells {
@@ -277,9 +294,9 @@ impl Db {
                     let cell_off = u16::from_be_bytes([page[ptr_off], page[ptr_off+1]]) as usize;
                     if cell_off + 4 > page.len() { continue; }
                     let child = u32::from_be_bytes([page[cell_off], page[cell_off+1], page[cell_off+2], page[cell_off+3]]) as usize;
-                    self.walk_page(child, 0, rows)?;
+                    self.walk_page(child, 0, depth + 1, visited, rows)?;
                 }
-                self.walk_page(right_child, 0, rows)?;
+                self.walk_page(right_child, 0, depth + 1, visited, rows)?;
             }
             _ => {} // leaf-index or interior-index: skip
         }
@@ -293,13 +310,15 @@ impl Db {
         let (payload_size, n1) = read_varint(page, off);
         let (_rowid, n2) = read_varint(page, off + n1);
         let payload_size = usize::try_from(payload_size).ok()?;
-        let payload_start = off + n1 + n2;
+        let max_db_bytes = self.pages.len().saturating_mul(self.page_size);
+        if payload_size > max_db_bytes { return None; }
+        let payload_start = off.checked_add(n1)?.checked_add(n2)?;
 
         if payload_start >= page.len() { return None; }
 
         let local_payload = Self::table_leaf_local_payload(payload_size, self.page_size);
         let local_end = payload_start.saturating_add(local_payload).min(page.len());
-        let mut payload = Vec::with_capacity(payload_size);
+        let mut payload = Vec::with_capacity(payload_size.min(65_536));
         payload.extend_from_slice(&page[payload_start..local_end]);
 
         if payload_size > local_payload {
@@ -333,13 +352,18 @@ impl Db {
             .map(|m| m.root_page)
             .ok_or_else(|| RasterError::Other(format!("table '{table}' not found")))?;
 
-        // Determine next rowid from current row count
-        let existing = self.scan_btree(root, if root == 1 { 100 } else { 0 })?;
-        let rowid    = (existing.len() as i64) + 1;
+        // O(1) cached next-rowid tracking (falls back to one-time scan when loaded from bytes).
+        let rowid = if let Some(v) = self.next_rowid.get(table).copied() {
+            v
+        } else {
+            let existing = self.scan_btree(root, if root == 1 { 100 } else { 0 })?;
+            (existing.len() as i64) + 1
+        };
 
         let cell = self.build_leaf_cell_with_overflow(rowid as u64, &values)?;
         let leaf  = self.find_rightmost_leaf(root, if root == 1 { 100 } else { 0 });
         self.insert_cell(leaf, cell)?;
+        self.next_rowid.insert(table.to_owned(), rowid + 1);
         Ok(rowid)
     }
 
@@ -633,7 +657,7 @@ impl Db {
         if total_len == 0 {
             return Some(Vec::new());
         }
-        let mut out = Vec::with_capacity(total_len);
+        let mut out = Vec::with_capacity(total_len.min(65_536));
         let mut remaining = total_len;
         let mut page_no = first_page;
         let mut hops = 0usize;
@@ -765,12 +789,15 @@ fn decode_serial(data: &[u8], pos: usize, t: u64) -> (SqlVal, usize) {
         }
         5 => {
             let b = get(0,6);
-            let v: i64 = (b.first().copied().unwrap_or(0) as i64) << 40
-                       | (b.get(1).copied().unwrap_or(0) as i64) << 32
-                       | (b.get(2).copied().unwrap_or(0) as i64) << 24
-                       | (b.get(3).copied().unwrap_or(0) as i64) << 16
-                       | (b.get(4).copied().unwrap_or(0) as i64) << 8
-                       | (b.get(5).copied().unwrap_or(0) as i64);
+            let mut v: i64 = (b.first().copied().unwrap_or(0) as i64) << 40
+                           | (b.get(1).copied().unwrap_or(0) as i64) << 32
+                           | (b.get(2).copied().unwrap_or(0) as i64) << 24
+                           | (b.get(3).copied().unwrap_or(0) as i64) << 16
+                           | (b.get(4).copied().unwrap_or(0) as i64) << 8
+                           | (b.get(5).copied().unwrap_or(0) as i64);
+            if v & (1i64 << 47) != 0 {
+                v |= !0xFFFF_FFFF_FFFFi64;
+            }
             (SqlVal::Int(v), 6)
         }
         6 => {

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::expression::build_operator_tree;
-use evalexpr::{ContextWithMutableVariables, HashMapContext, Value as EvalValue};
+use evalexpr::{Context as EvalContext, ContextWithMutableVariables, EvalexprError, EvalexprResult, HashMapContext, Value as EvalValue};
 use nalgebra::{DMatrix, DVector};
 use kdtree::distance::squared_euclidean;
 use kdtree::KdTree;
@@ -498,7 +498,7 @@ fn validate_expression_functions(tree: &evalexpr::Node) -> Result<(), ToolError>
 /// the whole output into nodata.
 fn translate_sql_equality(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + 8);
+    let mut out = Vec::with_capacity(input.len() + 8);
     let mut idx = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -519,16 +519,16 @@ fn translate_sql_equality(input: &str) -> String {
             let part_of_operator = matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
                 || bytes.get(idx + 1) == Some(&b'=');
             if !part_of_operator {
-                out.push_str("==");
+                out.extend_from_slice(b"==");
                 idx += 1;
                 continue;
             }
         }
 
-        out.push(byte as char);
+        out.push(byte);
         idx += 1;
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
 /// Rewrites standalone integer literals as float literals (`1` → `1.0`).
@@ -537,7 +537,7 @@ fn translate_sql_equality(input: &str) -> String {
 /// `value0 == 1` is always false and `value0 != 1` is always true.
 fn promote_int_literals_to_float(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + 16);
+    let mut out = Vec::with_capacity(input.len() + 16);
     let mut idx = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -574,25 +574,23 @@ fn promote_int_literals_to_float(input: &str) -> String {
                     && (bytes[j - 2].is_ascii_digit() || bytes[j - 2] == b'.')
             };
 
-            for k in idx..end {
-                out.push(bytes[k] as char);
-            }
+            out.extend_from_slice(&bytes[idx..end]);
             if !prev_is_word && !next_is_word && !is_exponent_part {
-                out.push_str(".0");
+                out.extend_from_slice(b".0");
             }
             idx = end;
             continue;
         }
 
-        out.push(byte as char);
+        out.push(byte);
         idx += 1;
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
 fn translate_sql_logical_aliases(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + 8);
+    let mut out = Vec::with_capacity(input.len() + 8);
     let mut idx = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -602,45 +600,45 @@ fn translate_sql_logical_aliases(input: &str) -> String {
 
         if byte == b'\'' && !in_double_quote {
             in_single_quote = !in_single_quote;
-            out.push(byte as char);
+            out.push(byte);
             idx += 1;
             continue;
         }
         if byte == b'"' && !in_single_quote {
             in_double_quote = !in_double_quote;
-            out.push(byte as char);
+            out.push(byte);
             idx += 1;
             continue;
         }
 
         if !in_single_quote && !in_double_quote {
             if starts_with_ascii_keyword_at(input, idx, "AND") {
-                out.push_str("&&");
+                out.extend_from_slice(b"&&");
                 idx += 3;
                 continue;
             }
             if starts_with_ascii_keyword_at(input, idx, "OR") {
-                out.push_str("||");
+                out.extend_from_slice(b"||");
                 idx += 2;
                 continue;
             }
             if starts_with_ascii_keyword_at(input, idx, "NOT") {
-                out.push('!');
+                out.push(b'!');
                 idx += 3;
                 continue;
             }
             if starts_with_ascii_keyword_at(input, idx, "XOR") {
-                out.push_str("!=");
+                out.extend_from_slice(b"!=");
                 idx += 3;
                 continue;
             }
         }
 
-        out.push(byte as char);
+        out.push(byte);
         idx += 1;
     }
 
-    out
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
 fn starts_with_ascii_keyword_at(input: &str, start: usize, keyword: &str) -> bool {
@@ -5822,8 +5820,7 @@ impl Tool for ConditionalEvaluationTool {
         let output_path = parse_optional_output_path(args, "output")?;
 
         let input = load_raster(&input_path, "input")?;
-        let mut output = input.clone();
-        output.data_type = DataType::F64;
+        let mut output = crate::tools::output_raster_like(&input, DataType::F64, input.nodata);
 
         let stats = input.statistics();
         let west = input.x_min;
@@ -8177,8 +8174,72 @@ impl Tool for RasterCalculatorTool {
         let south = inputs[0].y_min;
         let east = inputs[0].x_min + inputs[0].cols as f64 * inputs[0].cell_size_x;
         let west = inputs[0].x_min;
+        let cellsize = 0.5 * (inputs[0].cell_size_x + inputs[0].cell_size_y);
 
-        let value_keys: Vec<String> = (0..num_inputs).map(|i| format!("value{}", i)).collect();
+        struct RasterCalcContext {
+            rows: EvalValue,
+            columns: EvalValue,
+            north: EvalValue,
+            south: EvalValue,
+            east: EvalValue,
+            west: EvalValue,
+            cellsizex: EvalValue,
+            cellsizey: EvalValue,
+            cellsize: EvalValue,
+            nodata: EvalValue,
+            minvalue: EvalValue,
+            maxvalue: EvalValue,
+            pi: EvalValue,
+            e: EvalValue,
+            row: EvalValue,
+            rowy: EvalValue,
+            column: EvalValue,
+            columnx: EvalValue,
+            values: Vec<EvalValue>,
+            builtin_functions_disabled: bool,
+        }
+
+        impl EvalContext for RasterCalcContext {
+            fn get_value(&self, identifier: &str) -> Option<&EvalValue> {
+                match identifier {
+                    "rows" => Some(&self.rows),
+                    "columns" => Some(&self.columns),
+                    "north" => Some(&self.north),
+                    "south" => Some(&self.south),
+                    "east" => Some(&self.east),
+                    "west" => Some(&self.west),
+                    "cellsizex" => Some(&self.cellsizex),
+                    "cellsizey" => Some(&self.cellsizey),
+                    "cellsize" => Some(&self.cellsize),
+                    "nodata" | "null" => Some(&self.nodata),
+                    "minvalue" => Some(&self.minvalue),
+                    "maxvalue" => Some(&self.maxvalue),
+                    "pi" => Some(&self.pi),
+                    "e" => Some(&self.e),
+                    "row" => Some(&self.row),
+                    "rowy" => Some(&self.rowy),
+                    "column" => Some(&self.column),
+                    "columnx" => Some(&self.columnx),
+                    _ => identifier
+                        .strip_prefix("value")
+                        .and_then(|rest| rest.parse::<usize>().ok())
+                        .and_then(|idx| self.values.get(idx)),
+                }
+            }
+
+            fn call_function(&self, identifier: &str, _argument: &EvalValue) -> EvalexprResult<EvalValue> {
+                Err(EvalexprError::FunctionIdentifierNotFound(identifier.to_string()))
+            }
+
+            fn are_builtin_functions_disabled(&self) -> bool {
+                self.builtin_functions_disabled
+            }
+
+            fn set_builtin_functions_disabled(&mut self, disabled: bool) -> EvalexprResult<()> {
+                self.builtin_functions_disabled = disabled;
+                Ok(())
+            }
+        }
 
         let mut output = Raster::new(RasterConfig {
             rows, cols, bands: 1,
@@ -8189,44 +8250,52 @@ impl Tool for RasterCalculatorTool {
             ..Default::default()
         });
 
-        let row_results: Vec<(Vec<f64>, usize, Option<String>)> = (0..rows)
+        ctx.check_cancelled()?;
+
+        let row_results: Vec<Result<(Vec<f64>, usize, Option<String>), ToolError>> = (0..rows)
             .into_par_iter()
             .map(|row| {
-                let mut row_context = HashMapContext::new();
-                let _ = row_context.set_value("rows".to_string(), EvalValue::Float(rows as f64));
-                let _ = row_context.set_value("columns".to_string(), EvalValue::Float(cols as f64));
-                let _ = row_context.set_value("north".to_string(), EvalValue::Float(north));
-                let _ = row_context.set_value("south".to_string(), EvalValue::Float(south));
-                let _ = row_context.set_value("east".to_string(), EvalValue::Float(east));
-                let _ = row_context.set_value("west".to_string(), EvalValue::Float(west));
-                let _ = row_context.set_value("cellsizex".to_string(), EvalValue::Float(inputs[0].cell_size_x));
-                let _ = row_context.set_value("cellsizey".to_string(), EvalValue::Float(inputs[0].cell_size_y));
-                let _ = row_context.set_value("cellsize".to_string(), EvalValue::Float(0.5 * (inputs[0].cell_size_x + inputs[0].cell_size_y)));
-                let _ = row_context.set_value("nodata".to_string(), EvalValue::Float(nodatas[0]));
-                let _ = row_context.set_value("null".to_string(), EvalValue::Float(nodatas[0]));
-                let _ = row_context.set_value("minvalue".to_string(), EvalValue::Float(stats[0].min));
-                let _ = row_context.set_value("maxvalue".to_string(), EvalValue::Float(stats[0].max));
-                let _ = row_context.set_value("pi".to_string(), EvalValue::Float(std::f64::consts::PI));
-                let _ = row_context.set_value("e".to_string(), EvalValue::Float(std::f64::consts::E));
-
-                let _ = row_context.set_value("row".to_string(), EvalValue::Float(row as f64));
-                let _ = row_context.set_value("rowy".to_string(), EvalValue::Float(inputs[0].row_center_y(row as isize)));
+                if ctx.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                let mut row_context = RasterCalcContext {
+                    rows: EvalValue::Float(rows as f64),
+                    columns: EvalValue::Float(cols as f64),
+                    north: EvalValue::Float(north),
+                    south: EvalValue::Float(south),
+                    east: EvalValue::Float(east),
+                    west: EvalValue::Float(west),
+                    cellsizex: EvalValue::Float(inputs[0].cell_size_x),
+                    cellsizey: EvalValue::Float(inputs[0].cell_size_y),
+                    cellsize: EvalValue::Float(cellsize),
+                    nodata: EvalValue::Float(nodatas[0]),
+                    minvalue: EvalValue::Float(stats[0].min),
+                    maxvalue: EvalValue::Float(stats[0].max),
+                    pi: EvalValue::Float(std::f64::consts::PI),
+                    e: EvalValue::Float(std::f64::consts::E),
+                    row: EvalValue::Float(row as f64),
+                    rowy: EvalValue::Float(inputs[0].row_center_y(row as isize)),
+                    column: EvalValue::Float(0.0),
+                    columnx: EvalValue::Float(0.0),
+                    values: vec![EvalValue::Float(0.0); num_inputs],
+                    builtin_functions_disabled: false,
+                };
 
                 let mut row_vals = Vec::with_capacity(cols);
                 let mut row_eval_errors = 0usize;
                 let mut first_error: Option<String> = None;
                 for col in 0..cols {
                     let idx = row * cols + col;
-                    let _ = row_context.set_value("column".to_string(), EvalValue::Float(col as f64));
-                    let _ = row_context.set_value("columnx".to_string(), EvalValue::Float(inputs[0].col_center_x(col as isize)));
+                    row_context.column = EvalValue::Float(col as f64);
+                    row_context.columnx = EvalValue::Float(inputs[0].col_center_x(col as isize));
 
                     let mut any_nodata = false;
-                    for (key, inp) in value_keys.iter().zip(inputs.iter()) {
+                    for (inp_idx, inp) in inputs.iter().enumerate() {
                         let v = inp.data.get_f64(idx);
                         if inp.is_nodata(v) {
                             any_nodata = true;
                         }
-                        let _ = row_context.set_value(key.clone(), EvalValue::Float(v));
+                        row_context.values[inp_idx] = EvalValue::Float(v);
                     }
 
                     if any_nodata && !statement_contains_nodata {
@@ -8267,14 +8336,15 @@ impl Tool for RasterCalculatorTool {
                     };
                     row_vals.push(if is_input_nodata { out_nodata } else { out_val });
                 }
-                (row_vals, row_eval_errors, first_error)
+                Ok((row_vals, row_eval_errors, first_error))
             })
             .collect();
 
         let mut eval_errors = 0usize;
         let mut first_error: Option<String> = None;
         let mut idx = 0usize;
-        for (row_vals, row_errs, row_err) in row_results {
+        for row_res in row_results {
+            let (row_vals, row_errs, row_err) = row_res?;
             eval_errors += row_errs;
             if first_error.is_none() {
                 first_error = row_err;

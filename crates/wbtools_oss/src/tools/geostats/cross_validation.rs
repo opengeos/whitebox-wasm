@@ -54,7 +54,7 @@ Interpret results as validation of variogram model fit. Poor CV statistics sugge
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "training_points")?;
+        crate::tools::validate_vector_arg(args, "training_points")?;
         let _field = parse_string_arg(args, "field")?;
         let _vario_json = parse_string_arg(args, "variogram_json")?;
         Ok(())

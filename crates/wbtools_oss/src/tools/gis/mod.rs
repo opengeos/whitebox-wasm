@@ -6527,8 +6527,8 @@ impl Tool for BlockMinimumTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         Ok(())
     }
@@ -6557,8 +6557,8 @@ impl Tool for BlockMaximumTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         Ok(())
     }
@@ -6630,8 +6630,8 @@ impl Tool for IdwInterpolationTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
@@ -6807,8 +6807,8 @@ impl Tool for NearestNeighbourInterpolationTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
@@ -6948,8 +6948,8 @@ impl Tool for TinInterpolationTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
 
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
@@ -7145,8 +7145,8 @@ impl Tool for NaturalNeighbourInterpolationTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
         let cell_size = args.get("cell_size").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -7330,8 +7330,8 @@ impl Tool for ModifiedShepardInterpolationTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
         let cell_size = args.get("cell_size").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -7583,8 +7583,8 @@ impl Tool for RadialBasisFunctionInterpolationTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
         let cell_size = args.get("cell_size").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -7785,8 +7785,8 @@ impl Tool for HeatMapTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "points")?;
-        let _ = load_optional_raster_arg(args, "base_raster")?;
+        crate::tools::validate_vector_arg(args, "points")?;
+        crate::tools::validate_optional_raster_arg(args, "base_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         let bandwidth = args.get("bandwidth").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if !bandwidth.is_finite() || bandwidth <= 0.0 {
@@ -8215,7 +8215,7 @@ impl Tool for LayerFootprintVectorTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -9686,7 +9686,7 @@ impl Tool for MedoidTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -12686,7 +12686,7 @@ Applications: (1) Environmental protection—buffering streams/wetlands for setb
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let distance = args
             .get("distance")
             .and_then(|value| value.as_f64())
@@ -13593,7 +13593,7 @@ impl Tool for FilterVectorFeaturesByAreaTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
 
         let threshold = args
             .get("threshold")
@@ -13724,7 +13724,7 @@ impl Tool for ExtractNodesTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -13862,7 +13862,7 @@ Applications: (1) Thematic mapping—placing category labels within polygons, (2
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -14060,7 +14060,7 @@ Applications: (1) Label placement—ensuring text appears within feature bounds,
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -14178,7 +14178,7 @@ impl Tool for ExtractByAttributeTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let statement = args
             .get("statement")
             .and_then(|v| v.as_str())
@@ -14379,7 +14379,7 @@ impl Tool for DissolveTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         let epsilon = args
             .get("snap_tolerance")
@@ -15462,7 +15462,7 @@ impl Tool for MinimumConvexHullTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -15630,7 +15630,7 @@ impl Tool for MinimumBoundingBoxTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -15793,7 +15793,7 @@ impl Tool for MinimumBoundingCircleTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -15960,7 +15960,7 @@ impl Tool for MinimumBoundingEnvelopeTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -17154,7 +17154,7 @@ impl Tool for MergeLineSegmentsTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         let eps = parse_overlay_snap_tolerance(args);
         if !eps.is_finite() || eps < 0.0 {
@@ -17939,7 +17939,7 @@ impl Tool for BuildNetworkTopologyTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         let _ = parse_optional_output_path(args, "nodes_output")?;
         Ok(())
@@ -18320,7 +18320,7 @@ impl Tool for HoleProportionTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -18411,7 +18411,7 @@ impl Tool for PatchOrientationTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -18487,7 +18487,7 @@ impl Tool for PerimeterAreaRatioTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -18569,7 +18569,7 @@ impl Tool for RelatedCircumscribingCircleTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -18669,7 +18669,7 @@ impl Tool for DeviationFromRegionalDirectionTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         let thresh = args.get("elongation_threshold").and_then(|v| v.as_f64()).unwrap_or(0.75);
         if !(0.0..=1.0).contains(&thresh) {
@@ -19240,7 +19240,7 @@ impl Tool for PolygonAreaTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -19393,7 +19393,7 @@ impl Tool for PolygonPerimeterTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -19492,7 +19492,7 @@ impl Tool for PolygonShortAxisTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -19596,7 +19596,7 @@ impl Tool for PolygonLongAxisTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -20087,7 +20087,7 @@ impl Tool for CompactnessRatioTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -20183,7 +20183,7 @@ impl Tool for ElongationRatioTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -20710,7 +20710,7 @@ impl Tool for NarrownessIndexVectorTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -20806,7 +20806,7 @@ impl Tool for ShapeComplexityIndexVectorTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
     }
@@ -22718,7 +22718,7 @@ fn skip_ascii_whitespace(input: &str, start: usize) -> usize {
 
 fn translate_cast_expressions(input: &str) -> Result<String, ToolError> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out = Vec::with_capacity(input.len());
     let mut idx = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -22728,13 +22728,13 @@ fn translate_cast_expressions(input: &str) -> Result<String, ToolError> {
         match byte {
             b'\'' if !in_double_quote => {
                 in_single_quote = !in_single_quote;
-                out.push(byte as char);
+                out.push(byte);
                 idx += 1;
                 continue;
             }
             b'"' if !in_single_quote => {
                 in_double_quote = !in_double_quote;
-                out.push(byte as char);
+                out.push(byte);
                 idx += 1;
                 continue;
             }
@@ -22782,16 +22782,16 @@ fn translate_cast_expressions(input: &str) -> Result<String, ToolError> {
                     )))
                 }
             };
-            out.push_str(&format!("{function_name}(({normalized_expr}))"));
+            out.extend_from_slice(format!("{function_name}(({normalized_expr}))").as_bytes());
             idx = close_idx + 1;
             continue;
         }
 
-        out.push(byte as char);
+        out.push(byte);
         idx += 1;
     }
 
-    Ok(out)
+    Ok(String::from_utf8(out).unwrap_or_else(|_| input.to_string()))
 }
 
 fn translate_is_null_predicates(input: &str) -> Result<String, ToolError> {
@@ -22813,7 +22813,7 @@ fn replace_keyword_tail_outside_quotes(
 ) -> Result<String, ToolError> {
     let bytes = input.as_bytes();
     let needle_bytes = needle.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out = Vec::with_capacity(input.len());
     let mut idx = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -22831,21 +22831,21 @@ fn replace_keyword_tail_outside_quotes(
             && idx + needle_bytes.len() <= bytes.len()
             && ascii_slice_eq_ignore_case(&bytes[idx..(idx + needle_bytes.len())], needle_bytes)
         {
-            out.push_str(replacement);
+            out.extend_from_slice(replacement.as_bytes());
             idx += needle_bytes.len();
             continue;
         }
 
-        out.push(byte as char);
+        out.push(byte);
         idx += 1;
     }
 
-    Ok(out)
+    Ok(String::from_utf8(out).unwrap_or_else(|_| input.to_string()))
 }
 
 fn translate_sql_operators_and_literals(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + 8);
+    let mut out = Vec::with_capacity(input.len() + 8);
     let mut idx = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -22855,41 +22855,41 @@ fn translate_sql_operators_and_literals(input: &str) -> String {
 
         if byte == b'\'' && !in_double_quote {
             in_single_quote = !in_single_quote;
-            out.push('"');
+            out.push(b'"');
             idx += 1;
             continue;
         }
         if byte == b'"' && !in_single_quote {
             in_double_quote = !in_double_quote;
-            out.push('"');
+            out.push(b'"');
             idx += 1;
             continue;
         }
 
         if !in_single_quote && !in_double_quote {
             if idx + 2 <= bytes.len() && &bytes[idx..(idx + 2)] == b"<>" {
-                out.push_str("!=");
+                out.extend_from_slice(b"!=");
                 idx += 2;
                 continue;
             }
             if starts_with_ascii_keyword_at(input, idx, "AND") {
-                out.push_str("&&");
+                out.extend_from_slice(b"&&");
                 idx += 3;
                 continue;
             }
             if starts_with_ascii_keyword_at(input, idx, "OR") {
-                out.push_str("||");
+                out.extend_from_slice(b"||");
                 idx += 2;
                 continue;
             }
             if starts_with_ascii_keyword_at(input, idx, "NOT") {
-                out.push('!');
+                out.push(b'!');
                 idx += 3;
                 continue;
             }
             if starts_with_ascii_keyword_at(input, idx, "XOR") {
                 // Logical XOR for boolean conditions.
-                out.push_str("!=");
+                out.extend_from_slice(b"!=");
                 idx += 3;
                 continue;
             }
@@ -22902,18 +22902,18 @@ fn translate_sql_operators_and_literals(input: &str) -> String {
                     && prev != Some(b'=')
                     && next != Some(b'=')
                 {
-                    out.push_str("==");
+                    out.extend_from_slice(b"==");
                     idx += 1;
                     continue;
                 }
             }
         }
 
-        out.push(byte as char);
+        out.push(byte);
         idx += 1;
     }
 
-    out
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
 fn find_matching_paren(input: &str, open_idx: usize) -> Option<usize> {
@@ -24101,7 +24101,7 @@ Applications: (1) Multi-source integration—combining datasets in different CRS
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let epsg = args
             .get("epsg")
             .and_then(|v| v.as_u64())
@@ -24191,7 +24191,7 @@ Applications: (1) Feature classification—filtering polygons by area or perimet
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = MeasurementMode::parse(parse_optional_string_arg(args, "measurement_mode"))?;
         let _ = parse_vector_path_arg(args, "output")?;
         Ok(())
@@ -24402,7 +24402,7 @@ Applications: (1) Multi-scale visualization—generating coarser versions for sm
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let tolerance = parse_f64_arg(args, "tolerance")?;
         if !tolerance.is_finite() || tolerance < 0.0 {
             return Err(ToolError::Validation(
@@ -24558,8 +24558,8 @@ Applications: (1) Service location analysis—fire station/hospital coverage, (2
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
-        let _ = load_vector_arg(args, "near")?;
+        crate::tools::validate_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "near")?;
         if let Some(max_distance) = parse_optional_f64_arg(args, "max_distance") {
             if !max_distance.is_finite() || max_distance < 0.0 {
                 return Err(ToolError::Validation(
@@ -24683,8 +24683,8 @@ Applications: (1) Regulatory compliance—features violating setback requirement
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "target")?;
-        let _ = load_vector_arg(args, "query")?;
+        crate::tools::validate_vector_arg(args, "target")?;
+        crate::tools::validate_vector_arg(args, "query")?;
         let predicate = parse_string_arg(args, "predicate")?.to_ascii_lowercase();
         let allowed = [
             "intersects",
@@ -25105,8 +25105,8 @@ Applications: (1) Zoning compliance—labeling parcels with adjacent land-use ca
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "target")?;
-        let _ = load_vector_arg(args, "join")?;
+        crate::tools::validate_vector_arg(args, "target")?;
+        crate::tools::validate_vector_arg(args, "join")?;
         let predicate = parse_string_arg(args, "predicate")?.to_ascii_lowercase();
         let allowed_predicates = [
             "intersects",
@@ -25454,8 +25454,8 @@ impl Tool for TransferAttributesTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "target")?;
-        let _ = load_vector_arg(args, "source")?;
+        crate::tools::validate_vector_arg(args, "target")?;
+        crate::tools::validate_vector_arg(args, "source")?;
         let predicate = parse_optional_string_arg(args, "predicate")
             .unwrap_or("intersects")
             .to_ascii_lowercase();
@@ -25576,7 +25576,7 @@ Applications: (1) Environmental delineation—accurate species/ecosystem range m
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         if let Some(concavity) = parse_optional_f64_arg(args, "concavity") {
             if !concavity.is_finite() || concavity <= 0.0 {
                 return Err(ToolError::Validation(
@@ -25909,7 +25909,7 @@ Applications: (1) Coordinate transformation—ensuring sufficient vertices for p
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let spacing = parse_f64_arg(args, "spacing")?;
         if !spacing.is_finite() || spacing <= 0.0 {
             return Err(ToolError::Validation(

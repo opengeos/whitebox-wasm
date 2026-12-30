@@ -59,7 +59,7 @@ Lag parameters control variogram resolution: lag_distance sets bin size; lag_tol
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _field = parse_string_arg(args, "field")?;
         Ok(())
     }

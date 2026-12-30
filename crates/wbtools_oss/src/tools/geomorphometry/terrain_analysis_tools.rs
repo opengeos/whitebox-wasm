@@ -5177,7 +5177,7 @@ impl TerrainAnalysisCore {
         let input_path = Self::parse_input(args)?;
         let output_path = parse_optional_output_path(args, "output")?;
         let input = Self::load_raster(&input_path)?;
-        let mut output = input.as_ref().clone();
+        let mut output = crate::tools::output_raster_like(&input, DataType::F32, input.nodata);
         let rows = input.rows;
         let cols = input.cols;
         let bands = input.bands;
@@ -5260,7 +5260,7 @@ impl TerrainAnalysisCore {
         let input_path = Self::parse_input(args)?;
         let output_path = parse_optional_output_path(args, "output")?;
         let input = Self::load_raster(&input_path)?;
-        let mut output = input.as_ref().clone();
+        let mut output = crate::tools::output_raster_like(&input, DataType::F32, input.nodata);
         let rows = input.rows;
         let cols = input.cols;
         let bands = input.bands;
@@ -5343,7 +5343,7 @@ impl TerrainAnalysisCore {
         let input_path = Self::parse_input(args)?;
         let output_path = parse_optional_output_path(args, "output")?;
         let input = Self::load_raster(&input_path)?;
-        let mut output = input.as_ref().clone();
+        let mut output = crate::tools::output_raster_like(&input, DataType::F32, input.nodata);
         let rows = input.rows;
         let cols = input.cols;
         let bands = input.bands;
@@ -5667,8 +5667,7 @@ Applications: (1) Landform classification combining elevation percentile + slope
             .unwrap_or(false);
 
         let input = Self::load_raster(&input_path)?;
-        let mut output = input.as_ref().clone();
-        output.data_type = DataType::F32;
+        let mut output = crate::tools::output_raster_like(&input, DataType::F32, input.nodata);
         let rows = input.rows;
         let cols = input.cols;
         let bands = input.bands;
@@ -5913,7 +5912,7 @@ Applications: (1) Landform classification combining elevation percentile + slope
             .to_ascii_lowercase();
 
         let input = Self::load_raster(&input_path)?;
-        let mut output = input.as_ref().clone();
+        let mut output = crate::tools::output_raster_like(&input, DataType::F32, input.nodata);
         let rows = input.rows;
         let cols = input.cols;
         let bands = input.bands;
@@ -6055,7 +6054,7 @@ Applications: (1) Landform classification combining elevation percentile + slope
         let input_path = Self::parse_input(args)?;
         let output_path = parse_optional_output_path(args, "output")?;
         let input = Self::load_raster(&input_path)?;
-        let mut output = input.as_ref().clone();
+        let mut output = crate::tools::output_raster_like(&input, DataType::F32, input.nodata);
         let rows = input.rows;
         let cols = input.cols;
         let bands = input.bands;
@@ -6367,7 +6366,7 @@ Applications: (1) Landform classification combining elevation percentile + slope
         };
 
         let input = Self::load_raster(&input_path)?;
-        let mut output = input.as_ref().clone();
+        let mut output = crate::tools::output_raster_like(&input, DataType::F32, input.nodata);
         let rows = input.rows;
         let cols = input.cols;
         let bands = input.bands;
@@ -6581,7 +6580,6 @@ Applications: (1) Landform classification combining elevation percentile + slope
                     ToolError::Execution(format!("failed writing row {}: {}", r, e))
                 })?;
             }
-            output.data_type = DataType::F32;
             coalescer.emit_unit_fraction(ctx.progress, (band_idx + 1) as f64 / bands as f64);
         }
 
@@ -8781,7 +8779,7 @@ mod tests {
         let p = result.outputs.get("path").unwrap().as_str().unwrap();
         assert!(std::path::Path::new(p).exists());
         let html = std::fs::read_to_string(p).unwrap();
-        assert!(html.contains("Slope vs Aspect"));
+        assert!(html.contains("Slope vs. Aspect"));
     }
 
     #[test]

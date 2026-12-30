@@ -1,6 +1,121 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use wbcore::ToolParamSchema;
+use wbcore::{ToolError, ToolParamSchema};
+use wbraster::{memory_store, DataType, Raster, RasterConfig};
+
+/// Load a [`Raster`] from either an in-memory `memory://raster/...` handle or a
+/// regular filesystem path.
+pub(crate) fn read_raster_from_path_or_memory(path: &str) -> Result<Raster, ToolError> {
+	let trimmed = path.trim();
+	if memory_store::raster_is_memory_path(trimmed) {
+		let id = memory_store::raster_path_to_id(trimmed).ok_or_else(|| {
+			ToolError::Validation(format!("malformed in-memory raster path '{trimmed}'"))
+		})?;
+		return memory_store::get_raster_arc_by_id(id)
+			.map(|r| r.as_ref().clone())
+			.ok_or_else(|| {
+				ToolError::Validation(format!(
+					"unknown in-memory raster id '{id}': store entry is missing"
+				))
+			});
+	}
+	Raster::read(trimmed)
+		.map_err(|e| ToolError::Execution(format!("failed reading raster '{trimmed}': {e}")))
+}
+
+/// Lightweight validation for a raster path argument (file path or `memory://`
+/// handle) without reading pixel data from disk.
+pub(crate) fn validate_raster_path(path: &str, key: &str) -> Result<(), ToolError> {
+	let trimmed = path.trim();
+	if trimmed.is_empty() {
+		return Err(ToolError::Validation(format!(
+			"parameter '{key}' must be a non-empty path"
+		)));
+	}
+	if memory_store::raster_is_memory_path(trimmed) {
+		let id = memory_store::raster_path_to_id(trimmed).ok_or_else(|| {
+			ToolError::Validation(format!("parameter '{key}' has malformed in-memory raster path"))
+		})?;
+		if memory_store::get_raster_arc_by_id(id).is_none() {
+			return Err(ToolError::Validation(format!(
+				"parameter '{key}' references unknown in-memory raster id '{id}': store entry is missing"
+			)));
+		}
+		return Ok(());
+	}
+	if !std::path::Path::new(trimmed).exists() {
+		return Err(ToolError::Validation(format!(
+			"parameter '{key}' file does not exist: '{trimmed}'"
+		)));
+	}
+	Ok(())
+}
+
+/// Lightweight validation for an optional raster path argument in `args`.
+pub(crate) fn validate_optional_raster_arg(args: &wbcore::ToolArgs, key: &str) -> Result<(), ToolError> {
+	let Some(path) = args.get(key).and_then(|v| v.as_str()) else {
+		return Ok(());
+	};
+	if path.trim().is_empty() {
+		return Ok(());
+	}
+	validate_raster_path(path, key)
+}
+
+/// Lightweight validation for a required vector path argument (file path or
+/// `memory://` handle) in `args` without decoding the full vector layer.
+pub(crate) fn validate_vector_arg(args: &wbcore::ToolArgs, key: &str) -> Result<(), ToolError> {
+	let path = args
+		.get(key)
+		.and_then(|v| v.as_str())
+		.ok_or_else(|| ToolError::Validation(format!("parameter '{key}' is required")))?;
+	let trimmed = path.trim();
+	if trimmed.is_empty() {
+		return Err(ToolError::Validation(format!(
+			"parameter '{key}' must be a non-empty path"
+		)));
+	}
+	if wbvector::memory_store::vector_is_memory_path(trimmed) {
+		let id = wbvector::memory_store::vector_path_to_id(trimmed).ok_or_else(|| {
+			ToolError::Validation(format!("parameter '{key}' has malformed in-memory vector path"))
+		})?;
+		if wbvector::memory_store::get_vector_arc_by_id(id).is_none() {
+			return Err(ToolError::Validation(format!(
+				"parameter '{key}' references unknown in-memory vector id '{id}': store entry is missing"
+			)));
+		}
+		return Ok(());
+	}
+	if !std::path::Path::new(trimmed).exists() {
+		return Err(ToolError::Validation(format!(
+			"parameter '{key}' file does not exist: '{trimmed}'"
+		)));
+	}
+	Ok(())
+}
+
+/// Construct a fresh output [`Raster`] matching `template`'s grid geometry,
+/// CRS, and metadata, with its backing storage properly allocated for
+/// `data_type` and initialized to `nodata`.
+///
+/// Prefer this over cloning a raster and mutating `.data_type` directly, which
+/// leaves the underlying [`wbraster::RasterData`] enum variant mismatched.
+pub(crate) fn output_raster_like(template: &Raster, data_type: DataType, nodata: f64) -> Raster {
+	Raster::new(RasterConfig {
+		rows: template.rows,
+		cols: template.cols,
+		bands: template.bands,
+		x_min: template.x_min,
+		y_min: template.y_min,
+		cell_size: template.cell_size_x,
+		cell_size_y: Some(template.cell_size_y),
+		nodata,
+		data_type,
+		crs: template.crs.clone(),
+		metadata: template.metadata.clone(),
+		..Default::default()
+	})
+}
 
 /// Runs `work` on a background thread on native targets, or inline on the
 /// current thread when `parallel` is `false` or when compiling for wasm32.

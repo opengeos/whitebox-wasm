@@ -90,7 +90,7 @@ impl Tool for RipleysKFunctionTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_f64_arg(args, "max_distance")?;
         Ok(())
     }
@@ -201,7 +201,7 @@ impl Tool for PointPatternEnvelopeTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_f64_arg(args, "max_distance")?;
         Ok(())
     }
@@ -339,7 +339,7 @@ impl Tool for InhomogeneousBaselineTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_f64_arg(args, "max_distance")?;
         Ok(())
     }
@@ -457,7 +457,7 @@ impl Tool for PointProcessResidualsComparisonTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "observed_field")?;
         let _ = parse_string_arg(args, "predicted_field")?;
         Ok(())
@@ -598,7 +598,7 @@ impl Tool for HotspotVsProcessTool {
     }
 
     fn validate(&self, args: &ToolArgs) -> Result<(), ToolError> {
-        let _ = load_vector_arg(args, "input")?;
+        crate::tools::validate_vector_arg(args, "input")?;
         let _ = parse_string_arg(args, "hotspot_field")?;
         let _ = parse_string_arg(args, "intensity_field")?;
         Ok(())

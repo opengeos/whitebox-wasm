@@ -321,6 +321,8 @@ pub enum ToolError {
     InvalidRequest(String),
     #[error("execution error: {0}")]
     Execution(String),
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 pub trait CapabilityProvider: Send + Sync {
@@ -330,6 +332,60 @@ pub trait CapabilityProvider: Send + Sync {
 pub trait ProgressSink: Send + Sync {
     fn info(&self, _msg: &str) {}
     fn progress(&self, _pct: f64) {}
+    /// Cooperative cancellation hook checked by long-running tools via [`ToolContext::is_cancelled`].
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// Thread-safe cooperative cancellation token for long-running tools.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Progress sink wrapper that forwards events while exposing a [`CancellationToken`].
+pub struct CancellableProgressSink<'a> {
+    inner: &'a dyn ProgressSink,
+    token: CancellationToken,
+}
+
+impl<'a> CancellableProgressSink<'a> {
+    pub fn new(inner: &'a dyn ProgressSink, token: CancellationToken) -> Self {
+        Self { inner, token }
+    }
+
+    pub fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl ProgressSink for CancellableProgressSink<'_> {
+    fn info(&self, msg: &str) {
+        self.inner.info(msg);
+    }
+
+    fn progress(&self, pct: f64) {
+        self.inner.progress(pct);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled() || self.inner.is_cancelled()
+    }
 }
 
 /// Coalesces progress into integer-percent buckets and emits each bucket at most once.
@@ -391,6 +447,24 @@ pub struct ToolContext<'a> {
     pub capabilities: &'a dyn CapabilityProvider,
 }
 
+impl ToolContext<'_> {
+    /// Returns `true` if cooperative cancellation has been requested.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.progress.is_cancelled()
+    }
+
+    /// Returns `Err(ToolError::Cancelled)` if cooperative cancellation has been requested.
+    #[inline]
+    pub fn check_cancelled(&self) -> Result<(), ToolError> {
+        if self.is_cancelled() {
+            Err(ToolError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProgressEvent {
     Info(String),
@@ -440,6 +514,10 @@ impl ProgressSink for TeeProgressSink<'_> {
     fn progress(&self, pct: f64) {
         self.external.progress(pct);
         self.recorder.progress(pct);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.external.is_cancelled()
     }
 }
 
@@ -1839,5 +1917,23 @@ mod tests {
             schema_for("points", "Input LiDAR point cloud (LAS)."),
             ToolParamSchema::Input(ToolInputSchema { dataset: ToolDatasetSchema::Lidar, .. })
         ));
+    }
+
+    #[test]
+    fn cancellation_token_propagates_through_tool_context() {
+        let token = CancellationToken::new();
+        let inner = NullProgressSink;
+        let sink = CancellableProgressSink::new(&inner, token.clone());
+        let caps = AllowAllCapabilities;
+        let ctx = ToolContext {
+            progress: &sink,
+            capabilities: &caps,
+        };
+        assert!(!ctx.is_cancelled());
+        assert!(ctx.check_cancelled().is_ok());
+
+        token.cancel();
+        assert!(ctx.is_cancelled());
+        assert!(matches!(ctx.check_cancelled(), Err(ToolError::Cancelled)));
     }
 }

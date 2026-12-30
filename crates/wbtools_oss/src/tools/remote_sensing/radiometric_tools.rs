@@ -5868,8 +5868,8 @@ impl Tool for HAlphaWisartClassificationTool {
             .get("alpha_raster")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::Validation("missing required parameter 'alpha_raster'".to_string()))?;
-        let _ = load_raster(h_path)?;
-        let _ = load_raster(alpha_path)?;
+        crate::tools::validate_raster_path(h_path, "h_raster")?;
+        crate::tools::validate_raster_path(alpha_path, "alpha_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         Ok(())
     }
@@ -6104,8 +6104,8 @@ impl Tool for WishartIterativeClusteringTool {
             .get("alpha_raster")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::Validation("missing required parameter 'alpha_raster'".to_string()))?;
-        let _ = load_raster(h_path)?;
-        let _ = load_raster(alpha_path)?;
+        crate::tools::validate_raster_path(h_path, "h_raster")?;
+        crate::tools::validate_raster_path(alpha_path, "alpha_raster")?;
         let _ = parse_optional_output_path(args, "output")?;
         Ok(())
     }
@@ -6390,7 +6390,8 @@ mod tests {
         assert!(result.is_err(), "expected missing-band metadata error");
         let msg = format!("{}", result.expect_err("should fail"));
         assert!(
-            msg.contains("missing REFLECTANCE_MULT_BAND_1") || msg.contains("missing REFLECTANCE_ADD_BAND_1"),
+            msg.contains("missing")
+                && (msg.contains("REFLECTANCE_MULT_BAND_1") || msg.contains("REFLECTANCE_ADD_BAND_1")),
             "unexpected error message: {msg}"
         );
 
@@ -6413,7 +6414,7 @@ mod tests {
         assert!(result.is_err(), "expected missing K2 constant error");
         let msg = format!("{}", result.expect_err("should fail"));
         assert!(
-            msg.contains("missing K2_CONSTANT_BAND_10"),
+            msg.contains("missing") && msg.contains("K2_CONSTANT_BAND_10"),
             "unexpected error message: {msg}"
         );
 

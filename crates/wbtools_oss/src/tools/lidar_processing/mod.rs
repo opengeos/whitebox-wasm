@@ -2619,7 +2619,7 @@ fn parse_modify_statements(text: &str) -> Result<Vec<String>, ToolError> {
 
 fn normalize_filter_lidar_statement(statement: &str) -> String {
     let bytes = statement.as_bytes();
-    let mut out = String::with_capacity(statement.len() + 8);
+    let mut out = Vec::with_capacity(statement.len() + 8);
     let mut idx = 0usize;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -2629,45 +2629,45 @@ fn normalize_filter_lidar_statement(statement: &str) -> String {
 
         if byte == b'\'' && !in_double_quote {
             in_single_quote = !in_single_quote;
-            out.push(byte as char);
+            out.push(byte);
             idx += 1;
             continue;
         }
         if byte == b'"' && !in_single_quote {
             in_double_quote = !in_double_quote;
-            out.push(byte as char);
+            out.push(byte);
             idx += 1;
             continue;
         }
 
         if !in_single_quote && !in_double_quote {
             if starts_with_ascii_keyword_at(statement, idx, "AND") {
-                out.push_str("&&");
+                out.extend_from_slice(b"&&");
                 idx += 3;
                 continue;
             }
             if starts_with_ascii_keyword_at(statement, idx, "OR") {
-                out.push_str("||");
+                out.extend_from_slice(b"||");
                 idx += 2;
                 continue;
             }
             if starts_with_ascii_keyword_at(statement, idx, "NOT") {
-                out.push('!');
+                out.push(b'!');
                 idx += 3;
                 continue;
             }
             if starts_with_ascii_keyword_at(statement, idx, "XOR") {
-                out.push_str("!=");
+                out.extend_from_slice(b"!=");
                 idx += 3;
                 continue;
             }
         }
 
-        out.push(byte as char);
+        out.push(byte);
         idx += 1;
     }
 
-    out
+    String::from_utf8(out).unwrap_or_else(|_| statement.to_string())
 }
 
 fn starts_with_ascii_keyword_at(input: &str, start: usize, keyword: &str) -> bool {
@@ -8340,8 +8340,7 @@ impl Tool for NormalizeLidarTool {
         ctx.progress.info("reading input lidar");
         let cloud = load_lidar_cloud(Path::new(&input_path), "input")?;
         ctx.progress.info("reading DTM raster");
-        let dtm = Raster::read(Path::new(&dtm_path))
-            .map_err(|e| ToolError::Execution(format!("failed reading dtm raster '{}': {e}", dtm_path)))?;
+        let dtm = crate::tools::read_raster_from_path_or_memory(&dtm_path)?;
 
         let dtm_arc = Arc::new(dtm);
         let points: Vec<PointRecord> = cloud.points.par_iter()
@@ -11247,8 +11246,7 @@ impl Tool for LidarColourizeTool {
 
         ctx.progress.info("reading input lidar and image raster");
         let cloud = load_lidar_cloud(Path::new(&input_path), "input")?;
-        let image = Raster::read(Path::new(&image_path))
-            .map_err(|e| ToolError::Execution(format!("failed reading input image '{}': {e}", image_path)))?;
+        let image = crate::tools::read_raster_from_path_or_memory(&image_path)?;
 
         let mut points = cloud.points.clone();
         for p in &mut points {
@@ -14817,7 +14815,11 @@ mod tests {
             .get("path")
             .and_then(|v| v.as_str())
             .expect("result missing path output");
-        let out = PointCloud::read(Path::new(out_path)).expect("failed reading filtered lidar output");
+        let out = if let Some(out_id) = lidar_memory_store::lidar_path_to_id(out_path) {
+            lidar_memory_store::get_lidar_by_id(out_id).expect("missing filtered lidar in memory store")
+        } else {
+            PointCloud::read(Path::new(out_path)).expect("failed reading filtered lidar output")
+        };
         assert!(out.points.len() < original_len, "expected filtered cloud to remove points");
         assert!(
             out.points.iter().all(|p| p.classification != 5),

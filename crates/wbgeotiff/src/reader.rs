@@ -764,7 +764,7 @@ impl GeoTiff {
             .collect())
     }
 
-    /// Read a band as `f64` values.
+    /// Read a band as `f64` values (requires 64-bit IEEE float samples).
     pub fn read_band_f64(&self, band: usize) -> Result<Vec<f64>> {
         self.validate_sample_type(SampleFormat::IeeeFloat, 64)?;
         let bytes = self.read_band_bytes(band)?;
@@ -772,6 +772,22 @@ impl GeoTiff {
         Ok(bytes.chunks_exact(8)
             .map(|c| bo.read_f64(c.try_into().unwrap()))
             .collect())
+    }
+
+    /// Read a single band converted to `f64` values regardless of the file's
+    /// native sample format (u8/i8/u16/i16/u32/i32/u64/i64/f32/f64).
+    pub fn read_band_as_f64(&self, band: usize) -> Result<Vec<f64>> {
+        let raw = self.read_band_bytes(band)?;
+        let bps = self.info.bytes_per_sample();
+        let sf = self.info.sample_format;
+        let bo = self.byte_order;
+        raw.chunks_exact(bps)
+            .map(|c| sample_to_f64(c, sf, bo))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| GeoTiffError::UnsupportedSampleFormat {
+                bits_per_sample: self.info.bits_per_sample,
+                sample_format: sf.tag_value(),
+            })
     }
 
     /// Read all bands, returned as a flat `[band0_px0, band1_px0, …, band0_px1, …]`

@@ -189,7 +189,7 @@ fn stats_json_from(gt: &GeoTiff) -> String {
     if let Err(e) = guard_full_read(w, h, 1, 8) {
         return err_json(&e);
     }
-    let values = match gt.read_band_f64(0) {
+    let values = match gt.read_band_as_f64(0) {
         Ok(v) => v,
         Err(e) => return err_json(&format!("read: {e}")),
     };
@@ -448,11 +448,9 @@ impl GeoTiffReader {
     /// Read a band as `f64`, converting from any on-disk type. `Float64Array`.
     pub fn read_band_f64(&self, band: usize) -> Result<Vec<f64>, JsValue> {
         self.check_band(band)?;
-        let bands = self.inner.band_count();
-        guard_full_read(self.inner.width(), self.inner.height(), bands, 8)
+        guard_full_read(self.inner.width(), self.inner.height(), 1, 8)
             .map_err(|e| JsValue::from_str(&e))?;
-        let all = self.inner.read_all_f64().map_err(jerr("read"))?;
-        if bands == 1 { Ok(all) } else { Ok(all.into_iter().skip(band).step_by(bands).collect()) }
+        self.inner.read_band_as_f64(band).map_err(jerr("read"))
     }
 
     /// Read every band as `f64`, interleaved per pixel (`band0,band1,...`).
@@ -937,6 +935,11 @@ mod tests {
         for key in ["ok", "width", "height", "bands", "epsg", "tiled", "bigtiff", "bbox", "center", "center_lonlat", "bbox_lonlat"] {
             assert_eq!(info_a[key], info_b[key], "mismatch on key {key}");
         }
+        let stats: serde_json::Value = serde_json::from_str(&geotiff_stats(&cog)).unwrap();
+        assert_eq!(stats["ok"], true);
+        assert_eq!(stats["valid"], 16);
+        assert_eq!(stats["min"], 0.0);
+        assert_eq!(stats["max"], 15.0);
     }
 
     #[test]

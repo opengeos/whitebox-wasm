@@ -865,7 +865,7 @@ impl CogWriter {
                 }
                 compression::PREDICTOR_FLOATING_POINT => {
                     if self.sample_format != SampleFormat::IeeeFloat
-                        || !matches!(self.bits_per_sample, 16 | 32 | 64)
+                        || !matches!(self.bits_per_sample, 32 | 64)
                     {
                         return Err(GeoTiffError::UnsupportedSampleFormat {
                             bits_per_sample: self.bits_per_sample,

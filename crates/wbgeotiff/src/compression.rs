@@ -999,19 +999,24 @@ mod deflate {
     }
 
     pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-        let limit = bounded_output_limit(expected_len)?;
+        let _ = bounded_output_limit(expected_len)?;
+        let hard_cap = MAX_DECOMPRESSED_CHUNK_BYTES;
+        let read_limit = if expected_len > 0 { expected_len } else { hard_cap };
         let decoder = ZlibDecoder::new(input);
-        let mut limited = decoder.take((limit as u64).saturating_add(1));
-        let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(64)).min(1 << 20));
+        let mut limited = decoder.take((hard_cap as u64).saturating_add(1));
+        let mut output = Vec::with_capacity(read_limit.min(input.len().saturating_mul(64)).min(1 << 20));
         limited.read_to_end(&mut output).map_err(|e| GeoTiffError::CompressionError {
             codec: "Deflate",
             message: e.to_string(),
         })?;
-        if output.len() > limit {
+        if output.len() > hard_cap {
             return Err(GeoTiffError::CompressionError {
                 codec: "Deflate",
-                message: format!("decompressed Deflate chunk exceeds limit of {limit} bytes"),
+                message: format!("decompressed Deflate chunk exceeds limit of {hard_cap} bytes"),
             });
+        }
+        if expected_len > 0 && output.len() > expected_len {
+            output.truncate(expected_len);
         }
         Ok(output)
     }
@@ -1031,7 +1036,9 @@ mod zstd_codec {
     }
 
     pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-        let limit = bounded_output_limit(expected_len)?;
+        let _ = bounded_output_limit(expected_len)?;
+        let hard_cap = MAX_DECOMPRESSED_CHUNK_BYTES;
+        let read_limit = if expected_len > 0 { expected_len } else { hard_cap };
         let mut source = input;
         let decoder = ruzstd::decoding::StreamingDecoder::new(&mut source).map_err(|e| {
             GeoTiffError::CompressionError {
@@ -1039,17 +1046,20 @@ mod zstd_codec {
                 message: e.to_string(),
             }
         })?;
-        let mut limited = decoder.take((limit as u64).saturating_add(1));
-        let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(64)).min(1 << 20));
+        let mut limited = decoder.take((hard_cap as u64).saturating_add(1));
+        let mut output = Vec::with_capacity(read_limit.min(input.len().saturating_mul(64)).min(1 << 20));
         limited.read_to_end(&mut output).map_err(|e| GeoTiffError::CompressionError {
             codec: "ZSTD",
             message: e.to_string(),
         })?;
-        if output.len() > limit {
+        if output.len() > hard_cap {
             return Err(GeoTiffError::CompressionError {
                 codec: "ZSTD",
-                message: format!("decompressed ZSTD chunk exceeds limit of {limit} bytes"),
+                message: format!("decompressed ZSTD chunk exceeds limit of {hard_cap} bytes"),
             });
+        }
+        if expected_len > 0 && output.len() > expected_len {
+            output.truncate(expected_len);
         }
         Ok(output)
     }

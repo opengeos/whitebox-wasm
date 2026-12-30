@@ -3,7 +3,6 @@
 use super::{ProjectionImpl, ProjectionParams};
 use crate::error::Result;
 use crate::{to_degrees, to_radians};
-use std::f64::consts::PI;
 
 const FC: f64 = 0.921_317_731_923_561_3;
 const RP: f64 = 0.318_309_886_183_790_7;
@@ -26,12 +25,7 @@ impl EckertIProj {
     }
 
     fn wrap_lon(mut lon: f64) -> f64 {
-        while lon > PI {
-            lon -= 2.0 * PI;
-        }
-        while lon < -PI {
-            lon += 2.0 * PI;
-        }
+        lon = super::wrap_longitude_pi(lon);
         lon
     }
 }

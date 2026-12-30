@@ -29,13 +29,20 @@ impl KernelDensityEstimator {
         Ok(KernelDensityEstimator { points, bandwidth })
     }
 
-    /// Estimate bandwidth using Scott's rule: h = n^(-1/(d+4)) ≈ n^(-1/6) for d=2
+    /// Estimate bandwidth using Scott's rule: h = sigma * n^(-1/(d+4)) = sigma * n^(-1/6) for d=2.
+    /// Falls back to sigma = 1.0 if all points coincide.
     pub fn scott_bandwidth(points: &[(f64, f64)]) -> f64 {
         if points.is_empty() {
             return 1.0;
         }
         let n = points.len() as f64;
-        n.powf(-1.0 / 6.0)
+        let mean_x = points.iter().map(|(x, _)| *x).sum::<f64>() / n;
+        let mean_y = points.iter().map(|(_, y)| *y).sum::<f64>() / n;
+        let var_x = points.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f64>() / n;
+        let var_y = points.iter().map(|(_, y)| (y - mean_y).powi(2)).sum::<f64>() / n;
+        let sigma = 0.5 * (var_x.sqrt() + var_y.sqrt());
+        let scale = if sigma > 0.0 && sigma.is_finite() { sigma } else { 1.0 };
+        scale * n.powf(-1.0 / 6.0)
     }
 
     /// Estimate bandwidth using cross-validation (slower, more accurate)
@@ -66,39 +73,32 @@ impl KernelDensityEstimator {
         Ok(best_bw)
     }
 
-    /// Compute CV score for a given bandwidth
+    /// Compute LOO negative log-likelihood CV score for a given bandwidth (lower is better).
     fn cv_score(points: &[(f64, f64)], bw: f64) -> f64 {
-        if points.len() < 2 {
+        if points.len() < 2 || !bw.is_finite() || bw <= 0.0 {
             return f64::INFINITY;
         }
 
         let n = points.len() as f64;
         let bw_sq = bw * bw;
+        let norm = 1.0 / (2.0 * std::f64::consts::PI * bw_sq * (n - 1.0));
 
-        // Leave-one-out cross-validation
-        let mut sum = 0.0;
+        let mut neg_log_lik = 0.0;
         for i in 0..points.len() {
             let (xi, yi) = points[i];
-            let mut density_xi = 0.0;
-
-            // Evaluate density at point i using all other points
+            let mut sum_k = 0.0;
             for j in 0..points.len() {
                 if i != j {
                     let (xj, yj) = points[j];
                     let dist_sq = (xi - xj).powi(2) + (yi - yj).powi(2);
-                    density_xi += (-dist_sq / (2.0 * bw_sq)).exp();
+                    sum_k += (-dist_sq / (2.0 * bw_sq)).exp();
                 }
             }
-
-            // Normalize (avoid division by small density)
-            if density_xi > 1e-10 {
-                sum += 1.0 / density_xi;
-            } else {
-                sum += 1e10;
-            }
+            let f_loo = (sum_k * norm).max(1e-300);
+            neg_log_lik -= f_loo.ln();
         }
 
-        sum / n
+        neg_log_lik / n
     }
 
     /// Estimate density at a single point (x, y)

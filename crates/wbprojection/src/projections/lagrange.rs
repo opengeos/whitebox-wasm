@@ -3,7 +3,7 @@
 use super::{ProjectionImpl, ProjectionParams};
 use crate::error::{ProjectionError, Result};
 use crate::{to_degrees, to_radians};
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::FRAC_PI_2;
 
 const TOL: f64 = 1e-10;
 
@@ -53,12 +53,7 @@ impl LagrangeProj {
     }
 
     fn wrap_lon(mut lon: f64) -> f64 {
-        while lon > PI {
-            lon -= 2.0 * PI;
-        }
-        while lon < -PI {
-            lon += 2.0 * PI;
-        }
+        lon = super::wrap_longitude_pi(lon);
         lon
     }
 }

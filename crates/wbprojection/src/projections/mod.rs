@@ -3,6 +3,21 @@
 //! Each projection lives in its own submodule and implements the common
 //! projection interface via the `ProjectionImpl` trait.
 
+/// Wrap an angle in radians into `[-PI, PI]` in O(1) time.
+#[inline]
+pub(super) fn wrap_longitude_pi(lon: f64) -> f64 {
+    if !lon.is_finite() {
+        return lon;
+    }
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    if (-pi..=pi).contains(&lon) {
+        lon
+    } else {
+        (lon + pi).rem_euclid(tau) - pi
+    }
+}
+
 mod aitoff;
 mod albers;
 mod axis_oriented;
@@ -524,6 +539,8 @@ trait ProjectionImpl: Send + Sync {
 pub struct Projection {
     params: ProjectionParams,
     inner: Box<dyn ProjectionImpl>,
+    /// Linear unit scale in metres per projected coordinate unit (1.0 for metres).
+    to_meter: f64,
 }
 
 impl Clone for Projection {
@@ -531,6 +548,7 @@ impl Clone for Projection {
         // Rebuild the projection engine from cloned parameters.
         Projection::new(self.params.clone())
             .expect("Projection::clone failed to rebuild from valid params")
+            .with_to_meter(self.to_meter)
     }
 }
 
@@ -538,6 +556,7 @@ impl std::fmt::Debug for Projection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Projection")
             .field("params", &self.params)
+            .field("to_meter", &self.to_meter)
             .finish()
     }
 }
@@ -856,7 +875,24 @@ impl Projection {
             ),
         };
 
-        Ok(Projection { params, inner })
+        Ok(Projection {
+            params,
+            inner,
+            to_meter: 1.0,
+        })
+    }
+
+    /// Set the linear unit factor in metres per projected coordinate unit.
+    pub fn with_to_meter(mut self, to_meter: f64) -> Self {
+        if to_meter.is_finite() && to_meter > 0.0 {
+            self.to_meter = to_meter;
+        }
+        self
+    }
+
+    /// Return the linear unit factor in metres per projected coordinate unit.
+    pub fn to_meter(&self) -> f64 {
+        self.to_meter
     }
 
     /// Forward projection: geographic (lon, lat) degrees → projected (x, y) meters.
@@ -867,6 +903,35 @@ impl Projection {
     /// Inverse projection: projected (x, y) meters → geographic (lon, lat) degrees.
     pub fn inverse(&self, x: f64, y: f64) -> Result<(f64, f64)> {
         self.inner.inverse(x, y)
+    }
+
+    /// Forward projection returning coordinates in the CRS's declared linear units (`to_meter`).
+    pub fn forward_in_units(&self, lon_deg: f64, lat_deg: f64) -> Result<(f64, f64)> {
+        let (x_m, y_m) = self.inner.forward(lon_deg, lat_deg)?;
+        if self.to_meter != 1.0
+            && !matches!(
+                self.params.kind,
+                ProjectionKind::Geographic | ProjectionKind::Geocentric | ProjectionKind::Vertical
+            )
+        {
+            Ok((x_m / self.to_meter, y_m / self.to_meter))
+        } else {
+            Ok((x_m, y_m))
+        }
+    }
+
+    /// Inverse projection accepting coordinates in the CRS's declared linear units (`to_meter`).
+    pub fn inverse_from_units(&self, x: f64, y: f64) -> Result<(f64, f64)> {
+        if self.to_meter != 1.0
+            && !matches!(
+                self.params.kind,
+                ProjectionKind::Geographic | ProjectionKind::Geocentric | ProjectionKind::Vertical
+            )
+        {
+            self.inner.inverse(x * self.to_meter, y * self.to_meter)
+        } else {
+            self.inner.inverse(x, y)
+        }
     }
 
     /// Return a reference to the projection parameters.

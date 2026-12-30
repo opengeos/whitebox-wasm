@@ -137,7 +137,8 @@ impl OrdinaryCoKriging {
 
         // Build cokriging system matrix
         // Structure: [Gamma_PP, Gamma_PA; Gamma_AP, Gamma_AA] with Lagrange row/col
-        let matrix_size = n_use * (1 + n_aux) + 1;
+        let n_weights = n_use * (1 + n_aux);
+        let matrix_size = n_weights + 1 + n_aux;
         let mut system = DMatrix::zeros(matrix_size, matrix_size);
         let mut rhs = DVector::zeros(matrix_size);
 
@@ -211,16 +212,19 @@ impl OrdinaryCoKriging {
             }
         }
 
-        // Fill Lagrange constraint row/column (last row/col for unbiasedness)
+        // Fill Lagrange constraint rows/columns:
+        // Row/col n_weights: primary weights sum to 1.
+        // Row/col n_weights + 1 + aux_var: each auxiliary variable's weights sum to 0.
         for i in 0..n_use {
-            system[(matrix_size - 1, i)] = 1.0;
-            system[(i, matrix_size - 1)] = 1.0;
+            system[(n_weights, i)] = 1.0;
+            system[(i, n_weights)] = 1.0;
         }
         for aux_var in 0..n_aux {
-            // Auxiliary constraints: sum of weights = 0
+            let lag_row = n_weights + 1 + aux_var;
             for i in 0..n_use {
-                system[(matrix_size - 1, n_use + aux_var * n_use + i)] = 0.0;
-                system[(n_use + aux_var * n_use + i, matrix_size - 1)] = 0.0;
+                let col = n_use + aux_var * n_use + i;
+                system[(lag_row, col)] = 1.0;
+                system[(col, lag_row)] = 1.0;
             }
         }
 
@@ -228,24 +232,36 @@ impl OrdinaryCoKriging {
         for i in 0..n_use {
             let idx = neighbors[i];
             let dist = distance(self.training_data.coordinates[idx], target);
-            rhs[i] = self.primary_variogram.evaluate(dist);
+            rhs[i] = if dist == 0.0 {
+                0.0
+            } else {
+                self.primary_variogram.evaluate(dist)
+            };
         }
 
         for aux_var in 0..n_aux {
             for i in 0..n_use {
                 let idx = neighbors[i];
                 let dist = distance(self.training_data.coordinates[idx], target);
-                rhs[n_use + aux_var * n_use + i] = self.cross_variograms[aux_var].evaluate(dist);
+                rhs[n_use + aux_var * n_use + i] = if dist == 0.0 {
+                    0.0
+                } else {
+                    self.cross_variograms[aux_var].evaluate(dist)
+                };
             }
         }
 
-        rhs[matrix_size - 1] = 1.0; // Unbiasedness constraint
+        rhs[n_weights] = 1.0; // Primary unbiasedness constraint: sum(w_p) = 1
+        // Auxiliary constraints rhs[n_weights + 1 + aux_var] = 0.0 (already zeroed).
 
-        // Solve system
-        let decomp = system.lu();
-        let weights = decomp
-            .solve(&rhs)
-            .ok_or_else(|| "Failed to solve cokriging system".to_string())?;
+        // Solve system (LU with SVD fallback)
+        let weights = match system.clone().lu().solve(&rhs) {
+            Some(w) => w,
+            None => system
+                .svd(true, true)
+                .solve(&rhs, 1e-10)
+                .map_err(|_| "Failed to solve cokriging system".to_string())?,
+        };
 
         // Extract weights and compute prediction
         let mut weights_primary = Vec::new();
@@ -266,23 +282,19 @@ impl OrdinaryCoKriging {
             }
         }
 
-        // Compute kriging variance
-        let lagrange = weights[matrix_size - 1];
-        let mut variance = lagrange; // Starts with Lagrange multiplier
+        // Compute kriging variance in variogram form:
+        // σ²_CK = μ_p + Σ w_{p,i} γ_p(h_i) + Σ_k Σ w_{a_k,i} γ_{pa_k}(h_i)
+        let lagrange = weights[n_weights];
+        let mut variance = lagrange;
 
         for i in 0..n_use {
-            let w = weights[i];
-            let idx = neighbors[i];
-            let dist = distance(self.training_data.coordinates[idx], target);
-            variance -= w * self.primary_variogram.evaluate(dist);
+            variance += weights[i] * rhs[i];
         }
 
         for aux_var in 0..n_aux {
             for i in 0..n_use {
-                let w = weights[n_use + aux_var * n_use + i];
-                let idx = neighbors[i];
-                let dist = distance(self.training_data.coordinates[idx], target);
-                variance -= w * self.cross_variograms[aux_var].evaluate(dist);
+                let idx = n_use + aux_var * n_use + i;
+                variance += weights[idx] * rhs[idx];
             }
         }
 

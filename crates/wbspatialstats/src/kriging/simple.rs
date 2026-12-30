@@ -6,13 +6,13 @@
 ///
 /// # Theory
 ///
-/// Simple Kriging solves the system:
+/// Simple Kriging solves the covariance system (with no unbiasedness constraint):
+/// ```text
+/// [C(x_i, x_j)] [λ_i] = [C(x_i, x_0)]
 /// ```
-/// [γ(x_i, x_j)      1  ] [λ_i]   [γ(x_i, x_0)    ]
-/// [    1             0  ] [μ  ] = [1              ]
-/// ```
-/// where γ(x_i, x_j) is the variogram, λ_i are the kriging weights,
-/// and μ is the Lagrange multiplier for the mean constraint.
+/// where C(h) = C(0) - γ(h) for h > 0, C(0) = total_sill, and λ_i are the
+/// kriging weights. The prediction is μ + Σ λ_i (z_i - μ) and the kriging
+/// variance is C(0) - Σ λ_i C(x_i, x_0).
 ///
 /// # Example
 ///
@@ -109,39 +109,40 @@ impl SimpleKriging {
     /// ```
     pub fn predict(&self, target_x: f64, target_y: f64) -> GeostatResult<KrigingResult> {
         let target = (target_x, target_y);
-
-        // Build the variogram matrix (n x n)
         let n = self.training_coords.len();
-        let mut gamma = na::DMatrix::zeros(n + 1, n + 1);
-
-        for i in 0..n {
-            for j in 0..n {
-                let dist = Self::distance(self.training_coords[i], self.training_coords[j]);
-                gamma[(i, j)] = self.variogram.evaluate(dist);
+        let sill = self.variogram.total_sill();
+        let covariance = |dist: f64| -> f64 {
+            if dist == 0.0 {
+                sill
+            } else {
+                sill - self.variogram.evaluate(dist)
             }
-            // Last column/row: constraint row/column for unknown mean
-            gamma[(i, n)] = 1.0;
-            gamma[(n, i)] = 1.0;
+        };
+
+        // Build the n x n covariance matrix C(x_i, x_j) with NO Lagrange constraint.
+        let mut cov = na::DMatrix::zeros(n, n);
+        for i in 0..n {
+            cov[(i, i)] = sill;
+            for j in (i + 1)..n {
+                let dist = Self::distance(self.training_coords[i], self.training_coords[j]);
+                let c_ij = covariance(dist);
+                cov[(i, j)] = c_ij;
+                cov[(j, i)] = c_ij;
+            }
         }
 
-        // The (n, n) element is 0 for the constraint
-        gamma[(n, n)] = 0.0;
-
-        // Build the RHS vector (n x 1)
-        let mut rhs = na::DVector::zeros(n + 1);
+        // Build the RHS covariance vector c_0(x_i, x_0).
+        let mut rhs = na::DVector::zeros(n);
         for i in 0..n {
             let dist = Self::distance(self.training_coords[i], target);
-            rhs[i] = self.variogram.evaluate(dist);
+            rhs[i] = covariance(dist);
         }
-        // Last element: constraint (sum of weights = 1)
-        rhs[n] = 1.0;
 
-        // Solve the system
-        let weights = match gamma.clone().lu().solve(&rhs) {
+        // Solve C λ = c_0
+        let weights = match cov.clone().lu().solve(&rhs) {
             Some(w) => w,
             None => {
-                // Try SVD fallback if LU fails
-                let svd = gamma.svd(true, true);
+                let svd = cov.svd(true, true);
                 svd.solve(&rhs, 1e-10).map_err(|_| {
                     GeostatError::KrigingSolveFailed(
                         "Failed to solve kriging system".to_string(),
@@ -150,33 +151,23 @@ impl SimpleKriging {
             }
         };
 
-        // Extract kriging weights (first n elements)
-        let kriging_weights: Vec<f64> = weights.iter().take(n).copied().collect();
+        let kriging_weights: Vec<f64> = weights.iter().copied().collect();
 
-        // Compute kriging variance
-        // SK variance: σ²_SK = σ²_0 - Σ λ_i * γ(x_i, x_0)
-        // where σ²_0 is the sill (total variance)
-        let sill = self.variogram.total_sill();
+        // SK variance: σ²_SK = C(0) - Σ λ_i * C(x_i, x_0)
         let mut kriging_variance = sill;
         for i in 0..n {
-            let dist = Self::distance(self.training_coords[i], target);
-            kriging_variance -= kriging_weights[i] * self.variogram.evaluate(dist);
+            kriging_variance -= kriging_weights[i] * rhs[i];
         }
-
-        // Ensure variance is non-negative (numerical stability)
         kriging_variance = kriging_variance.max(0.0);
 
-        // Compute prediction: μ + Σ λ_i * (z_i - μ)
+        // Prediction: μ + Σ λ_i * (z_i - μ)
         let mut prediction = self.known_mean;
         for i in 0..n {
             prediction += kriging_weights[i] * (self.training_values[i] - self.known_mean);
         }
 
-        // Standard error
         let std_error = kriging_variance.sqrt();
-
-        // 95% confidence interval
-        let z_critical = 1.96; // 95% CI
+        let z_critical = 1.96;
         let ci_lower = prediction - z_critical * std_error;
         let ci_upper = prediction + z_critical * std_error;
 
@@ -379,12 +370,23 @@ mod tests {
         let result1 = sk1.predict(0.5, 0.5).unwrap();
         let result2 = sk2.predict(0.5, 0.5).unwrap();
 
-        // Both predictions should be finite
         assert!(result1.prediction.is_finite());
         assert!(result2.prediction.is_finite());
-        // Different means should generally affect predictions,  even if the effect is small
-        // depending on the variogram parameters
+        assert!(
+            (result1.prediction - result2.prediction).abs() > 1.0e-3,
+            "different known means must produce different predictions: {} vs {}",
+            result1.prediction,
+            result2.prediction
+        );
         assert!(result1.variance.is_finite());
         assert!(result2.variance.is_finite());
+
+        // Beyond the variogram range, Simple Kriging reverts to the known mean
+        // and variance equals total_sill.
+        let far1 = sk1.predict(1000.0, 1000.0).unwrap();
+        let far2 = sk2.predict(1000.0, 1000.0).unwrap();
+        assert!((far1.prediction - 110.0).abs() < 1e-10);
+        assert!((far2.prediction - 100.0).abs() < 1e-10);
+        assert!((far1.variance - 1.5).abs() < 1e-10);
     }
 }

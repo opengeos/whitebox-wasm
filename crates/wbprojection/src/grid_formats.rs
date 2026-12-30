@@ -344,13 +344,16 @@ pub(crate) fn resolve_ntv2_hierarchy_grid(dataset_name: &str, lon_deg: f64, lat_
         })
         .unwrap();
 
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(current_idx);
     loop {
         let parent_name = entries[current_idx].subgrid_name_norm.clone();
         let child = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.parent_name_norm.as_deref() == Some(parent_name.as_str())
+            .filter(|(i, e)| {
+                !visited.contains(i)
+                    && e.parent_name_norm.as_deref() == Some(parent_name.as_str())
                     && e.contains(lon_deg, lat_deg)
             })
             .min_by(|(_, a), (_, b)| {
@@ -361,7 +364,10 @@ pub(crate) fn resolve_ntv2_hierarchy_grid(dataset_name: &str, lon_deg: f64, lat_
             .map(|(i, _)| i);
 
         match child {
-            Some(i) => current_idx = i,
+            Some(i) => {
+                visited.insert(i);
+                current_idx = i;
+            }
             None => break,
         }
     }
@@ -480,13 +486,16 @@ pub fn resolve_dynamic_hierarchy_grid_name(
         })
         .unwrap();
 
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(current_idx);
     loop {
         let parent_name = entries[current_idx].grid_name_norm.clone();
         let child = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.parent_name_norm.as_deref() == Some(parent_name.as_str())
+            .filter(|(i, e)| {
+                !visited.contains(i)
+                    && e.parent_name_norm.as_deref() == Some(parent_name.as_str())
                     && e.contains(lon_deg, lat_deg)
             })
             .min_by(|(_, a), (_, b)| {
@@ -497,7 +506,10 @@ pub fn resolve_dynamic_hierarchy_grid_name(
             .map(|(i, _)| i);
 
         match child {
-            Some(i) => current_idx = i,
+            Some(i) => {
+                visited.insert(i);
+                current_idx = i;
+            }
             None => break,
         }
     }

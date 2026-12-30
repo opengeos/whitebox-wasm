@@ -65,6 +65,10 @@ pub struct OrdinaryKriging {
     pub training_values: Vec<f64>,
     /// Fitted variogram model
     pub variogram: VariogramModel,
+    /// Pre-factored LU decomposition of the (n+1)x(n+1) kriging matrix, if nonsingular.
+    system_lu: Option<nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>>,
+    /// Pre-built (n+1)x(n+1) kriging matrix for SVD fallback if LU fails.
+    system_matrix: DMatrix<f64>,
 }
 
 impl OrdinaryKriging {
@@ -86,10 +90,35 @@ impl OrdinaryKriging {
             ));
         }
 
+        let n = training_coords.len();
+        let mut system_matrix = DMatrix::<f64>::zeros(n + 1, n + 1);
+        for i in 0..n {
+            // Semivariance at zero distance is strictly 0.0 (not nugget).
+            system_matrix[(i, i)] = 0.0;
+            for j in (i + 1)..n {
+                let dist = Self::distance(training_coords[i], training_coords[j]);
+                let gamma = if dist == 0.0 { 0.0 } else { variogram.evaluate(dist) };
+                system_matrix[(i, j)] = gamma;
+                system_matrix[(j, i)] = gamma;
+            }
+            system_matrix[(i, n)] = 1.0;
+            system_matrix[(n, i)] = 1.0;
+        }
+        system_matrix[(n, n)] = 0.0;
+
+        let lu = system_matrix.clone().lu();
+        let system_lu = if lu.u().diagonal().iter().all(|v| v.abs() > 1e-12) {
+            Some(lu)
+        } else {
+            None
+        };
+
         Ok(OrdinaryKriging {
             training_coords,
             training_values,
             variogram,
+            system_lu,
+            system_matrix,
         })
     }
 
@@ -97,46 +126,18 @@ impl OrdinaryKriging {
     pub fn predict(&self, target: (f64, f64)) -> GeostatResult<KrigingResult> {
         let n = self.training_coords.len();
 
-        // Build kriging system matrix A (n+1) x (n+1)
-        // Upper-left: semivariances between training points
-        // Last row/col: constraint for Ordinary Kriging (sum of weights = 1)
-        let mut A = DMatrix::<f64>::zeros(n + 1, n + 1);
-
-        // Fill semivariance matrix
-        for i in 0..n {
-            for j in 0..n {
-                let dist = Self::distance(self.training_coords[i], self.training_coords[j]);
-                let gamma = self.variogram.evaluate(dist);
-                A[(i, j)] = gamma;
-            }
-        }
-
-        // Add Lagrange constraint: last row and column are 1 (except bottom-right corner = 0)
-        for i in 0..n {
-            A[(i, n)] = 1.0;
-            A[(n, i)] = 1.0;
-        }
-        A[(n, n)] = 0.0;
-
         // Build right-hand side vector b (n+1)
         let mut b = DVector::<f64>::zeros(n + 1);
-
-        // Compute semivariances from training points to target
         for i in 0..n {
             let dist = Self::distance(self.training_coords[i], target);
-            let gamma = self.variogram.evaluate(dist);
-            b[i] = gamma;
+            b[i] = if dist == 0.0 { 0.0 } else { self.variogram.evaluate(dist) };
         }
         b[n] = 1.0; // Lagrange constraint: sum of weights = 1
 
-        // Try to solve the system
-        // Attempt 1: Regularized Cholesky
-        let solution = match self.solve_regularized_cholesky(&A, &b) {
-            Ok(x) => x,
-            Err(_) => {
-                // Fallback to SVD if Cholesky fails
-                self.solve_svd(&A, &b)?
-            }
+        // Solve using pre-factored LU, falling back to SVD if singular.
+        let solution = match self.system_lu.as_ref().and_then(|lu| lu.solve(&b)) {
+            Some(x) => x,
+            None => self.solve_svd(&self.system_matrix, &b)?,
         };
 
         // Extract kriging weights (first n elements)
@@ -150,13 +151,10 @@ impl OrdinaryKriging {
             .map(|(w, v)| w * v)
             .sum();
 
-        // Compute kriging variance
-        // σ²_OK = sum(weights_i * gamma_i) + lambda
+        // Compute kriging variance: σ²_OK = sum(weights_i * gamma_i) + lambda
         let mut variance = lambda;
         for i in 0..n {
-            let dist = Self::distance(self.training_coords[i], target);
-            let gamma = self.variogram.evaluate(dist);
-            variance += weights[i] * gamma;
+            variance += weights[i] * b[i];
         }
 
         // Ensure non-negative variance (numerical errors can cause tiny negatives)
@@ -185,6 +183,7 @@ impl OrdinaryKriging {
     /// Solve kriging system using regularized Cholesky decomposition
     /// 
     /// Adds regularization to diagonal for numerical stability
+    #[allow(dead_code)]
     fn solve_regularized_cholesky(&self, A: &DMatrix<f64>, b: &DVector<f64>) -> GeostatResult<DVector<f64>> {
         let n = A.nrows();
 

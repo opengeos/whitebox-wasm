@@ -164,60 +164,76 @@ impl FastTriangulation {
         t
     }
 
-    fn legalize(&mut self, a: usize, points: &[Point2], hull: &mut Hull) -> usize {
-        let b = self.halfedges[a];
-        let ar = prev_halfedge(a);
+    fn legalize(&mut self, mut a: usize, points: &[Point2], hull: &mut Hull) -> usize {
+        let mut stack = Vec::<usize>::with_capacity(64);
+        let mut ar;
 
-        if b == EMPTY {
-            return ar;
-        }
+        loop {
+            let b = self.halfedges[a];
+            ar = prev_halfedge(a);
 
-        let al = next_halfedge(a);
-        let bl = prev_halfedge(b);
+            if b == EMPTY {
+                if let Some(next_a) = stack.pop() {
+                    a = next_a;
+                    continue;
+                }
+                break;
+            }
 
-        let p0 = self.triangles[ar];
-        let pr = self.triangles[a];
-        let pl = self.triangles[al];
-        let p1 = self.triangles[bl];
+            let al = next_halfedge(a);
+            let bl = prev_halfedge(b);
 
-        if points[p0].in_circle(&points[pr], &points[pl], &points[p1]) {
-            self.triangles[a] = p1;
-            self.triangles[b] = p0;
+            let p0 = self.triangles[ar];
+            let pr = self.triangles[a];
+            let pl = self.triangles[al];
+            let p1 = self.triangles[bl];
 
-            let hbl = self.halfedges[bl];
-            let har = self.halfedges[ar];
+            if points[p0].in_circle(&points[pr], &points[pl], &points[p1]) {
+                self.triangles[a] = p1;
+                self.triangles[b] = p0;
 
-            if hbl == EMPTY {
-                let mut e = hull.start;
-                loop {
-                    if hull.tri[e] == bl {
-                        hull.tri[e] = a;
-                        break;
-                    }
-                    e = hull.prev[e];
-                    if e == hull.start {
-                        break;
+                let hbl = self.halfedges[bl];
+                let har = self.halfedges[ar];
+
+                if hbl == EMPTY {
+                    let mut e = hull.start;
+                    loop {
+                        if hull.tri[e] == bl {
+                            hull.tri[e] = a;
+                            break;
+                        }
+                        e = hull.prev[e];
+                        if e == hull.start {
+                            break;
+                        }
                     }
                 }
+
+                self.halfedges[a] = hbl;
+                self.halfedges[b] = har;
+                self.halfedges[ar] = bl;
+
+                if hbl != EMPTY {
+                    self.halfedges[hbl] = a;
+                }
+                if har != EMPTY {
+                    self.halfedges[har] = b;
+                }
+                if bl != EMPTY {
+                    self.halfedges[bl] = ar;
+                }
+
+                let br = next_halfedge(b);
+                stack.push(br);
+                // Continue legalizing `a` first, then `br` from stack (matches recursive order).
+                continue;
             }
 
-            self.halfedges[a] = hbl;
-            self.halfedges[b] = har;
-            self.halfedges[ar] = bl;
-
-            if hbl != EMPTY {
-                self.halfedges[hbl] = a;
+            if let Some(next_a) = stack.pop() {
+                a = next_a;
+            } else {
+                break;
             }
-            if har != EMPTY {
-                self.halfedges[har] = b;
-            }
-            if bl != EMPTY {
-                self.halfedges[bl] = ar;
-            }
-
-            let br = next_halfedge(b);
-            self.legalize(a, points, hull);
-            return self.legalize(br, points, hull);
         }
 
         ar

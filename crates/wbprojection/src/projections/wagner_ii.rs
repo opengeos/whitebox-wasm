@@ -3,7 +3,6 @@
 use super::{ProjectionImpl, ProjectionParams};
 use crate::error::Result;
 use crate::{to_degrees, to_radians};
-use std::f64::consts::PI;
 
 const C_X: f64 = 0.924_83;
 const C_Y: f64 = 1.387_25;
@@ -28,12 +27,7 @@ impl WagnerIiProj {
     }
 
     fn wrap_lon(mut lon: f64) -> f64 {
-        while lon > PI {
-            lon -= 2.0 * PI;
-        }
-        while lon < -PI {
-            lon += 2.0 * PI;
-        }
+        lon = super::wrap_longitude_pi(lon);
         lon
     }
 }

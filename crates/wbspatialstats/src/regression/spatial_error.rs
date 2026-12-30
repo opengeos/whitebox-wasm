@@ -153,9 +153,9 @@ fn estimate_lambda_init(residuals: &[f64], weights: &SpatialWeightsGraph) -> Reg
     let n = residuals.len() as f64;
     let mean = residuals.iter().sum::<f64>() / n;
     let centered: Vec<f64> = residuals.iter().map(|r| r - mean).collect();
-    let s2: f64 = centered.iter().map(|z| z * z).sum::<f64>() / n;
+    let sum_sq: f64 = centered.iter().map(|z| z * z).sum();
 
-    if s2 <= 0.0 {
+    if sum_sq <= 0.0 {
         return Ok(0.0);
     }
 
@@ -173,7 +173,7 @@ fn estimate_lambda_init(residuals: &[f64], weights: &SpatialWeightsGraph) -> Reg
         return Ok(0.0);
     }
 
-    let morans_i = (n / sum_weights) * (numerator / s2);
+    let morans_i = (n / sum_weights) * (numerator / sum_sq);
     // Map Moran's I to initial λ estimate
     Ok(morans_i.max(-0.9999).min(0.9999))
 }
@@ -268,21 +268,17 @@ fn fgls_iterate(
     Ok((best_beta, lambda, converged, max_iter))
 }
 
-/// Update λ from residuals (parallelized)
+/// Update λ from residuals: regress e on W*e => (e^T W e) / ((W e)^T (W e))
 fn estimate_lambda_update(residuals: &[f64], weights: &SpatialWeightsGraph) -> RegressionResult<f64> {
-    let _n = residuals.len() as f64;
-    
     let (numerator, denominator) = (0..residuals.len())
         .into_par_iter()
         .map(|i| {
             let ei = residuals[i];
-            let mut num = 0.0;
-            let mut denom = 0.0;
-            for (j, w) in &weights.neighbors[i] {
-                num += w * ei * residuals[*j];
-                denom += w * w * ei * residuals[*j];
-            }
-            (num, denom)
+            let we_i: f64 = weights.neighbors[i]
+                .iter()
+                .map(|&(j, w)| w * residuals[j])
+                .sum();
+            (ei * we_i, we_i * we_i)
         })
         .reduce(
             || (0.0, 0.0),
@@ -290,7 +286,7 @@ fn estimate_lambda_update(residuals: &[f64], weights: &SpatialWeightsGraph) -> R
         );
 
     if denominator.abs() > 1e-14 {
-        Ok(numerator / denominator)
+        Ok((numerator / denominator).clamp(-0.98, 0.98))
     } else {
         Ok(0.0)
     }

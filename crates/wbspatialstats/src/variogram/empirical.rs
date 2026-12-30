@@ -178,8 +178,14 @@ impl EmpiricalVariogramBuilder {
                 let dist = ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
                 let diff = (z2 - z1).powi(2) / 2.0; // 0.5 * (z2-z1)^2
 
-                let lag_idx = ((dist - lag_tol).max(0.0) / lag_dist).round() as u32;
-                lag_map.entry(lag_idx).or_insert_with(Vec::new).push(diff);
+                if lag_dist <= 0.0 {
+                    continue;
+                }
+                let lag_idx = (dist / lag_dist).floor() as u32;
+                let center = (lag_idx as f64 + 0.5) * lag_dist;
+                if (dist - center).abs() <= lag_tol.max(0.5 * lag_dist) {
+                    lag_map.entry(lag_idx).or_insert_with(Vec::new).push(diff);
+                }
             }
         }
 
@@ -194,17 +200,39 @@ impl EmpiricalVariogramBuilder {
             .collect()
     }
 
-    /// Filter outliers by rejecting pairs > sigma * median_absolute_deviation
+    /// Filter outlier lag bins using median + sigma * (1.4826 * MAD).
     fn filter_outliers(
         lag_map: HashMap<u32, (f64, usize)>,
-        _sigma: f64,
+        sigma: f64,
     ) -> (HashMap<u32, (f64, usize)>, usize) {
+        if lag_map.len() < 3 || !sigma.is_finite() || sigma <= 0.0 {
+            return (lag_map, 0);
+        }
+        let mut gammas: Vec<f64> = lag_map.values().map(|(g, _)| *g).collect();
+        gammas.sort_by(|a, b| a.total_cmp(b));
+        let mid = gammas.len() / 2;
+        let median = if gammas.len() % 2 == 0 {
+            0.5 * (gammas[mid - 1] + gammas[mid])
+        } else {
+            gammas[mid]
+        };
+        let mut abs_devs: Vec<f64> = gammas.iter().map(|g| (g - median).abs()).collect();
+        abs_devs.sort_by(|a, b| a.total_cmp(b));
+        let mad = if abs_devs.len() % 2 == 0 {
+            0.5 * (abs_devs[mid - 1] + abs_devs[mid])
+        } else {
+            abs_devs[mid]
+        };
+        let scale = 1.4826 * mad;
+        if scale <= 0.0 {
+            return (lag_map, 0);
+        }
+
         let mut outlier_count = 0;
         let filtered = lag_map
             .into_iter()
             .filter(|(_, (gamma, _count))| {
-                // Simplified: reject if gamma > 10 * mean (heuristic)
-                if *gamma > 10.0 {
+                if (*gamma - median).abs() > sigma * scale {
                     outlier_count += 1;
                     false
                 } else {

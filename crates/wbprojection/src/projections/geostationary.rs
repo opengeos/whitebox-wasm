@@ -12,6 +12,7 @@ use crate::{to_degrees, to_radians};
 
 pub(super) struct GeostationaryProj {
     a: f64,
+    h: f64,
     lon0: f64,
     fe: f64,
     fn_: f64,
@@ -31,6 +32,7 @@ impl GeostationaryProj {
         let a = p.ellipsoid.a;
         Ok(Self {
             a,
+            h: satellite_height,
             lon0: to_radians(p.lon0),
             fe: p.false_easting,
             fn_: p.false_northing,
@@ -55,8 +57,8 @@ impl ProjectionImpl for GeostationaryProj {
         let r2 = self.a * cos_lat * sin_lam;
         let r3 = self.a * sin_lat;
 
-        // Visible hemisphere test from satellite viewpoint.
-        if self.h_total * (self.h_total - self.a * cos_lat * cos_lam) < r2 * r2 + r3 * r3 {
+        // Visible hemisphere test from satellite viewpoint: cos(c) >= a / (a + h).
+        if cos_lat * cos_lam < self.a / self.h_total {
             return Err(ProjectionError::out_of_bounds(
                 "point is outside geostationary visible hemisphere",
             ));
@@ -68,12 +70,12 @@ impl ProjectionImpl for GeostationaryProj {
             (r2.atan2((r1 * r1 + r3 * r3).sqrt()), r3.atan2(r1))
         };
 
-        Ok((self.a * x_ang + self.fe, self.a * y_ang + self.fn_))
+        Ok((self.h * x_ang + self.fe, self.h * y_ang + self.fn_))
     }
 
     fn inverse(&self, x: f64, y: f64) -> Result<(f64, f64)> {
-        let x_ang = (x - self.fe) / self.a;
-        let y_ang = (y - self.fn_) / self.a;
+        let x_ang = (x - self.fe) / self.h;
+        let y_ang = (y - self.fn_) / self.h;
 
         let tx = x_ang.tan();
         let ty = y_ang.tan();

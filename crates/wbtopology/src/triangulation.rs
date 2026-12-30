@@ -539,18 +539,26 @@ fn dedup_points(points: &[Coord], eps: f64) -> Vec<Coord> {
         return vec![];
     }
 
-    let inv = 1.0 / eps;
+    // Shift to a local origin before quantizing so large projected coordinates
+    // (UTM, Web Mercator) do not overflow i64 or lose bucket precision.
+    let origin = points[0];
+    let max_span = points.iter().fold(0.0_f64, |acc, p| {
+        acc.max((p.x - origin.x).abs()).max((p.y - origin.y).abs())
+    });
+    let bucket_step = eps.max(max_span / (i64::MAX as f64 * 0.25)).max(1.0e-15);
+    let inv = 1.0 / bucket_step;
+
     let mut buckets = HashMap::<u128, Vec<Coord>>::with_capacity(points.len());
     let mut out = Vec::<Coord>::with_capacity(points.len());
 
     for &p in points {
-        let qx = (p.x * inv).round() as i64;
-        let qy = (p.y * inv).round() as i64;
+        let qx = ((p.x - origin.x) * inv).round() as i64;
+        let qy = ((p.y - origin.y) * inv).round() as i64;
 
         let mut duplicate = false;
         for dx in -1..=1 {
             for dy in -1..=1 {
-                let key = pack_cell_key(qx + dx, qy + dy);
+                let key = pack_cell_key(qx.wrapping_add(dx), qy.wrapping_add(dy));
                 if let Some(candidates) = buckets.get(&key) {
                     for &c in candidates {
                         if (p.x - c.x).abs() <= eps && (p.y - c.y).abs() <= eps {
@@ -695,28 +703,25 @@ fn make_triangle(a: usize, b: usize, c: usize, points: &[Coord], eps: f64) -> Op
 }
 
 fn circumcircle(a: Coord, b: Coord, c: Coord, eps: f64) -> Option<(Coord, f64)> {
-    let ax = a.x;
-    let ay = a.y;
-    let bx = b.x;
-    let by = b.y;
-    let cx = c.x;
-    let cy = c.y;
+    // Shift to vertex `a` as local origin to avoid catastrophic cancellation
+    // on large projected coordinates (UTM / Web Mercator).
+    let bx = b.x - a.x;
+    let by = b.y - a.y;
+    let cx = c.x - a.x;
+    let cy = c.y - a.y;
 
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    let d = 2.0 * (bx * cy - by * cx);
     if d.abs() <= eps {
         return None;
     }
 
-    let a2 = ax * ax + ay * ay;
     let b2 = bx * bx + by * by;
     let c2 = cx * cx + cy * cy;
 
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
-    let center = Coord::xy(ux, uy);
-    let dx = ux - ax;
-    let dy = uy - ay;
-    let radius2 = dx * dx + dy * dy;
+    let ux = (cy * b2 - by * c2) / d;
+    let uy = (bx * c2 - cx * b2) / d;
+    let center = Coord::xy(a.x + ux, a.y + uy);
+    let radius2 = ux * ux + uy * uy;
 
     Some((center, radius2))
 }

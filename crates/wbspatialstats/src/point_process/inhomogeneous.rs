@@ -29,8 +29,10 @@ pub struct InhomogeneousResult {
 pub struct InhomogeneousKProcess {
     /// Point coordinates
     points: Vec<(f64, f64)>,
-    /// Estimated intensity values at each point
+    /// Estimated intensity values at each point (n * f_hat(x_i))
     intensities: Vec<f64>,
+    /// KDE bandwidth used for intensity estimation
+    bandwidth: f64,
     /// Study bounds
     bounds: (f64, f64, f64, f64),
 }
@@ -56,8 +58,12 @@ impl InhomogeneousKProcess {
 
         let kde = KernelDensityEstimator::new(points.clone(), bw)?;
 
-        // Estimate intensity at each point
-        let intensities: Vec<f64> = points.iter().map(|(x, y)| kde.estimate_at(*x, *y)).collect();
+        // Estimate intensity λ(x_i) = n * f_hat(x_i) at each point
+        let n_pts = points.len() as f64;
+        let intensities: Vec<f64> = points
+            .iter()
+            .map(|(x, y)| n_pts * kde.estimate_at(*x, *y))
+            .collect();
 
         let min_x = points.iter().map(|(x, _)| x).copied().fold(f64::INFINITY, f64::min);
         let max_x = points.iter().map(|(x, _)| x).copied().fold(f64::NEG_INFINITY, f64::max);
@@ -67,20 +73,19 @@ impl InhomogeneousKProcess {
         Ok(InhomogeneousKProcess {
             points,
             intensities,
+            bandwidth: bw,
             bounds: (min_x, min_y, max_x, max_y),
         })
     }
 
-    /// Compute inhomogeneous K function
-    /// 
-    /// Uses weighted pairwise distances where weights are inversely proportional to intensity
+    /// Compute inhomogeneous K function (Baddeley et al. 2000):
+    /// K_inhom(t) = (1 / |W|) * sum_{i != j} 1(d_ij <= t) / (λ(x_i) * λ(x_j))
     pub fn compute_k_inhom(&self, distances: &[f64]) -> Result<InhomogeneousResult, GeostatError> {
         if distances.is_empty() {
             return Err(GeostatError::InvalidParameters("no distances specified".to_string()));
         }
 
-        let n = self.points.len() as f64;
-        let area = (self.bounds.2 - self.bounds.0) * (self.bounds.3 - self.bounds.1);
+        let area = ((self.bounds.2 - self.bounds.0) * (self.bounds.3 - self.bounds.1)).max(1e-12);
 
         let k_values: Vec<f64> = distances
             .iter()
@@ -94,15 +99,13 @@ impl InhomogeneousKProcess {
                             let dist = (dx * dx + dy * dy).sqrt();
                             
                             if dist <= t {
-                                // Weight inversely proportional to intensity
-                                let weight = 1.0 / (self.intensities[i] * self.intensities[j]).max(1e-10);
+                                let weight = 1.0 / (self.intensities[i] * self.intensities[j]).max(1e-12);
                                 sum += weight;
                             }
                         }
                     }
                 }
-                // Normalize
-                (area / (n * n)) * sum
+                sum / area
             })
             .collect();
 
@@ -120,7 +123,7 @@ impl InhomogeneousKProcess {
             k_values,
             l_values,
             distances: distances.to_vec(),
-            bandwidth: KernelDensityEstimator::scott_bandwidth(&self.points),
+            bandwidth: self.bandwidth,
             n_points: self.points.len(),
         })
     }

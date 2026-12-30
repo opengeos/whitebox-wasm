@@ -510,7 +510,7 @@ fn build_projected_crs(root: &WktNode) -> Result<Crs> {
     let method_key = normalized(method_name);
     let mut params = build_projection_params(&method_key, &parameter_map, geodetic.prime_meridian_deg)?;
     params = params.with_ellipsoid(geodetic.ellipsoid);
-    Crs::new(name, geodetic.datum, params)
+    Ok(Crs::new(name, geodetic.datum, params)?.with_to_meter(projected_unit_factor))
 }
 
 #[derive(Clone)]
@@ -549,7 +549,27 @@ fn parse_geodetic_context(root: &WktNode) -> Result<GeodeticContext> {
         .map(|value| value * angle_unit_factor_from_node(root).unwrap_or(std::f64::consts::PI / 180.0))
         .map(to_degrees)
         .unwrap_or(0.0);
-    let datum = datum_from_name(datum_name, &ellipsoid);
+    let mut datum = datum_from_name(datum_name, &ellipsoid);
+    if let Some(towgs84) = datum_node.child(&["TOWGS84"]) {
+        let nums: Vec<f64> = (0..7).filter_map(|i| nth_number(towgs84, i)).collect();
+        if nums.len() >= 7 {
+            // WKT TOWGS84 uses Position Vector rotations; HelmertParams uses Coordinate Frame.
+            let hp = crate::datum::HelmertParams {
+                tx: nums[0],
+                ty: nums[1],
+                tz: nums[2],
+                rx: -nums[3],
+                ry: -nums[4],
+                rz: -nums[5],
+                ds: nums[6],
+            };
+            datum.transform = crate::datum::DatumTransform::Helmert7(hp);
+        } else if nums.len() >= 3 {
+            datum.transform = crate::datum::DatumTransform::Helmert3(
+                crate::datum::HelmertParams::translation(nums[0], nums[1], nums[2]),
+            );
+        }
+    }
 
     Ok(GeodeticContext {
         datum,
@@ -985,7 +1005,12 @@ fn longitude_param(
     prime_meridian_deg: f64,
     default_value: f64,
 ) -> f64 {
-    param(params, keys, default_value) + prime_meridian_deg
+    for key in keys {
+        if let Some(value) = params.get(*key) {
+            return *value + prime_meridian_deg;
+        }
+    }
+    default_value
 }
 
 fn normalized(text: &str) -> String {
@@ -1043,18 +1068,27 @@ fn is_linear_parameter(name: &str) -> bool {
 }
 
 fn datum_from_name(name: &str, ellipsoid: &Ellipsoid) -> Datum {
-    match normalized(name).as_str() {
+    let norm = normalized(name);
+    let key = norm.strip_prefix('d').filter(|rest| {
+        // Only strip leading ESRI `D_` prefix when the original name starts with `D_` / `D-` / `D `
+        let bytes = name.trim_start().as_bytes();
+        bytes.len() >= 2
+            && (bytes[0] == b'D' || bytes[0] == b'd')
+            && matches!(bytes[1], b'_' | b'-' | b' ')
+            && !rest.is_empty()
+    }).unwrap_or(norm.as_str());
+    match key {
         "wgs84" | "wgs1984" | "dwgs1984" | "worldgeodeticsystem1984" => Datum::WGS84,
         "nad83" | "northamericandatum1983" | "dnorthamericandatum1983" => Datum::NAD83,
         "nad83csrs" | "northamericandatum1983csrs" => Datum::NAD83_CSRS,
         "nad83nsrs2007" => Datum::NAD83_NSRS2007,
         "nad83harn" => Datum::NAD83_HARN,
         "nad27" | "northamericandatum1927" | "dnorthamericandatum1927" => Datum::NAD27,
-        "etrs89" => Datum::ETRS89,
-        "ed50" | "europeandatum1950" => Datum::ED50,
-        "gda94" => Datum::GDA94,
-        "gda2020" => Datum::GDA2020,
-        "cgcs2000" => Datum::CGCS2000,
+        "etrs89" | "etrs1989" | "europeanterrestrialreferencesystem1989" => Datum::ETRS89,
+        "ed50" | "europeandatum1950" | "european1950" => Datum::ED50,
+        "gda94" | "gda1994" | "geocentricdatumofaustralia1994" => Datum::GDA94,
+        "gda2020" | "geocentricdatumofaustralia2020" => Datum::GDA2020,
+        "cgcs2000" | "china2000" => Datum::CGCS2000,
         "sirgas2000" => Datum::SIRGAS2000,
         "newbeijing" => Datum::NEW_BEIJING,
         "xian1980" => Datum::XIAN_1980,
@@ -1063,12 +1097,12 @@ fn datum_from_name(name: &str, ellipsoid: &Ellipsoid) -> Datum {
         "jgd2011" => Datum::JGD2011,
         "rdn2008" => Datum::RDN2008,
         "vn2000" => Datum::VN2000,
-        "osgb36" => Datum::OSGB36,
-        "dhdn" => Datum::DHDN,
+        "osgb36" | "osgb1936" => Datum::OSGB36,
+        "dhdn" | "deutscheshauptdreiecksnetz" => Datum::DHDN,
         "pulkovo194258" => Datum::PULKOVO1942_58,
         "pulkovo194283" => Datum::PULKOVO1942_83,
         "sjtsk" => Datum::S_JTSK,
-        "belge1972" => Datum::BELGE1972,
+        "belge1972" | "reseau nationalesbelge1972" | "belgian1972" => Datum::BELGE1972,
         "amersfoort" => Datum::AMERSFOORT,
         "tm65" => Datum::TM65,
         "katanga1955" => Datum::KATANGA1955,

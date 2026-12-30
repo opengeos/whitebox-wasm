@@ -74,26 +74,33 @@ impl CriticalBandEnvelope {
             })
             .collect();
 
-        // Extract envelopes as min/max across simulations
-        let mut k_lower = vec![f64::INFINITY; distances.len()];
-        let mut k_upper = vec![f64::NEG_INFINITY; distances.len()];
+        // Extract alpha/2 and 1 - alpha/2 quantile envelopes across simulations
+        let mut k_lower = Vec::with_capacity(distances.len());
+        let mut k_upper = Vec::with_capacity(distances.len());
+        let clamped_alpha = alpha.clamp(0.0, 1.0);
+        let lo_rank = ((clamped_alpha * 0.5) * (n_simulations - 1) as f64).floor() as usize;
+        let hi_rank = ((1.0 - clamped_alpha * 0.5) * (n_simulations - 1) as f64).ceil() as usize;
+        let lo_idx = lo_rank.min(n_simulations - 1);
+        let hi_idx = hi_rank.min(n_simulations - 1);
 
-        for sim in &sim_results {
-            for (i, &k) in sim.iter().enumerate() {
-                k_lower[i] = k_lower[i].min(k);
-                k_upper[i] = k_upper[i].max(k);
-            }
+        for i in 0..distances.len() {
+            let mut col: Vec<f64> = sim_results.iter().map(|sim| sim[i]).collect();
+            col.sort_by(|a, b| a.total_cmp(b));
+            k_lower.push(col[lo_idx]);
+            k_upper.push(col[hi_idx]);
         }
 
-        // Convert to L values
+        // Convert to L(t) - t values matching observed_l convention
         let l_lower: Vec<f64> = k_lower
             .iter()
-            .map(|k| (k / std::f64::consts::PI).sqrt())
+            .zip(distances.iter())
+            .map(|(k, t)| (k / std::f64::consts::PI).sqrt() - t)
             .collect();
 
         let l_upper: Vec<f64> = k_upper
             .iter()
-            .map(|k| (k / std::f64::consts::PI).sqrt())
+            .zip(distances.iter())
+            .map(|(k, t)| (k / std::f64::consts::PI).sqrt() - t)
             .collect();
 
         // Compute significance: observed is outside envelope

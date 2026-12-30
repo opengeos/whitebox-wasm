@@ -178,7 +178,7 @@ fn select_bandwidth_aicc(
     Ok((best_bw, best_aicc))
 }
 
-/// Compute CV AICc for a given bandwidth
+/// Compute LOO CV RSS and GWR AICc for a given bandwidth
 fn compute_cv_aicc(
     y: &[f64],
     x: &DMatrix<f64>,
@@ -188,37 +188,55 @@ fn compute_cv_aicc(
     k: usize,
 ) -> RegressionResult<(f64, f64)> {
     let mut rss = 0.0;
-    let mut _cv_sum = 0.0;
+    let mut trace_s = 0.0;
 
     for i in 0..n {
-        // Fit at location i excluding location i (LOO CV)
-        let weights: Vec<f64> = distances[i]
+        // Compute in-sample hat-matrix diagonal s_ii for AICc effective DoF
+        let weights_full: Vec<f64> = distances[i]
             .iter()
             .map(|d| gaussian_kernel(*d, bandwidth))
             .collect();
 
-        // Weighted LS: W^(1/2) X, W^(1/2) y
-        let mut x_w = x.clone();
-        let mut y_w = y.to_vec();
+        // LOO weights: exclude location i (w_ii = 0)
+        let mut x_w_loo = x.clone();
+        let mut y_w_loo = y.to_vec();
+        let mut xtwx = DMatrix::<f64>::zeros(k, k);
 
         for j in 0..n {
-            let w_sqrt = weights[j].sqrt();
-            y_w[j] *= w_sqrt;
+            let wj = weights_full[j];
             for p in 0..k {
-                x_w[(j, p)] *= w_sqrt;
+                for q in 0..k {
+                    xtwx[(p, q)] += wj * x[(j, p)] * x[(j, q)];
+                }
+            }
+            let w_loo_sqrt = if j == i { 0.0 } else { wj.sqrt() };
+            y_w_loo[j] *= w_loo_sqrt;
+            for p in 0..k {
+                x_w_loo[(j, p)] *= w_loo_sqrt;
             }
         }
 
-        let beta = matrix_solvers::ols_solve(&x_w, &y_w).unwrap_or(DVector::zeros(k));
+        let xi = DVector::from_fn(k, |p, _| x[(i, p)]);
+        if let Some(sol) = xtwx.clone().lu().solve(&xi) {
+            trace_s += (weights_full[i] * xi.dot(&sol)).clamp(0.0, 1.0);
+        }
+
+        let beta = matrix_solvers::ols_solve(&x_w_loo, &y_w_loo).unwrap_or(DVector::zeros(k));
         let fitted_i = (0..k).map(|p| beta[p] * x[(i, p)]).sum::<f64>();
         let residual = y[i] - fitted_i;
         rss += residual * residual;
-        _cv_sum += (residual / (1.0 - weights[i].max(0.01))).powi(2); // GCV (reserved for future diagnostic use)
     }
 
-    let sigma_sq = rss / n as f64;
-    let aicc = 2.0 * k as f64 - 2.0 * (-0.5 * rss / sigma_sq) 
-        + (2.0 * k as f64 * (k as f64 + 1.0)) / (n as f64 - k as f64 - 1.0);
+    let n_f = n as f64;
+    let sigma = (rss / n_f).max(1e-300).sqrt();
+    let tr = trace_s.max(k as f64).min(n_f - 2.001);
+    let aicc = if n_f - 2.0 - tr > 0.0 {
+        2.0 * n_f * sigma.ln()
+            + n_f * (2.0 * std::f64::consts::PI).ln()
+            + n_f * ((n_f + tr) / (n_f - 2.0 - tr))
+    } else {
+        f64::INFINITY
+    };
 
     Ok((rss, aicc))
 }
@@ -232,36 +250,78 @@ fn compute_local_regressions(
     n: usize,
     k: usize,
 ) -> RegressionResult<(DMatrix<f64>, DMatrix<f64>, DMatrix<f64>, DMatrix<f64>)> {
-    let results: Vec<_> = (0..n)
+    // First pass: estimate local coefficients, residuals, hat trace, and (X^T W_i X)^-1 X^T W_i^2 X (X^T W_i X)^-1 diagonals.
+    let first_pass: Vec<(Vec<f64>, f64, f64, Vec<f64>)> = (0..n)
         .into_par_iter()
         .map(|i| {
-            // Weights for location i
             let weights: Vec<f64> = distances[i]
                 .iter()
                 .map(|d| gaussian_kernel(*d, bandwidth))
                 .collect();
 
-            // Weighted LS
             let mut x_w = x.clone();
             let mut y_w = y.to_vec();
+            let mut xtwx = DMatrix::<f64>::zeros(k, k);
+            let mut xtw2x = DMatrix::<f64>::zeros(k, k);
 
             for j in 0..n {
-                let w_sqrt = weights[j].sqrt();
+                let wj = weights[j];
+                let w_sqrt = wj.sqrt();
                 y_w[j] *= w_sqrt;
                 for p in 0..k {
                     x_w[(j, p)] *= w_sqrt;
+                    for q in 0..k {
+                        xtwx[(p, q)] += wj * x[(j, p)] * x[(j, q)];
+                        xtw2x[(p, q)] += wj * wj * x[(j, p)] * x[(j, q)];
+                    }
                 }
             }
 
             let beta = matrix_solvers::ols_solve(&x_w, &y_w).unwrap_or(DVector::zeros(k));
             let fitted_i = (0..k).map(|p| beta[p] * x[(i, p)]).sum::<f64>();
-            let _residual = y[i] - fitted_i;
+            let residual = y[i] - fitted_i;
 
-            let ses = vec![0.0; k]; // Simplified: would need weighted SE calculation
-            let ts: Vec<f64> = beta.as_slice().iter().map(|b| b * 1.96).collect(); // Approximate
-            let ps: Vec<f64> = ts.iter().map(|t| crate::weights::two_tailed_normal_p(*t)).collect();
+            let mut s_ii = 0.0;
+            let mut var_diag = vec![0.0; k];
+            if let Some(inv) = xtwx.try_inverse() {
+                let xi = DVector::from_fn(k, |p, _| x[(i, p)]);
+                s_ii = (weights[i] * xi.dot(&(&inv * &xi))).clamp(0.0, 1.0);
+                let sandwich = &inv * &xtw2x * &inv;
+                for p in 0..k {
+                    var_diag[p] = sandwich[(p, p)].max(0.0);
+                }
+            }
 
-            (beta.as_slice().to_vec(), ses, ts, ps)
+            (beta.as_slice().to_vec(), residual, s_ii, var_diag)
+        })
+        .collect();
+
+    let rss: f64 = first_pass.iter().map(|(_, r, _, _)| r * r).sum();
+    let trace_s: f64 = first_pass.iter().map(|(_, _, s, _)| *s).sum();
+    let eff_df = (n as f64 - trace_s).max(1.0);
+    let sigma_sq = rss / eff_df;
+
+    let results: Vec<_> = first_pass
+        .into_iter()
+        .map(|(beta, _, _, var_diag)| {
+            let ses: Vec<f64> = var_diag.iter().map(|&d| (sigma_sq * d).sqrt()).collect();
+            let ts: Vec<f64> = beta
+                .iter()
+                .zip(ses.iter())
+                .map(|(&b, &se)| if se > 1e-12 { b / se } else { 0.0 })
+                .collect();
+            let ps: Vec<f64> = ts
+                .iter()
+                .zip(ses.iter())
+                .map(|(&t, &se)| {
+                    if se > 1e-12 {
+                        crate::weights::two_tailed_normal_p(t)
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+            (beta, ses, ts, ps)
         })
         .collect();
 

@@ -1774,6 +1774,130 @@ impl Ord for CostNode {
 	}
 }
 
+const BREACH_BLOCK_SIZE: usize = 8;
+
+/// Coarse per-block minimum elevation table used to skip fruitless heap
+/// searches in `breach_depressions_least_cost_core`.
+///
+/// Any block containing `nodata` or non-finite values stores `f64::NEG_INFINITY`
+/// so a single `mins[b] <= z_thresh` check conservatively treats it as a
+/// potential outlet.
+struct BlockMinIndex {
+	rows: usize,
+	cols: usize,
+	b_cols: usize,
+	mins: Vec<f64>,
+}
+
+impl BlockMinIndex {
+	fn build(data: &[f64], rows: usize, cols: usize, nodata: f64) -> Self {
+		let b_rows = rows.div_ceil(BREACH_BLOCK_SIZE);
+		let b_cols = cols.div_ceil(BREACH_BLOCK_SIZE);
+		let mut mins = vec![f64::INFINITY; b_rows * b_cols];
+		for r in 0..rows {
+			let br_off = (r / BREACH_BLOCK_SIZE) * b_cols;
+			let row_off = r * cols;
+			for c in 0..cols {
+				let z = data[row_off + c];
+				let val = if z == nodata || !z.is_finite() {
+					f64::NEG_INFINITY
+				} else {
+					z
+				};
+				let b_idx = br_off + (c / BREACH_BLOCK_SIZE);
+				if val < mins[b_idx] {
+					mins[b_idx] = val;
+				}
+			}
+		}
+		Self {
+			rows,
+			cols,
+			b_cols,
+			mins,
+		}
+	}
+
+	#[inline]
+	fn lower(&mut self, r: usize, c: usize, z: f64) {
+		let b_idx = (r / BREACH_BLOCK_SIZE) * self.b_cols + (c / BREACH_BLOCK_SIZE);
+		let val = if !z.is_finite() {
+			f64::NEG_INFINITY
+		} else {
+			z
+		};
+		if val < self.mins[b_idx] {
+			self.mins[b_idx] = val;
+		}
+	}
+
+	/// Returns `false` only when no cell within Chebyshev distance
+	/// `max_dist + 1` of `(r0, c0)` can possibly satisfy the outlet condition
+	/// `zn <= pit_z - steps * small` (or be `nodata` / non-finite).
+	fn may_have_outlet(
+		&self,
+		r0: usize,
+		c0: usize,
+		pit_z: f64,
+		nodata: f64,
+		max_dist: usize,
+		small: f64,
+	) -> bool {
+		if self.rows == 0
+			|| self.cols == 0
+			|| small < 0.0
+			|| !small.is_finite()
+			|| !pit_z.is_finite()
+			|| pit_z == nodata
+			|| max_dist >= i16::MAX as usize
+		{
+			return true;
+		}
+
+		let search_r = max_dist.saturating_add(1);
+		let r_start = r0.saturating_sub(search_r);
+		let r_end = r0.saturating_add(search_r).min(self.rows - 1);
+		let c_start = c0.saturating_sub(search_r);
+		let c_end = c0.saturating_add(search_r).min(self.cols - 1);
+
+		let br_start = r_start / BREACH_BLOCK_SIZE;
+		let br_end = r_end / BREACH_BLOCK_SIZE;
+		let bc_start = c_start / BREACH_BLOCK_SIZE;
+		let bc_end = c_end / BREACH_BLOCK_SIZE;
+
+		for br in br_start..=br_end {
+			let r_lo = br * BREACH_BLOCK_SIZE;
+			let r_hi = ((br + 1) * BREACH_BLOCK_SIZE - 1).min(self.rows - 1);
+			let dr = if r0 < r_lo {
+				r_lo - r0
+			} else if r0 > r_hi {
+				r0 - r_hi
+			} else {
+				0
+			};
+			let row_off = br * self.b_cols;
+			for bc in bc_start..=bc_end {
+				let c_lo = bc * BREACH_BLOCK_SIZE;
+				let c_hi = ((bc + 1) * BREACH_BLOCK_SIZE - 1).min(self.cols - 1);
+				let dc = if c0 < c_lo {
+					c_lo - c0
+				} else if c0 > c_hi {
+					c0 - c_hi
+				} else {
+					0
+				};
+				let min_steps = dr.max(dc).max(1);
+				let z_thresh = pit_z - (min_steps as f64 * small);
+				if self.mins[row_off + bc] <= z_thresh {
+					return true;
+				}
+			}
+		}
+
+		false
+	}
+}
+
 fn breach_depressions_least_cost_core(
 	data: &mut [f64],
 	rows: usize,
@@ -1784,9 +1908,34 @@ fn breach_depressions_least_cost_core(
 	small: f64,
 	minimize_dist: bool,
 ) {
+	let lazy_threshold = (rows.saturating_mul(cols) / 8).clamp(2_048, 32_768);
+	breach_depressions_least_cost_core_with_threshold(
+		data,
+		rows,
+		cols,
+		nodata,
+		max_cost,
+		max_dist,
+		small,
+		minimize_dist,
+		lazy_threshold,
+	);
+}
+
+fn breach_depressions_least_cost_core_with_threshold(
+	data: &mut [f64],
+	rows: usize,
+	cols: usize,
+	nodata: f64,
+	max_cost: f64,
+	max_dist: usize,
+	small: f64,
+	minimize_dist: bool,
+	lazy_threshold: usize,
+) -> usize {
 	let mut pits = detect_strict_pits_with_raise(data, rows, cols, nodata, small);
 	if pits.is_empty() {
-		return;
+		return 0;
 	}
 	pits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
 
@@ -1798,6 +1947,14 @@ fn breach_depressions_least_cost_core(
 	let mut backlink = vec![-1i8; n];
 	let mut path_length = vec![0i16; n];
 	let mut touched = Vec::<usize>::new();
+
+	let mut block_index: Option<BlockMinIndex> = if lazy_threshold == 0 {
+		Some(BlockMinIndex::build(data, rows, cols, nodata))
+	} else {
+		None
+	};
+	let mut failed_work: usize = 0;
+	let mut skipped_pits: usize = 0;
 
 	while let Some((pit, _orig)) = pits.pop() {
 		let pit_z = data[pit];
@@ -1818,6 +1975,13 @@ fn breach_depressions_least_cost_core(
 		}
 		if !still_pit {
 			continue;
+		}
+
+		if let Some(ref index) = block_index {
+			if !index.may_have_outlet(r0, c0, pit_z, nodata, max_dist, small) {
+				skipped_pits += 1;
+				continue;
+			}
 		}
 
 		encountered[pit] = 1;
@@ -1884,6 +2048,9 @@ fn breach_depressions_least_cost_core(
 						let desired = pit_z - l * small;
 						if data[ti] > desired {
 							data[ti] = desired;
+							if let Some(ref mut index) = block_index {
+								index.lower(pr, pc, desired);
+							}
 						}
 					}
 					solved = true;
@@ -1895,12 +2062,21 @@ fn breach_depressions_least_cost_core(
 			}
 		}
 
+		if !solved && block_index.is_none() {
+			failed_work = failed_work.saturating_add(touched.len());
+			if failed_work >= lazy_threshold {
+				block_index = Some(BlockMinIndex::build(data, rows, cols, nodata));
+			}
+		}
+
 		for i in touched.drain(..) {
 			encountered[i] = 0;
 			backlink[i] = -1;
 			path_length[i] = 0;
 		}
 	}
+
+	skipped_pits
 }
 
 fn parse_dem_and_output(args: &ToolArgs) -> Result<(Arc<Raster>, Option<std::path::PathBuf>), ToolError> {
@@ -10949,5 +11125,158 @@ impl Tool for IsobasinsTool {
 		let mut raster = vec_to_raster(&dem, &output, DataType::I32);
 		raster.nodata = out_nodata;
 		Ok(build_result(write_or_store_output(raster, output_path)?))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn breach_depressions_least_cost_block_bounds_match_unpruned_bit_exact() {
+		let rows = 64usize;
+		let cols = 64usize;
+		let nodata = -32768.0;
+
+		// Deterministic pseudo-random DEM combining unbreachable bowls,
+		// shallow breachable depressions, ridges, and a nodata patch.
+		let mut base = vec![0.0f64; rows * cols];
+		let mut state = 0x5EED_CAFE_1234_5678u64;
+		let mut next_u64 = || {
+			state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+			state
+		};
+		for r in 0..rows {
+			for c in 0..cols {
+				let dr = r as f64 - 32.0;
+				let dc = c as f64 - 32.0;
+				let bowl = 0.04 * (dr * dr + dc * dc);
+				let noise = ((next_u64() >> 40) as f64 / ((1u64 << 24) as f64)) * 2.5;
+				let mut z = 100.0 + bowl + noise;
+				// Add some deeper local pits near the bowl center (unbreachable at small max_dist)
+				// and near the outer rim (breachable via lower neighbor or nodata).
+				if r % 7 == 3 && c % 7 == 3 {
+					z -= 4.0;
+				}
+				if r >= 56 && c >= 56 {
+					z = nodata;
+				}
+				base[r * cols + c] = z;
+			}
+		}
+
+		for max_dist in [3usize, 10, 20, 40] {
+			for minimize_dist in [false, true] {
+				for max_cost in [f64::INFINITY, 25.0] {
+					for small in [0.0, 1.0e-4] {
+						let mut unpruned = base.clone();
+						let skipped_unpruned = breach_depressions_least_cost_core_with_threshold(
+							&mut unpruned,
+							rows,
+							cols,
+							nodata,
+							max_cost,
+							max_dist,
+							small,
+							minimize_dist,
+							usize::MAX,
+						);
+						assert_eq!(skipped_unpruned, 0);
+
+						let mut eager = base.clone();
+						let skipped_eager = breach_depressions_least_cost_core_with_threshold(
+							&mut eager,
+							rows,
+							cols,
+							nodata,
+							max_cost,
+							max_dist,
+							small,
+							minimize_dist,
+							0,
+						);
+
+						let mut lazy = base.clone();
+						let _skipped_lazy = breach_depressions_least_cost_core_with_threshold(
+							&mut lazy,
+							rows,
+							cols,
+							nodata,
+							max_cost,
+							max_dist,
+							small,
+							minimize_dist,
+							256,
+						);
+
+						let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+						assert_eq!(
+							bits(&eager),
+							bits(&unpruned),
+							"eager block-bounds output diverged (max_dist={max_dist}, minimize_dist={minimize_dist}, max_cost={max_cost}, small={small})"
+						);
+						assert_eq!(
+							bits(&lazy),
+							bits(&unpruned),
+							"lazy block-bounds output diverged (max_dist={max_dist}, minimize_dist={minimize_dist}, max_cost={max_cost}, small={small})"
+						);
+
+						if max_dist == 10 && small > 0.0 {
+							assert!(
+								skipped_eager > 0,
+								"expected fruitless bowl pits to be skipped by block bounds"
+							);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn breach_depressions_least_cost_lazy_index_skips_when_all_pits_solve() {
+		// Sloped DEM with a few shallow pits that all breach quickly:
+		// failed_work stays 0 so the lazy bounds table is never built and
+		// zero pits are skipped.
+		let rows = 32usize;
+		let cols = 32usize;
+		let nodata = -32768.0;
+		let mut data = vec![0.0f64; rows * cols];
+		for r in 0..rows {
+			for c in 0..cols {
+				data[r * cols + c] = 100.0 + r as f64 * 2.0 + c as f64 * 0.5;
+			}
+		}
+		for &(r, c) in &[(10, 10), (15, 20), (22, 12)] {
+			data[r * cols + c] -= 1.5;
+		}
+		let mut reference = data.clone();
+		breach_depressions_least_cost_core_with_threshold(
+			&mut reference,
+			rows,
+			cols,
+			nodata,
+			f64::INFINITY,
+			10,
+			1.0e-4,
+			false,
+			usize::MAX,
+		);
+		let skipped = breach_depressions_least_cost_core_with_threshold(
+			&mut data,
+			rows,
+			cols,
+			nodata,
+			f64::INFINITY,
+			10,
+			1.0e-4,
+			false,
+			256,
+		);
+		assert_eq!(skipped, 0);
+		assert_eq!(
+			data.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+			reference.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+		);
 	}
 }

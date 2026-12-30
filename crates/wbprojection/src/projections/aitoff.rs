@@ -23,12 +23,7 @@ impl AitoffProj {
     }
 
     fn wrap_lon(mut lon: f64) -> f64 {
-        while lon > PI {
-            lon -= 2.0 * PI;
-        }
-        while lon < -PI {
-            lon += 2.0 * PI;
-        }
+        lon = super::wrap_longitude_pi(lon);
         lon
     }
 

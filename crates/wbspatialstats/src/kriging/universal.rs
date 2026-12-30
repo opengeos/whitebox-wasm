@@ -84,11 +84,18 @@ impl UniversalKriging {
     ///
     /// ```no_run
     /// use wbspatialstats::UniversalKriging;
-    /// use wbspatialstats::variogram::VariogramModel;
+    /// use wbspatialstats::variogram::{VariogramModel, VariogramModelFamily};
     ///
-    /// let coords = vec![(0.0, 0.0), (1.0, 1.0), (2.0, 0.5)];
-    /// let values = vec![1.0, 2.5, 1.8];
-    /// let vario = VariogramModel::spherical(0.1, 1.0, 5.0);
+    /// let coords = vec![(0.0, 0.0), (1.0, 1.0), (2.0, 0.5), (0.5, 2.0)];
+    /// let values = vec![1.0, 2.5, 1.8, 2.2];
+    /// let vario = VariogramModel {
+    ///     family: VariogramModelFamily::Spherical,
+    ///     nugget: 0.1,
+    ///     partial_sill: 1.0,
+    ///     range: 5.0,
+    ///     wrss: 0.0,
+    ///     condition_number: 1.0,
+    /// };
     ///
     /// let uk = UniversalKriging::new(coords, values, vario, 1)?;
     /// let result = uk.predict(0.5, 0.5)?;

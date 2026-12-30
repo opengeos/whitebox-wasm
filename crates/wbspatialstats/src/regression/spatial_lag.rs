@@ -254,45 +254,36 @@ fn fgls_iterate(
     max_iter: usize,
     _weights: &SpatialWeightsGraph,
 ) -> RegressionResult<(DVector<f64>, f64, bool, usize)> {
-    let n = y.len();
-    let mut rho = rho_init;
+    let mut rho = rho_init.clamp(-0.9999, 0.9999);
+    let mut best_beta = matrix_solvers::ols_solve(x, y)?;
     let mut converged = false;
 
     for iter in 0..max_iter {
-        // Transform to remove spatial autocorrelation: (I - ρW)y = (I - ρW)X β + ε
-        let y_transformed: Vec<f64> =
-            y.iter()
-                .enumerate()
-                .map(|(i, yi)| yi - rho * wy[i])
-                .collect();
+        // SAR model: y - ρWy = Xβ + ε (only y is spatially filtered, not X).
+        let y_filtered: Vec<f64> = y
+            .iter()
+            .enumerate()
+            .map(|(i, yi)| yi - rho * wy[i])
+            .collect();
 
-        let mut x_transformed = x.clone();
-        for i in 0..n {
-            for j in 0..x.ncols() {
-                for (k, w) in &_weights.neighbors[i] {
-                    x_transformed[(i, j)] -= rho * w * x[(*k, j)];
-                }
-            }
-        }
+        let beta_iter = matrix_solvers::ols_solve(x, &y_filtered)?;
+        best_beta = beta_iter.clone();
 
-        // GLS estimation
-        let beta_iter = matrix_solvers::ols_solve(&x_transformed, &y_transformed)?;
-        let fitted_iter = matrix_solvers::compute_fitted(&x_transformed, &beta_iter)?;
-        let residuals_iter = matrix_solvers::compute_residuals(&y_transformed, &fitted_iter)?;
+        // Residual with respect to Xβ: y - Xβ = ρWy + ε
+        let fitted_x = matrix_solvers::compute_fitted(x, &beta_iter)?;
+        let y_minus_xb = matrix_solvers::compute_residuals(y, &fitted_x)?;
+        let rho_raw = estimate_rho_update(&y_minus_xb, wy, _weights).clamp(-0.9999, 0.9999);
+        let rho_new = 0.5 * rho + 0.5 * rho_raw;
 
-        // Update rho estimate
-        let rho_new = estimate_rho_update(&residuals_iter, wy, _weights);
-
-        // Check convergence
         if (rho_new - rho).abs() < tolerance {
             converged = true;
-            return Ok((beta_iter, rho_new, converged, iter + 1));
+            return Ok((best_beta, rho_new, converged, iter + 1));
         }
 
-        rho = rho_new.max(-0.9999).min(0.9999);
+        rho = rho_new;
     }
 
-    Ok((DVector::zeros(x.ncols()), rho, converged, max_iter))
+    Ok((best_beta, rho, converged, max_iter))
 }
 
 /// Update rho from residuals

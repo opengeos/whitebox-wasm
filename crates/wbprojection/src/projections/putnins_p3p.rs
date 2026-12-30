@@ -3,7 +3,6 @@
 use super::{ProjectionImpl, ProjectionParams};
 use crate::error::Result;
 use crate::{to_degrees, to_radians};
-use std::f64::consts::PI;
 
 const C: f64 = 0.797_884_56;
 const RPISQ: f64 = 0.101_321_183_6;
@@ -27,12 +26,7 @@ impl PutninsP3pProj {
     }
 
     fn wrap_lon(mut lon: f64) -> f64 {
-        while lon > PI {
-            lon -= 2.0 * PI;
-        }
-        while lon < -PI {
-            lon += 2.0 * PI;
-        }
+        lon = super::wrap_longitude_pi(lon);
         lon
     }
 }

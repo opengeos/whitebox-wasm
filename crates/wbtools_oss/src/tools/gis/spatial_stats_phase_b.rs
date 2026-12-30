@@ -378,7 +378,7 @@ Compare to ordinary kriging when the mean is unknown, or universal kriging when 
         
         let points = load_vector_arg(args, "points")?;
         let value_field = args.get("value_field").and_then(|v| v.as_str()).unwrap_or("value");
-        let known_mean = args.get("known_mean").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let explicit_mean = args.get("known_mean").and_then(|v| v.as_f64());
         let cell_size = args.get("cell_size").and_then(|v| v.as_f64());
         let base_raster = load_optional_raster_arg(args, "base_raster")?;
         let output_path = parse_optional_output_path(args, "output")?;
@@ -389,6 +389,21 @@ Compare to ordinary kriging when the mean is unknown, or universal kriging when 
         ctx.progress.info("Building and fitting empirical variogram");
         let coords: Vec<(f64, f64)> = samples.iter().map(|(x, y, _)| (*x, *y)).collect();
         let values: Vec<f64> = samples.iter().map(|(_, _, v)| *v).collect();
+        let known_mean = match explicit_mean {
+            Some(m) => m,
+            None => {
+                let sample_mean = if values.is_empty() {
+                    0.0
+                } else {
+                    values.iter().sum::<f64>() / values.len() as f64
+                };
+                ctx.progress.info(&format!(
+                    "known_mean not specified; defaulting to sample mean {}",
+                    sample_mean
+                ));
+                sample_mean
+            }
+        };
 
         let builder = EmpiricalVariogramBuilder::default();
         let empirical_vario = builder

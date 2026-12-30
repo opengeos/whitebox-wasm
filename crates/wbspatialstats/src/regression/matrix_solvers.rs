@@ -193,17 +193,18 @@ pub fn compute_model_stats(
         0.0
     };
 
-    // Residual variance
+    // Residual variance (unbiased) and MLE variance for Gaussian log-likelihood.
     let sigma_sq = if n > n_params {
         rss / (n - n_params) as f64
     } else {
         0.0
     };
+    let sigma_sq_mle = (rss / n as f64).max(1e-300);
 
-    // Log-likelihood (assuming normal errors)
-    let log_likelihood = -0.5 * ((n as f64 * (1.0 + (2.0 * std::f64::consts::PI).ln()))
-        + (n as f64 * sigma_sq.ln())
-        + rss);
+    // Gaussian log-likelihood: -n/2 * (1 + ln(2*pi) + ln(rss / n))
+    let log_likelihood = -0.5
+        * (n as f64)
+        * (1.0 + (2.0 * std::f64::consts::PI).ln() + sigma_sq_mle.ln());
 
     // AIC
     let aic = 2.0 * n_params as f64 - 2.0 * log_likelihood;

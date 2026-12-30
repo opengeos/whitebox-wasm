@@ -87,7 +87,11 @@ pub fn voronoi_diagram_with_clip(points: &[Coord], epsilon: f64, clip: Envelope)
         };
     }
 
-    let neighbors = build_site_neighbors(sites.len(), &tri.triangles);
+    let neighbors = if tri.triangles.is_empty() && sites.len() >= 2 {
+        build_collinear_site_neighbors(&sites)
+    } else {
+        build_site_neighbors(sites.len(), &tri.triangles)
+    };
     #[cfg(feature = "parallel")]
     let cells = if sites.len() >= PARALLEL_MIN_SITES {
         sites
@@ -160,8 +164,9 @@ fn build_cell_for_site(
         if nx == 0.0 && ny == 0.0 {
             continue;
         }
-        let c = 0.5 * ((q.x * q.x + q.y * q.y) - (p.x * p.x + p.y * p.y));
-        clip_polygon_halfplane_into(&cell, &mut scratch, nx, ny, c, epsilon);
+        let mx = 0.5 * (p.x + q.x);
+        let my = 0.5 * (p.y + q.y);
+        clip_polygon_halfplane_into(&cell, &mut scratch, nx, ny, mx, my, epsilon);
         std::mem::swap(&mut cell, &mut scratch);
         scratch.clear();
         if cell.len() < 3 {
@@ -214,6 +219,35 @@ fn rect_coords(env: Envelope) -> Vec<Coord> {
 
 fn rect_polygon(env: Envelope) -> Polygon {
     Polygon::new(LinearRing::new(rect_coords(env)), vec![])
+}
+
+fn build_collinear_site_neighbors(sites: &[Coord]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..sites.len()).collect();
+    let p0 = sites[0];
+    // Find the site farthest from p0 to establish the line axis.
+    let (mut dir_x, mut dir_y) = (1.0_f64, 0.0_f64);
+    let mut best_d2 = 0.0_f64;
+    for &s in &sites[1..] {
+        let dx = s.x - p0.x;
+        let dy = s.y - p0.y;
+        let d2 = dx * dx + dy * dy;
+        if d2 > best_d2 {
+            best_d2 = d2;
+            dir_x = dx;
+            dir_y = dy;
+        }
+    }
+    order.sort_by(|&a, &b| {
+        let ta = (sites[a].x - p0.x) * dir_x + (sites[a].y - p0.y) * dir_y;
+        let tb = (sites[b].x - p0.x) * dir_x + (sites[b].y - p0.y) * dir_y;
+        ta.total_cmp(&tb)
+    });
+    let mut neighbors = vec![Vec::<usize>::new(); sites.len()];
+    for w in order.windows(2) {
+        neighbors[w[0]].push(w[1]);
+        neighbors[w[1]].push(w[0]);
+    }
+    neighbors
 }
 
 fn build_site_neighbors(site_count: usize, triangles: &[[usize; 3]]) -> Vec<Vec<usize>> {
@@ -280,7 +314,8 @@ fn clip_polygon_halfplane_into(
     out: &mut Vec<Coord>,
     nx: f64,
     ny: f64,
-    c: f64,
+    mx: f64,
+    my: f64,
     eps: f64,
 ) {
     if poly.len() < 3 {
@@ -291,23 +326,25 @@ fn clip_polygon_halfplane_into(
     out.clear();
     out.reserve(poly.len() + 4);
     let n = poly.len();
+    let scale = (nx * nx + ny * ny).sqrt().max(1.0);
+    let tol = eps * scale;
 
     for i in 0..n {
         let a = poly[i];
         let b = poly[(i + 1) % n];
-        let da = nx * a.x + ny * a.y - c;
-        let db = nx * b.x + ny * b.y - c;
-        let a_in = da <= eps;
-        let b_in = db <= eps;
+        let da = nx * (a.x - mx) + ny * (a.y - my);
+        let db = nx * (b.x - mx) + ny * (b.y - my);
+        let a_in = da <= tol;
+        let b_in = db <= tol;
 
         if a_in && b_in {
             out.push(b);
         } else if a_in && !b_in {
-            if let Some(x) = segment_line_intersection(a, b, nx, ny, c, eps) {
+            if let Some(x) = segment_line_intersection(a, b, da, db, eps) {
                 out.push(x);
             }
         } else if !a_in && b_in {
-            if let Some(x) = segment_line_intersection(a, b, nx, ny, c, eps) {
+            if let Some(x) = segment_line_intersection(a, b, da, db, eps) {
                 out.push(x);
             }
             out.push(b);
@@ -317,17 +354,94 @@ fn clip_polygon_halfplane_into(
     dedup_consecutive(out, eps);
 }
 
-fn segment_line_intersection(a: Coord, b: Coord, nx: f64, ny: f64, c: f64, eps: f64) -> Option<Coord> {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let denom = nx * dx + ny * dy;
-    if denom.abs() <= eps.abs().max(1.0e-12) {
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::{Geometry, LinearRing};
+    use crate::relate::relate;
+
+    #[test]
+    fn voronoi_handles_collinear_and_utm_sites() {
+        let collinear = vec![
+            Coord::xy(600_000.0, 7_800_000.0),
+            Coord::xy(600_100.0, 7_800_000.0),
+            Coord::xy(600_200.0, 7_800_000.0),
+        ];
+        let diag = voronoi_diagram(&collinear, 1.0e-9);
+        assert_eq!(diag.cells.len(), 3);
+        for cell in &diag.cells {
+            assert!(cell.exterior.coords.len() >= 3);
+        }
+        // Adjacent cells must not overlap: total area equals clip rectangle area.
+        let clip_area = (diag.clip.max_x - diag.clip.min_x) * (diag.clip.max_y - diag.clip.min_y);
+        let sum_area: f64 = diag
+            .cells
+            .iter()
+            .map(crate::algorithms::measurements::polygon_area)
+            .sum();
+        assert!((sum_area - clip_area).abs() / clip_area < 1.0e-6);
+    }
+
+    #[test]
+    fn relate_overlaps_vs_crosses_and_closed_linestring_boundary() {
+        let poly_a = Geometry::Polygon(Polygon::new(
+            LinearRing::new(vec![
+                Coord::xy(0.0, 0.0),
+                Coord::xy(2.0, 0.0),
+                Coord::xy(2.0, 2.0),
+                Coord::xy(0.0, 2.0),
+                Coord::xy(0.0, 0.0),
+            ]),
+            vec![],
+        ));
+        let poly_b = Geometry::Polygon(Polygon::new(
+            LinearRing::new(vec![
+                Coord::xy(1.0, 0.0),
+                Coord::xy(3.0, 0.0),
+                Coord::xy(3.0, 2.0),
+                Coord::xy(1.0, 2.0),
+                Coord::xy(1.0, 0.0),
+            ]),
+            vec![],
+        ));
+        let m_poly = relate(&poly_a, &poly_b);
+        assert!(m_poly.is_overlaps());
+        assert!(!m_poly.is_crosses());
+
+        let line_a = Geometry::LineString(crate::geom::LineString::new(vec![
+            Coord::xy(0.0, 0.0),
+            Coord::xy(2.0, 2.0),
+        ]));
+        let line_b = Geometry::LineString(crate::geom::LineString::new(vec![
+            Coord::xy(0.0, 2.0),
+            Coord::xy(2.0, 0.0),
+        ]));
+        let m_line = relate(&line_a, &line_b);
+        assert!(m_line.is_crosses());
+        assert!(!m_line.is_overlaps());
+
+        // Closed linestring has an empty boundary, so its start/end vertex is interior.
+        let closed = Geometry::LineString(crate::geom::LineString::new(vec![
+            Coord::xy(0.0, 0.0),
+            Coord::xy(2.0, 0.0),
+            Coord::xy(2.0, 2.0),
+            Coord::xy(0.0, 0.0),
+        ]));
+        let pt = Geometry::Point(Coord::xy(0.0, 0.0));
+        let m_closed = relate(&pt, &closed);
+        assert!(m_closed.is_within());
+        assert!(!m_closed.is_touches());
+    }
+}
+
+fn segment_line_intersection(a: Coord, b: Coord, da: f64, db: f64, eps: f64) -> Option<Coord> {
+    let denom = da - db;
+    if denom.abs() <= eps.abs().max(1.0e-15) {
         return None;
     }
 
-    let t = (c - (nx * a.x + ny * a.y)) / denom;
-    let tc = t.clamp(0.0, 1.0);
-    Some(Coord::interpolate_segment(a, b, tc))
+    let t = (da / denom).clamp(0.0, 1.0);
+    Some(Coord::interpolate_segment(a, b, t))
 }
 
 fn dedup_consecutive(coords: &mut Vec<Coord>, eps: f64) {

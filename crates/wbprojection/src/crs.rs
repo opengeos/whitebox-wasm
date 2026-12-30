@@ -291,6 +291,17 @@ impl Crs {
         crate::epsg::from_wkt(wkt)
     }
 
+    /// Return the linear unit scale in metres per coordinate unit (1.0 for metres/geographic).
+    pub fn to_meter(&self) -> f64 {
+        self.projection.to_meter()
+    }
+
+    /// Return a copy of this CRS using the specified linear unit scale (`to_meter`).
+    pub fn with_to_meter(mut self, to_meter: f64) -> Self {
+        self.projection = self.projection.with_to_meter(to_meter);
+        self
+    }
+
     /// Serialize this CRS to an Esri-style WKT1 string.
     ///
     /// All coordinate values are expressed in metres regardless of the original
@@ -408,14 +419,38 @@ impl Crs {
         }
     }
 
-    /// Forward: geographic (lon, lat) → projected (x, y).
+    /// Forward: geographic (lon, lat) → projected (x, y) in metres.
     pub fn forward(&self, lon: f64, lat: f64) -> Result<(f64, f64)> {
         self.projection.forward(lon, lat)
     }
 
-    /// Inverse: projected (x, y) → geographic (lon, lat).
+    /// Inverse: projected (x, y) in metres → geographic (lon, lat).
     pub fn inverse(&self, x: f64, y: f64) -> Result<(f64, f64)> {
         self.projection.inverse(x, y)
+    }
+
+    /// Forward: geographic (lon, lat) → projected (x, y) in this CRS's linear units (`to_meter`).
+    pub fn forward_in_units(&self, lon: f64, lat: f64) -> Result<(f64, f64)> {
+        self.projection.forward_in_units(lon, lat)
+    }
+
+    /// Inverse: projected (x, y) in this CRS's linear units (`to_meter`) → geographic (lon, lat).
+    pub fn inverse_from_units(&self, x: f64, y: f64) -> Result<(f64, f64)> {
+        self.projection.inverse_from_units(x, y)
+    }
+
+    /// Transform a point expressed in source CRS linear units into target CRS linear units.
+    pub fn transform_to_in_units(&self, x: f64, y: f64, target: &Crs) -> Result<(f64, f64)> {
+        let is_non_linear = |crs: &Crs| {
+            matches!(
+                crs.projection.params().kind,
+                ProjectionKind::Geographic | ProjectionKind::Geocentric | ProjectionKind::Vertical
+            )
+        };
+        let src_scale = if is_non_linear(self) { 1.0 } else { self.to_meter() };
+        let (tx_m, ty_m) = self.transform_to(x * src_scale, y * src_scale, target)?;
+        let dst_scale = if is_non_linear(target) { 1.0 } else { target.to_meter() };
+        Ok((tx_m / dst_scale, ty_m / dst_scale))
     }
 
     /// Transform a point from this CRS into the target CRS.

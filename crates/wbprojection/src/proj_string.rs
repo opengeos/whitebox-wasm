@@ -376,7 +376,7 @@ pub(crate) fn parse_proj_string(s: &str) -> Result<ParsedProjString> {
         crs: Crs {
             name: crs_name,
             datum,
-            projection: Projection::new(params)?,
+            projection: Projection::new(params)?.with_to_meter(units.to_meter),
         },
         units,
     })
@@ -427,7 +427,7 @@ fn build_utm(
         crs: Crs {
             name,
             datum: datum.clone(),
-            projection: Projection::new(params)?,
+            projection: Projection::new(params)?.with_to_meter(units.to_meter),
         },
         units,
     })
@@ -624,10 +624,21 @@ fn datum_from_proj_name(name: &str) -> Option<Datum> {
         "nad83_csrs" | "nad83csrs"    => Some(Datum::NAD83_CSRS),
         "nad27"                        => Some(Datum::NAD27),
         "etrs89" | "etrf89"           => Some(Datum::ETRS89),
+        "ed50"                         => Some(Datum::ED50),
+        "osgb36"                       => Some(Datum::OSGB36),
+        "potsdam" | "dhdn"            => Some(Datum::DHDN),
+        "ire65" | "tm65"              => Some(Datum::TM65),
+        "ch1903"                       => Some(Datum::CH1903),
+        "ch1903+" | "ch1903plus"      => Some(Datum::CH1903_PLUS),
+        "amersfoort"                   => Some(Datum::AMERSFOORT),
+        "belge72" | "belge1972"       => Some(Datum::BELGE1972),
         "gda94"                        => Some(Datum::GDA94),
         "gda2020"                      => Some(Datum::GDA2020),
+        "cgcs2000"                     => Some(Datum::CGCS2000),
         "sirgas2000"                   => Some(Datum::SIRGAS2000),
         "nzgd2000"                     => Some(Datum::NZGD2000),
+        "jgd2000"                      => Some(Datum::JGD2000),
+        "jgd2011"                      => Some(Datum::JGD2011),
         _                              => None,
     }
 }
@@ -668,6 +679,7 @@ fn parse_angle(tokens: &HashMap<String, Option<String>>, key: &str) -> Option<f6
 }
 
 fn parse_angle_str(s: &str) -> Option<f64> {
+    let s = s.trim();
     if s.is_empty() {
         return None;
     }
@@ -675,26 +687,48 @@ fn parse_angle_str(s: &str) -> Option<f64> {
     if s.ends_with('r') || s.ends_with('R') {
         return s[..s.len() - 1].parse::<f64>().ok().map(|r| r.to_degrees());
     }
-    // Check for DMS form (contains 'd' as degree separator)
     let lower = s.to_ascii_lowercase();
-    if lower.contains('d') && !lower.starts_with("nan") {
-        let neg = lower.starts_with('-');
-        let s2 = lower.trim_start_matches('-');
-        let mut parts = s2.splitn(2, 'd');
-        let deg_s = parts.next()?;
-        let deg: f64 = deg_s.parse().ok()?;
-        let rest = parts.next().unwrap_or("").trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        let minutes = if let Some((m, _)) = rest.split_once('\'') {
-            m.trim().parse::<f64>().unwrap_or(0.0)
-        } else if rest.is_empty() {
-            0.0
+    let (body, hemi_sign) = if let Some(stripped) = lower.strip_suffix('s') {
+        (stripped, -1.0)
+    } else if let Some(stripped) = lower.strip_suffix('w') {
+        (stripped, -1.0)
+    } else if let Some(stripped) = lower.strip_suffix('n') {
+        (stripped, 1.0)
+    } else if let Some(stripped) = lower.strip_suffix('e') {
+        (stripped, 1.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+
+    // Check for DMS form (contains 'd' as degree separator): e.g. 78d30'15.5"W
+    if body.contains('d') && !body.starts_with("nan") {
+        let neg = body.starts_with('-');
+        let s2 = body.trim_start_matches(['-', '+']);
+        let (deg_s, rest) = s2.split_once('d')?;
+        let deg: f64 = deg_s.trim().parse().ok()?;
+        let (minutes, seconds) = if let Some((m_str, sec_rest)) = rest.split_once('\'') {
+            let m = if m_str.trim().is_empty() {
+                0.0
+            } else {
+                m_str.trim().parse::<f64>().ok()?
+            };
+            let sec_clean = sec_rest.trim().trim_end_matches('"').trim();
+            let sec = if sec_clean.is_empty() {
+                0.0
+            } else {
+                sec_clean.parse::<f64>().ok()?
+            };
+            (m, sec)
+        } else if rest.trim().is_empty() {
+            (0.0, 0.0)
         } else {
-            rest.trim().parse::<f64>().unwrap_or(0.0)
-        } / 60.0;
-        let v = deg + minutes;
-        return Some(if neg { -v } else { v });
+            (rest.trim().parse::<f64>().ok()?, 0.0)
+        };
+        let mag = deg + minutes / 60.0 + seconds / 3600.0;
+        let signed = if neg { -mag } else { mag };
+        return Some(signed * hemi_sign);
     }
-    s.parse::<f64>().ok()
+    body.parse::<f64>().ok().map(|v| v * hemi_sign)
 }
 
 // ─── CRS name builder ─────────────────────────────────────────────────────────
@@ -826,6 +860,30 @@ mod tests {
     fn test_units_parsed() {
         let parsed = parse_proj_string("+proj=tmerc +lon_0=0 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=us-ft").unwrap();
         assert!((parsed.units.to_meter - 0.304_800_609_601_219).abs() < 1e-12);
+        assert!((parsed.crs.to_meter() - 0.304_800_609_601_219).abs() < 1e-12);
+        // Forward output is in US survey feet (~3.2808x metres) and round-trips cleanly.
+        let crs_m = parse("+proj=tmerc +lon_0=0 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m");
+        let (xm, ym) = crs_m.forward(1.0, 45.0).unwrap();
+        let (xf, yf) = parsed.crs.forward_in_units(1.0, 45.0).unwrap();
+        assert!((xf * parsed.crs.to_meter() - xm).abs() < 1e-6);
+        assert!((yf * parsed.crs.to_meter() - ym).abs() < 1e-6);
+        let (lon, lat) = parsed.crs.inverse_from_units(xf, yf).unwrap();
+        assert!((lon - 1.0).abs() < 1e-6 && (lat - 45.0).abs() < 1e-6);
+        let (xm2, ym2) = parsed.crs.transform_to_in_units(xf, yf, &crs_m).unwrap();
+        assert!(
+            (xm2 - xm).abs() < 1e-2 && (ym2 - ym).abs() < 1e-2,
+            "({xm2}, {ym2}) vs ({xm}, {ym})"
+        );
+    }
+
+    #[test]
+    fn test_dms_seconds_hemisphere_and_datums() {
+        let a = parse_angle_str("78d30'18\"W").unwrap();
+        assert!((a - -(78.0 + 30.0 / 60.0 + 18.0 / 3600.0)).abs() < 1e-10);
+        let b = parse_angle_str("33d51'36\"S").unwrap();
+        assert!((b - -(33.0 + 51.0 / 60.0 + 36.0 / 3600.0)).abs() < 1e-10);
+        assert_eq!(datum_from_proj_name("osgb36"), Some(Datum::OSGB36));
+        assert_eq!(datum_from_proj_name("potsdam"), Some(Datum::DHDN));
     }
 
     #[test]

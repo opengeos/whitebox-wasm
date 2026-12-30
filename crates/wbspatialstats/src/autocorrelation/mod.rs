@@ -160,20 +160,61 @@ pub fn morans_i(values: &[f64], weights: &SpatialWeightsGraph) -> Result<GlobalA
         return Err("Deviations are zero; cannot compute Moran's I".to_string());
     }
 
-    // Moran's I
-    let sum_weights: f64 = weights.neighbors.iter().flatten().map(|(_, w)| w).sum();
-    let i_stat = (n / sum_weights) * (numerator / denominator);
+    // Moran's I and Cliff & Ord (1981) randomization variance.
+    let s0: f64 = weights.neighbors.iter().flatten().map(|(_, w)| w).sum();
+    if s0 == 0.0 {
+        return Err("Sum of spatial weights is zero; cannot compute Moran's I".to_string());
+    }
+    let i_stat = (n / s0) * (numerator / denominator);
 
     // Expected value under null hypothesis (no autocorrelation)
     let expected_i = -1.0 / (n - 1.0);
 
-    // Variance approximation (simplified for now)
-    // A full computation would involve higher-order moments and more careful numerical handling
-    let variance = if neighbor_count > 0 {
-        // Simple approximation: variance is roughly proportional to n
-        (1.0 + (sum_weights / n)) / ((n - 1.0) * sum_weights)
+    // Compute S1 = 0.5 * sum_{i,j} (w_ij + w_ji)^2 and S2 = sum_i (w_{i.} + w_{.i})^2
+    let n_usize = values.len();
+    let mut row_sums = vec![0.0; n_usize];
+    let mut col_sums = vec![0.0; n_usize];
+    let mut weight_map = std::collections::HashMap::<(usize, usize), f64>::new();
+    for (i, neighbors) in weights.neighbors.iter().enumerate() {
+        for &(j, w) in neighbors {
+            row_sums[i] += w;
+            col_sums[j] += w;
+            *weight_map.entry((i, j)).or_insert(0.0) += w;
+        }
+    }
+    let mut s1_double = 0.0;
+    for (&(i, j), &wij) in &weight_map {
+        let wji = weight_map.get(&(j, i)).copied().unwrap_or(0.0);
+        if i <= j {
+            let sum_pair = wij + wji;
+            if i == j {
+                s1_double += sum_pair * sum_pair;
+            } else {
+                s1_double += 2.0 * sum_pair * sum_pair;
+            }
+        } else if !weight_map.contains_key(&(j, i)) {
+            s1_double += wij * wij;
+        }
+    }
+    let s1 = 0.5 * s1_double;
+    let s2: f64 = (0..n_usize)
+        .map(|i| (row_sums[i] + col_sums[i]).powi(2))
+        .sum();
+
+    let variance = if neighbor_count > 0 && n > 3.0 {
+        let m2 = denominator / n;
+        let m4 = deviations.iter().map(|d| d.powi(4)).sum::<f64>() / n;
+        let b2 = m4 / (m2 * m2);
+        let a = n * ((n * n - 3.0 * n + 3.0) * s1 - n * s2 + 3.0 * s0 * s0);
+        let b = b2 * ((n * n - n) * s1 - 2.0 * n * s2 + 6.0 * s0 * s0);
+        let c = (n - 1.0) * (n - 2.0) * (n - 3.0) * s0 * s0;
+        ((a - b) / c - expected_i * expected_i).max(0.0)
+    } else if neighbor_count > 0 {
+        // Normality fallback for n == 3 (where randomization denominator n-3 == 0).
+        let e_i2 = (n * n * s1 - n * s2 + 3.0 * s0 * s0) / ((n * n - 1.0) * s0 * s0);
+        (e_i2 - expected_i * expected_i).max(0.0)
     } else {
-        1.0
+        0.0
     };
 
     let z_score = if variance > 0.0 {
@@ -181,7 +222,7 @@ pub fn morans_i(values: &[f64], weights: &SpatialWeightsGraph) -> Result<GlobalA
     } else {
         0.0
     };
-    let p_value = 2.0 * (1.0 - crate::weights::normal_cdf(z_score.abs()));
+    let p_value = crate::weights::two_tailed_normal_p(z_score);
 
     Ok(GlobalAutocorrelationResult {
         statistic: i_stat,
@@ -247,7 +288,7 @@ pub fn local_morans_i_lisa(values: &[f64], weights: &SpatialWeightsGraph, alpha:
 
             if wi == 0.0 {
                 return (
-                    0.0, 0.0, 0.0, 0.0, 0.0, "insignificant".to_string(),
+                    0.0, 0.0, 0.0, 0.0, 1.0, "insignificant".to_string(),
                 );
             }
 
@@ -316,35 +357,73 @@ pub fn getis_ord_g(values: &[f64], weights: &SpatialWeightsGraph) -> Result<Geti
     }
 
     let n = values.len() as f64;
+    let n_usize = values.len();
     let mut numerator = 0.0;
-    let mut sum_weights = 0.0;
+    let mut s0 = 0.0;
+    let mut row_sums = vec![0.0; n_usize];
+    let mut col_sums = vec![0.0; n_usize];
+    let mut weight_map = std::collections::HashMap::<(usize, usize), f64>::new();
 
     for (i, neighbors) in weights.neighbors.iter().enumerate() {
-        for (j, weight) in neighbors {
-            if i != *j {  // Getis-Ord G excludes self
-                numerator += weight * values[i] * values[*j];
-                sum_weights += weight;
+        for &(j, weight) in neighbors {
+            if i != j {
+                numerator += weight * values[i] * values[j];
+                s0 += weight;
+                row_sums[i] += weight;
+                col_sums[j] += weight;
+                *weight_map.entry((i, j)).or_insert(0.0) += weight;
             }
         }
     }
 
-    let sum_val: f64 = values.iter().sum();
-    let sum_sq: f64 = values.iter().map(|v| v * v).sum();
+    let d1: f64 = values.iter().sum();
+    let d2: f64 = values.iter().map(|v| v * v).sum();
+    let denom_x = d1 * d1 - d2;
 
-    if sum_val == 0.0 || sum_weights == 0.0 {
+    if denom_x == 0.0 || s0 == 0.0 {
         return Err("Cannot compute G: zero sum or weights".to_string());
     }
 
-    let g = numerator / (sum_val * sum_val);
-    let expected_g = sum_weights / (n * (n - 1.0));
+    let g = numerator / denom_x;
+    let expected_g = s0 / (n * (n - 1.0));
 
-    let b2 = values.iter().map(|v| v.powi(4)).sum::<f64>();
-    let _s2 = sum_sq / n - (sum_val / n).powi(2);
+    let mut s1_double = 0.0;
+    for (&(i, j), &wij) in &weight_map {
+        let wji = weight_map.get(&(j, i)).copied().unwrap_or(0.0);
+        if i < j {
+            let sum_pair = wij + wji;
+            s1_double += 2.0 * sum_pair * sum_pair;
+        } else if !weight_map.contains_key(&(j, i)) {
+            s1_double += wij * wij;
+        }
+    }
+    let s1 = 0.5 * s1_double;
+    let s2: f64 = (0..n_usize)
+        .map(|i| (row_sums[i] + col_sums[i]).powi(2))
+        .sum();
 
-    let var_numerator = (n * (n - 3.0) * sum_weights.powi(2) + sum_weights.powi(2) - 2.0 * (n - 1.0) * sum_weights) * sum_sq - (n - 1.0) * b2 * sum_weights.powi(2);
-    let var_denominator = (n * (n - 1.0) * (sum_val / n).powi(4)).powi(2);
-
-    let variance = if var_denominator > 0.0 { var_numerator / var_denominator } else { 0.0 };
+    let variance = if n > 3.0 {
+        let d3: f64 = values.iter().map(|v| v.powi(3)).sum();
+        let d4: f64 = values.iter().map(|v| v.powi(4)).sum();
+        let b0 = (n * n - 3.0 * n + 3.0) * s1 - n * s2 + 3.0 * s0 * s0;
+        let b1 = -((n * n - n) * s1 - 2.0 * n * s2 + 6.0 * s0 * s0);
+        let b2 = -(2.0 * n * s1 - (n + 3.0) * s2 + 6.0 * s0 * s0);
+        let b3 = 4.0 * (n - 1.0) * s1 - 2.0 * (n + 1.0) * s2 + 8.0 * s0 * s0;
+        let b4 = s1 - s2 + s0 * s0;
+        let e_g2_num = b0 * d2 * d2
+            + b1 * d4
+            + b2 * d1 * d1 * d2
+            + b3 * d1 * d3
+            + b4 * d1.powi(4);
+        let e_g2_den = denom_x * denom_x * n * (n - 1.0) * (n - 2.0) * (n - 3.0);
+        if e_g2_den > 0.0 {
+            (e_g2_num / e_g2_den - expected_g * expected_g).max(0.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
 
     let z_score = if variance > 0.0 { (g - expected_g) / variance.sqrt() } else { 0.0 };
     let p_value = crate::weights::two_tailed_normal_p(z_score);
@@ -352,21 +431,36 @@ pub fn getis_ord_g(values: &[f64], weights: &SpatialWeightsGraph) -> Result<Geti
     Ok(GetisOrdResult {
         statistic: g,
         expected_value: expected_g,
-        variance: variance.max(0.0),
+        variance,
         z_score,
         p_value,
     })
 }
 
-/// Compute local Getis-Ord G* statistic (includes self)
+/// Compute local Getis-Ord G* statistic (includes self, Ord & Getis 1995)
 ///
 /// # Arguments
 /// - `values`: Data values at features
-/// - `weights`: Spatial weights graph (includes self-loops for G*)
+/// - `weights`: Spatial weights graph (if a row omits self-weight `i`, `w_ii = 1.0` is included)
+/// - `alpha`: Significance threshold
 ///
 /// # Returns
 /// Per-feature G* statistics with cluster types ("HotSpot", "ColdSpot", "insignificant")
 pub fn getis_ord_g_star(values: &[f64], weights: &SpatialWeightsGraph, alpha: f64) -> Result<LocalGetisOrdResult, String> {
+    compute_local_getis_ord(values, weights, alpha, true)
+}
+
+/// Compute local Getis-Ord Gi statistic (excludes self, Ord & Getis 1995)
+pub fn getis_ord_g_local(values: &[f64], weights: &SpatialWeightsGraph, alpha: f64) -> Result<LocalGetisOrdResult, String> {
+    compute_local_getis_ord(values, weights, alpha, false)
+}
+
+fn compute_local_getis_ord(
+    values: &[f64],
+    weights: &SpatialWeightsGraph,
+    alpha: f64,
+    include_self: bool,
+) -> Result<LocalGetisOrdResult, String> {
     if values.len() != weights.n_features() {
         return Err("Values and weights must have same number of features".to_string());
     }
@@ -378,52 +472,77 @@ pub fn getis_ord_g_star(values: &[f64], weights: &SpatialWeightsGraph, alpha: f6
     let n = values.len() as f64;
     let sum_val: f64 = values.iter().sum();
     let sum_sq: f64 = values.iter().map(|v| v * v).sum();
-    let _b2 = values.iter().map(|v| v.powi(4)).sum::<f64>();
+    let mean_all = sum_val / n;
+    let var_all = (sum_sq / n - mean_all * mean_all).max(0.0);
+    let s_all = var_all.sqrt();
 
-    // Parallel computation of per-feature Getis-Ord G* statistics
     let results: Vec<_> = (0..values.len())
         .into_par_iter()
         .map(|i| {
-            let mut sum_wy = 0.0;
+            let mut sum_wx = 0.0;
             let mut wi = 0.0;
             let mut wi2 = 0.0;
+            let mut has_self = false;
 
-            for (j, w) in &weights.neighbors[i] {
-                sum_wy += w * values[*j];
+            for &(j, w) in &weights.neighbors[i] {
+                if j == i {
+                    if !include_self {
+                        continue;
+                    }
+                    has_self = true;
+                }
+                sum_wx += w * values[j];
                 wi += w;
                 wi2 += w * w;
             }
 
-            if wi == 0.0 {
-                return (
-                    0.0, 0.0, 0.0, 0.0, 1.0, "insignificant".to_string(),
-                );
+            if include_self && !has_self {
+                sum_wx += values[i];
+                wi += 1.0;
+                wi2 += 1.0;
             }
 
-            let g_local = sum_wy / sum_val;
-            let expected = wi / (n - 1.0);
+            if wi == 0.0 {
+                return (0.0, 0.0, 0.0, 0.0, 1.0, "insignificant".to_string());
+            }
 
-            let var_numerator = (n - 1.0) * (sum_sq * wi2 - (wi * wi)) - 2.0 * (n - 2.0) * wi.powi(2) * sum_val;
-            let var_denominator = (n - 1.0).powi(2) * sum_val.powi(2);
-            let variance = if var_denominator > 0.0 { var_numerator / var_denominator } else { 0.0 };
-            let variance = variance.max(0.0);
+            let (n_eff, x_bar, s_val) = if include_self {
+                (n, mean_all, s_all)
+            } else {
+                let n_m1 = n - 1.0;
+                let mean_ex = (sum_val - values[i]) / n_m1;
+                let sq_ex = (sum_sq - values[i] * values[i]) / n_m1;
+                (n_m1, mean_ex, (sq_ex - mean_ex * mean_ex).max(0.0).sqrt())
+            };
 
-            if variance > 0.0 {
-                let zscore = (g_local - expected) / variance.sqrt();
+            let expected = x_bar * wi;
+            let denom_inner = if n_eff > 1.0 {
+                ((n_eff * wi2 - wi * wi) / (n_eff - 1.0)).max(0.0)
+            } else {
+                0.0
+            };
+            let variance = s_val * s_val * denom_inner;
+            let denom = s_val * denom_inner.sqrt();
+
+            if denom > 0.0 && denom.is_finite() {
+                let zscore = (sum_wx - expected) / denom;
                 let p = crate::weights::two_tailed_normal_p(zscore);
                 let cluster = if p <= alpha {
-                    if zscore > 0.0 { "HotSpot".to_string() } else { "ColdSpot".to_string() }
+                    if zscore > 0.0 {
+                        "HotSpot".to_string()
+                    } else {
+                        "ColdSpot".to_string()
+                    }
                 } else {
                     "insignificant".to_string()
                 };
-                (g_local, expected, variance, zscore, p, cluster)
+                (sum_wx, expected, variance, zscore, p, cluster)
             } else {
-                (g_local, expected, 0.0, 0.0, 1.0, "insignificant".to_string())
+                (sum_wx, expected, 0.0, 0.0, 1.0, "insignificant".to_string())
             }
         })
         .collect();
 
-    // Unpack parallel results into output vectors
     let mut local_g = vec![0.0; values.len()];
     let mut expected_vals = vec![0.0; values.len()];
     let mut variances = vec![0.0; values.len()];
@@ -500,8 +619,11 @@ pub fn nearest_neighbor_index(coordinates: &[(f64, f64)]) -> Result<NearestNeigh
 
     let nni = observed / expected;
 
-    // Variance of NNI under CSR
-    let var_nni = (0.0703 * area + 0.0000563 * area.powi(2)) / (n as f64).powi(2);
+    // Clark & Evans (1954) variance of mean nearest-neighbor distance under CSR:
+    // Var(r_obs) = ((4 - pi) / (4 * pi)) * A / n^2, SE = 0.26136 * sqrt(A) / n.
+    let var_nni = ((4.0 - std::f64::consts::PI) / (4.0 * std::f64::consts::PI))
+        * area
+        / (n as f64).powi(2);
     let se_nni = var_nni.sqrt();
 
     let z_score = (observed - expected) / se_nni;
@@ -742,5 +864,67 @@ mod tests {
         let coords: Vec<(f64, f64)> = vec![];
         let result = quadrat_analysis(&coords, 2, 2);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_getis_ord_gi_star_vs_gi_hotspot_and_lisa_island_p() {
+        // 16 points in a 4x4 grid with a strong hot spot cluster in the top-left corner.
+        let mut coords = Vec::new();
+        let mut values = Vec::new();
+        for r in 0..4 {
+            for c in 0..4 {
+                coords.push((c as f64 * 100.0, r as f64 * 100.0));
+                let v = if r <= 1 && c <= 1 { 50.0 } else { 10.0 };
+                values.push(v);
+            }
+        }
+        // Binary distance band (radius 150 m, excluding self).
+        let mut neighbors = vec![Vec::new(); coords.len()];
+        for i in 0..coords.len() {
+            for j in 0..coords.len() {
+                if i == j {
+                    continue;
+                }
+                let dx = coords[i].0 - coords[j].0;
+                let dy = coords[i].1 - coords[j].1;
+                if (dx * dx + dy * dy).sqrt() <= 150.0 {
+                    neighbors[i].push((j, 1.0));
+                }
+            }
+        }
+        let weights = SpatialWeightsGraph {
+            neighbors,
+            diagnostics: crate::weights::SpatialWeightsDiagnostics {
+                n_features: coords.len(),
+                n_islands: 0,
+                neighbor_count_min: 3,
+                neighbor_count_mean: 5.0,
+                neighbor_count_max: 8,
+                connected_component_count: 1,
+                row_standardized: false,
+                dropped_feature_count: 0,
+            },
+            warnings: vec![],
+        };
+
+        let g_star = getis_ord_g_star(&values, &weights, 0.05).unwrap();
+        let g_local = getis_ord_g_local(&values, &weights, 0.05).unwrap();
+        // Corner hot spot (index 0) must have strongly positive z-score > 1.96
+        assert!(g_star.z_scores[0] > 1.96, "expected hot spot z > 1.96, got {}", g_star.z_scores[0]);
+        assert_eq!(g_star.cluster_types[0], "HotSpot");
+        // Gi* and Gi must differ because Gi* includes self.
+        assert!((g_star.z_scores[0] - g_local.z_scores[0]).abs() > 1e-3);
+
+        // LISA island must report p = 1.0, not 0.0.
+        let mut island_w = simple_weights();
+        island_w.neighbors[2].clear();
+        let lisa = local_morans_i_lisa(&[1.0, 5.0, 2.0], &island_w, 0.05).unwrap();
+        assert_eq!(lisa.p_values[2], 1.0);
+
+        // Clark-Evans NNI z-score must be invariant to uniform coordinate scaling (m vs km).
+        let nni_m = nearest_neighbor_index(&coords).unwrap();
+        let coords_km: Vec<(f64, f64)> = coords.iter().map(|&(x, y)| (x * 0.001, y * 0.001)).collect();
+        let nni_km = nearest_neighbor_index(&coords_km).unwrap();
+        assert!((nni_m.z_score - nni_km.z_score).abs() < 1e-10);
     }
 }

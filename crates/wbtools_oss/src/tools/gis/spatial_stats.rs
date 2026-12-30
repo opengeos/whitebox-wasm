@@ -222,10 +222,16 @@ fn build_distance_neighbors(
             if matches!(mode, SpatialWeightsMode::DistanceBand) && dist > distance_band {
                 continue;
             }
-            if dist == 0.0 {
-                continue;
-            }
-            neighbors[i].push((j, 1.0 / dist.max(1.0e-12)));
+            let weight = match mode {
+                SpatialWeightsMode::DistanceBand => 1.0,
+                _ => {
+                    if dist == 0.0 {
+                        continue;
+                    }
+                    1.0 / dist.max(1.0e-12)
+                }
+            };
+            neighbors[i].push((j, weight));
         }
     }
 
@@ -508,18 +514,23 @@ fn compute_local_morans_i_lisa(
     Ok((lisa_i, lisa_z, lisa_p, quadrant))
 }
 
-/// Wrapper that handles island filtering and calls wbspatialstats::autocorrelation::getis_ord_g_star()
+/// Wrapper that handles island filtering and calls wbspatialstats Getis-Ord Gi/Gi*.
 fn compute_getis_ord_gi_star(
     values: &[f64],
     raw_weights: &weights::SpatialWeightsGraph,
     island_policy: IslandPolicy,
     alpha: f64,
+    variant: GiVariant,
 ) -> Result<(Vec<Option<f64>>, Vec<Option<f64>>, Vec<String>), ToolError> {
+    let include_self = matches!(variant, GiVariant::GiStar);
     let n_total = values.len();
     let mut included = vec![true; n_total];
     if matches!(island_policy, IslandPolicy::DropWithWarning) {
         for (i, row) in raw_weights.neighbors.iter().enumerate() {
-            if row.is_empty() {
+            let has_non_self = row.iter().any(|&(j, _)| j != i);
+            if !include_self && !has_non_self {
+                included[i] = false;
+            } else if include_self && row.is_empty() {
                 included[i] = false;
             }
         }
@@ -547,9 +558,9 @@ fn compute_getis_ord_gi_star(
 
     let mut filtered_neighbors: Vec<Vec<(usize, f64)>> = vec![Vec::new(); idxs.len()];
     for (new_i, &old_i) in idxs.iter().enumerate() {
-        for (old_j, weight) in &raw_weights.neighbors[old_i] {
-            if let Some(new_j) = index_map[*old_j] {
-                filtered_neighbors[new_i].push((new_j, *weight));
+        for &(old_j, weight) in &raw_weights.neighbors[old_i] {
+            if let Some(new_j) = index_map[old_j] {
+                filtered_neighbors[new_i].push((new_j, weight));
             }
         }
     }
@@ -560,9 +571,13 @@ fn compute_getis_ord_gi_star(
         warnings: vec![],
     };
 
-    // Call wbspatialstats function
-    let result = autocorrelation::getis_ord_g_star(&filtered_values, &filtered_weights, alpha)
-        .map_err(|e| ToolError::Validation(format!("Getis-Ord G* computation failed: {}", e)))?;
+    // Call wbspatialstats function matching the requested variant (Gi* vs Gi).
+    let result = if include_self {
+        autocorrelation::getis_ord_g_star(&filtered_values, &filtered_weights, alpha)
+    } else {
+        autocorrelation::getis_ord_g_local(&filtered_values, &filtered_weights, alpha)
+    }
+    .map_err(|e| ToolError::Validation(format!("Getis-Ord computation failed: {}", e)))?;
 
     // Map results back to original indices
     let mut gi_z = vec![None; n_total];
@@ -1714,15 +1729,33 @@ Applications: identifying retail sales hotspots, disease/crime hotspots, polluti
         let values: Vec<f64> = observations.iter().map(|o| o.value).collect();
 
         ctx.progress.info("building spatial weights");
-        let weights = build_spatial_weights(
+        let mut weights = build_spatial_weights(
             &observations,
             mode,
-            row_standardize,
+            false,
             island_policy,
             k,
             distance,
             dropped,
         )?;
+        if matches!(variant, GiVariant::GiStar) {
+            for (i, row) in weights.neighbors.iter_mut().enumerate() {
+                if !row.iter().any(|&(j, _)| j == i) {
+                    row.push((i, 1.0));
+                }
+            }
+        }
+        if row_standardize {
+            for row in &mut weights.neighbors {
+                let sum: f64 = row.iter().map(|(_, w)| *w).sum();
+                if sum > 0.0 {
+                    for (_, w) in row.iter_mut() {
+                        *w /= sum;
+                    }
+                }
+            }
+            weights.diagnostics.row_standardized = true;
+        }
 
         ctx.progress.info("computing Getis-Ord G*");
         let (gi_z, gi_p, cluster_type, inference_method) = if inference == "permutation" {
@@ -1747,7 +1780,7 @@ Applications: identifying retail sales hotspots, disease/crime hotspots, polluti
             
             (gi_z_vec, gi_p_vec, cluster_vec, "permutation")
         } else {
-            let (z, p, c) = compute_getis_ord_gi_star(&values, &weights, island_policy, alpha)?;
+            let (z, p, c) = compute_getis_ord_gi_star(&values, &weights, island_policy, alpha, variant)?;
             (z, p, c, "asymptotic")
         };
 
@@ -3594,7 +3627,7 @@ Applications: Crime hotspot mapping, retail sales concentration, pollution zone 
         )?;
 
         ctx.progress.info("Computing Getis-Ord Gi*");
-        let (_, _, cluster_type) = compute_getis_ord_gi_star(&values, &weights, island_policy, alpha)?;
+        let (_, _, cluster_type) = compute_getis_ord_gi_star(&values, &weights, island_policy, alpha, GiVariant::GiStar)?;
 
         ctx.progress.info("Building output raster");
         let samples: Vec<(f64, f64, f64)> = observations.iter().map(|o| (o.x, o.y, o.value)).collect();

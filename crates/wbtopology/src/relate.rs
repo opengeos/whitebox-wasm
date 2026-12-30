@@ -45,6 +45,8 @@ pub enum Location {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelateMatrix {
     cells: [[char; 3]; 3],
+    dim_a: Option<u8>,
+    dim_b: Option<u8>,
 }
 
 impl RelateMatrix {
@@ -52,7 +54,16 @@ impl RelateMatrix {
     pub fn empty() -> Self {
         Self {
             cells: [['F'; 3]; 3],
+            dim_a: None,
+            dim_b: None,
         }
+    }
+
+    /// Attach geometry dimensions `(dim_a, dim_b)` for OGC dimension-aware predicates.
+    pub fn with_dimensions(mut self, dim_a: u8, dim_b: u8) -> Self {
+        self.dim_a = Some(dim_a);
+        self.dim_b = Some(dim_b);
+        self
     }
 
     /// Set one matrix cell.
@@ -88,6 +99,8 @@ impl RelateMatrix {
                 t.cells[j][i] = self.cells[i][j];
             }
         }
+        t.dim_a = self.dim_b;
+        t.dim_b = self.dim_a;
         t
     }
 
@@ -158,39 +171,73 @@ impl RelateMatrix {
     /// True when no point of B lies in the exterior of A (A covers B).
     ///
     /// Weaker than `is_contains`: B may lie on A's boundary and still be covered.
-    /// DE-9IM: any of `"T*****FF*"`, `"*T****FF*"`, `"***T**FF*"`
+    /// DE-9IM: any of `"T*****FF*"`, `"*T****FF*"`, `"***T**FF*"`, `"****T*FF*"`
     #[inline]
     pub fn is_covers(&self) -> bool {
-        self.matches("T*****FF*") || self.matches("*T****FF*") || self.matches("***T**FF*")
+        self.matches("T*****FF*")
+            || self.matches("*T****FF*")
+            || self.matches("***T**FF*")
+            || self.matches("****T*FF*")
     }
 
     /// True when no point of A lies in the exterior of B (A is covered by B).
     ///
     /// The transpose of `is_covers`.
-    /// DE-9IM: any of `"T*F**F***"`, `"*TF**F***"`, `"**FT*F***"`
+    /// DE-9IM: any of `"T*F**F***"`, `"*TF**F***"`, `"**FT*F***"`, `"**F*TF***"`
     #[inline]
     pub fn is_covered_by(&self) -> bool {
-        self.matches("T*F**F***") || self.matches("*TF**F***") || self.matches("**FT*F***")
+        self.matches("T*F**F***")
+            || self.matches("*TF**F***")
+            || self.matches("**FT*F***")
+            || self.matches("**F*TF***")
     }
 
     /// True when A and B are of the same dimension, their interiors intersect,
     /// but neither geometry completely contains the other.
     ///
-    /// - Area/area: `"T*T***T**"` (each has area outside the other)
-    /// - Line/line: `"1*T***T**"` (collinear segment overlap, each extends beyond)
+    /// - Point/Point or Area/Area: `"T*T***T**"`
+    /// - Line/Line: `"1*T***T**"`
     #[inline]
     pub fn is_overlaps(&self) -> bool {
-        self.matches("T*T***T**") || self.matches("1*T***T**")
+        match (self.dim_a, self.dim_b) {
+            (Some(da), Some(db)) => {
+                if da != db {
+                    return false;
+                }
+                if da == 1 {
+                    self.matches("1*T***T**")
+                } else {
+                    self.matches("T*T***T**")
+                }
+            }
+            _ => self.matches("1*T***T**") || self.matches("2*T***T**"),
+        }
     }
 
     /// True when A and B have some but not all interior points in common,
-    /// and their intersection has strictly lower dimension than either geometry.
+    /// and their intersection has strictly lower dimension than the maximum
+    /// dimension of the two geometries.
     ///
-    /// - Line/line proper cross (intersection = point): `"0*T***T**"`
-    /// - Line/area cross (line partially inside polygon): `"T*T***T**"`
+    /// - dim(A) < dim(B): `"T*T******"`
+    /// - dim(A) > dim(B): `"T*****T**"`
+    /// - dim(A) == 1 && dim(B) == 1: `"0********"`
+    /// - Same dimension != 1 (Point/Point, Area/Area): `false`
     #[inline]
     pub fn is_crosses(&self) -> bool {
-        self.matches("0*T***T**") || self.matches("T*T***T**")
+        match (self.dim_a, self.dim_b) {
+            (Some(da), Some(db)) => {
+                if da < db {
+                    self.matches("T*T******")
+                } else if da > db {
+                    self.matches("T*****T**")
+                } else if da == 1 {
+                    self.matches("0********")
+                } else {
+                    false
+                }
+            }
+            _ => self.matches("0********"),
+        }
     }
 }
 
@@ -232,10 +279,14 @@ fn eq_c(a: Coord, b: Coord, eps: f64) -> bool {
     (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps
 }
 
-/// True if `p` equals the first or last coordinate of `ls` (linestring boundary definition).
+/// True if `p` equals the first or last coordinate of an open `ls`.
+/// Per OGC SFS, a closed LineString (first == last) has an empty boundary.
 fn at_ls_boundary(p: Coord, ls: &LineString, eps: f64) -> bool {
     let n = ls.coords.len();
-    if n == 0 {
+    if n < 2 {
+        return false;
+    }
+    if eq_c(ls.coords[0], ls.coords[n - 1], eps) {
         return false;
     }
     eq_c(p, ls.coords[0], eps) || eq_c(p, ls.coords[n - 1], eps)
@@ -838,9 +889,18 @@ fn relate_poly_poly(pa: &Polygon, pb: &Polygon, eps: f64) -> RelateMatrix {
 
 // ── Main dispatcher ───────────────────────────────────────────────────────────
 
+fn geom_dim(g: &Geometry) -> u8 {
+    match g {
+        Geometry::Point(_) | Geometry::MultiPoint(_) => 0,
+        Geometry::LineString(_) | Geometry::MultiLineString(_) => 1,
+        Geometry::Polygon(_) | Geometry::MultiPolygon(_) => 2,
+        Geometry::GeometryCollection(geoms) => geoms.iter().map(geom_dim).max().unwrap_or(0),
+    }
+}
+
 fn relate_impl(a: &Geometry, b: &Geometry, epsilon: Option<f64>) -> RelateMatrix {
     let eps = epsilon.unwrap_or(1.0e-9).abs().max(1.0e-15);
-    match (a, b) {
+    let m = match (a, b) {
         (Geometry::Point(pa), Geometry::Point(pb)) => relate_pp(*pa, *pb, eps),
         (Geometry::Point(pa), Geometry::LineString(lb)) => relate_p_ls(*pa, lb, eps),
         (Geometry::LineString(la), Geometry::Point(pb)) => relate_p_ls(*pb, la, eps).transpose(),
@@ -853,7 +913,8 @@ fn relate_impl(a: &Geometry, b: &Geometry, epsilon: Option<f64>) -> RelateMatrix
         }
         (Geometry::Polygon(pa), Geometry::Polygon(pb)) => relate_poly_poly(pa, pb, eps),
         _ => relate_conservative(a, b, eps),
-    }
+    };
+    m.with_dimensions(geom_dim(a), geom_dim(b))
 }
 
 // ── Conservative fallback (multi-geometry / unsupported pairs) ────────────────

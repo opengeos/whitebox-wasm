@@ -13148,16 +13148,29 @@ fn align_overlay_layers_crs(
     ))
 }
 
+fn strip_curdir_components(path: &str) -> std::path::PathBuf {
+    use std::path::{Component, Path, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in Path::new(path).components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
 fn paths_refer_to_same_layer(lhs: &str, rhs: &str) -> bool {
     let lhs = lhs.trim();
     let rhs = rhs.trim();
     if lhs == rhs {
         return true;
     }
-    match (std::fs::canonicalize(lhs), std::fs::canonicalize(rhs)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(lhs), std::fs::canonicalize(rhs)) {
+        return a == b;
     }
+    // On WASI, std::fs::canonicalize returns Unsupported. Fall back to
+    // dropping redundant `.` components without lexically collapsing `..`.
+    strip_curdir_components(lhs) == strip_curdir_components(rhs)
 }
 
 fn load_overlay_layers_aligned(args: &ToolArgs) -> Result<(wbvector::Layer, wbvector::Layer), ToolError> {
@@ -35596,7 +35609,12 @@ impl Tool for NetworkServiceAreaTool {
                     } else {
                         dissolve_polygon_group(&ring_polygons, eps, ctx)?
                     };
-                    let merged_geom = polygons_to_wb_geometry(merged_parts);
+                    let merged_geom = polygons_to_wb_geometry(merged_parts).map(|geom| match geom {
+                        wbvector::Geometry::Polygon { exterior, interiors } => {
+                            wbvector::Geometry::MultiPolygon(vec![(exterior, interiors)])
+                        }
+                        other => other,
+                    });
 
                     if let Some(geom) = merged_geom {
                         let mut attrs = vec![
@@ -36921,6 +36939,44 @@ mod tests {
         assert!(
             ring2_merged_area > 0.0 && ring2_merged_area < ring2_sep_area - 1.0,
             "overlapping origins should dissolve: merged={ring2_merged_area}, sum={ring2_sep_area}"
+        );
+
+        // Single-origin merged service area must still emit MultiPolygon matching
+        // the layer header, and round-trip cleanly through FlatGeobuf.
+        let mut single_origin = wbvector::Layer::new("single_origin".to_string());
+        single_origin.geom_type = Some(wbvector::GeometryType::Point);
+        single_origin.set_crs_epsg(Some(31983));
+        single_origin
+            .add_feature(Some(wbvector::Geometry::point(600200.0, 7800200.0)), &[])
+            .unwrap();
+        let single_path = vector_memory_store::make_vector_memory_path(
+            &vector_memory_store::put_vector(single_origin),
+        );
+        let fgb_out = std::env::temp_dir().join(format!(
+            "wbtools_oss_service_area_single_merged_{}.fgb",
+            std::process::id()
+        ));
+        let mut single_args = ToolArgs::new();
+        single_args.insert("input".to_string(), json!(lines_path));
+        single_args.insert("origins".to_string(), json!(single_path));
+        single_args.insert("max_cost".to_string(), json!(200.0));
+        single_args.insert("output_mode".to_string(), json!("polygons"));
+        single_args.insert("polygon_merge_origins".to_string(), json!(true));
+        single_args.insert("output".to_string(), json!(fgb_out.to_string_lossy().to_string()));
+        let progress = wbcore::RecordingProgressSink::new();
+        let caps = wbcore::AllowAllCapabilities;
+        let ctx = ToolContext { progress: &progress, capabilities: &caps };
+        NetworkServiceAreaTool.run(&single_args, &ctx).expect("single-origin fgb runs");
+        let fgb_layer = wbvector::flatgeobuf::read(&fgb_out).expect("fgb round-trip reads");
+        let _ = std::fs::remove_file(&fgb_out);
+        assert_eq!(fgb_layer.geom_type, Some(wbvector::GeometryType::MultiPolygon));
+        assert_eq!(fgb_layer.features.len(), 1);
+        assert!(
+            matches!(
+                fgb_layer.features[0].geometry.as_ref(),
+                Some(wbvector::Geometry::MultiPolygon(parts)) if parts.len() == 1
+            ),
+            "single merged service area should be stored as a 1-part MultiPolygon"
         );
     }
 }

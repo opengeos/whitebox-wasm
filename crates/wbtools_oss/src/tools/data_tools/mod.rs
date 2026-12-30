@@ -958,20 +958,27 @@ fn field_value_as_f64(value: &FieldValue) -> Option<f64> {
     }
 }
 
-fn resolve_burn_field(layer: &Layer, field_arg: Option<&str>) -> Result<(bool, Option<usize>, String), ToolError> {
-    let field_name = match field_arg {
-        Some(raw) if !raw.trim().is_empty() => raw,
-        _ => "FID",
+enum BurnSource<'a> {
+    Fid,
+    Field { index: usize, name: &'a str },
+}
+
+fn resolve_burn_field<'a>(layer: &Layer, field_arg: Option<&'a str>) -> Result<BurnSource<'a>, ToolError> {
+    let Some(field_name) = field_arg else {
+        return Ok(BurnSource::Fid);
     };
     if field_name.eq_ignore_ascii_case("FID") {
-        return Ok((true, None, field_name.to_string()));
+        return Ok(BurnSource::Fid);
     }
-    let idx = layer.schema.field_index(field_name).ok_or_else(|| {
+    let index = layer.schema.field_index(field_name).ok_or_else(|| {
         ToolError::Validation(format!(
             "field '{field_name}' does not exist in input vector layer"
         ))
     })?;
-    Ok((false, Some(idx), field_name.to_string()))
+    Ok(BurnSource::Field {
+        index,
+        name: field_name,
+    })
 }
 
 fn centered_grid_for_bbox(
@@ -4984,8 +4991,12 @@ impl Tool for VectorLinesToRasterTool {
 
         let nodata = -32768.0;
         let background = if zero_background { 0.0 } else { nodata };
-        let (use_fid, field_idx, field_name) = resolve_burn_field(&input, field_arg)?;
-        let data_type = if use_fid { DataType::I32 } else { DataType::F32 };
+        let burn_source = resolve_burn_field(&input, field_arg)?;
+        let data_type = if matches!(burn_source, BurnSource::Fid) {
+            DataType::I32
+        } else {
+            DataType::F32
+        };
 
         let mut output = if let Some(base) = base_path {
             let base_raster = read_raster(base, "base")?;
@@ -5040,19 +5051,18 @@ impl Tool for VectorLinesToRasterTool {
             let Some(geometry) = &feature.geometry else {
                 continue;
             };
-            let burn_value = if use_fid {
-                feat_idx as f64 + 1.0
-            } else if let Some(idx) = field_idx {
-                match feature.attributes.get(idx).and_then(field_value_as_f64) {
-                    Some(v) => v,
-                    None => {
-                        skipped_no_value += 1;
-                        coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
-                        continue;
+            let burn_value = match burn_source {
+                BurnSource::Fid => feat_idx as f64 + 1.0,
+                BurnSource::Field { index, .. } => {
+                    match feature.attributes.get(index).and_then(field_value_as_f64) {
+                        Some(v) => v,
+                        None => {
+                            skipped_no_value += 1;
+                            coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
+                            continue;
+                        }
                     }
                 }
-            } else {
-                unreachable!("non-FID field must resolve to a schema index")
             };
 
             let mut parts: Vec<Vec<Coord>> = Vec::new();
@@ -5078,9 +5088,11 @@ impl Tool for VectorLinesToRasterTool {
         }
 
         if skipped_no_value > 0 {
-            ctx.progress.info(&format!(
-                "vector_lines_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{field_name}' values"
-            ));
+            if let BurnSource::Field { name, .. } = burn_source {
+                ctx.progress.info(&format!(
+                    "vector_lines_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{name}' values"
+                ));
+            }
         }
         if skipped_outside > 0 {
             ctx.progress.info(&format!(
@@ -5815,9 +5827,10 @@ impl Tool for VectorPointsToRasterTool {
 
         let nodata = -32768.0;
         let background = if zero_background { 0.0 } else { nodata };
-        let (use_fid, field_idx, field) = resolve_burn_field(&input, field_arg)?;
+        let burn_source = resolve_burn_field(&input, field_arg)?;
+        let count_only = assign.contains("num");
 
-        let data_type = if use_fid || assign.contains("num") {
+        let data_type = if matches!(burn_source, BurnSource::Fid) || count_only {
             DataType::I32
         } else {
             DataType::F32
@@ -5883,19 +5896,22 @@ impl Tool for VectorPointsToRasterTool {
             let Some(geom) = &feature.geometry else {
                 continue;
             };
-            let value = if use_fid {
-                feat_idx as f64 + 1.0
-            } else if let Some(idx) = field_idx {
-                match feature.attributes.get(idx).and_then(field_value_as_f64) {
-                    Some(v) => v,
-                    None => {
-                        skipped_no_value += 1;
-                        coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total * 0.9);
-                        continue;
+            let value = if count_only {
+                1.0
+            } else {
+                match burn_source {
+                    BurnSource::Fid => feat_idx as f64 + 1.0,
+                    BurnSource::Field { index, .. } => {
+                        match feature.attributes.get(index).and_then(field_value_as_f64) {
+                            Some(v) => v,
+                            None => {
+                                skipped_no_value += 1;
+                                coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total * 0.9);
+                                continue;
+                            }
+                        }
                     }
                 }
-            } else {
-                unreachable!("non-FID field must resolve to a schema index")
             };
 
             let pts = feature_points(geom);
@@ -5981,9 +5997,11 @@ impl Tool for VectorPointsToRasterTool {
         }
 
         if skipped_no_value > 0 {
-            ctx.progress.info(&format!(
-                "vector_points_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{field}' values"
-            ));
+            if let BurnSource::Field { name, .. } = burn_source {
+                ctx.progress.info(&format!(
+                    "vector_points_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{name}' values"
+                ));
+            }
         }
         if skipped_outside > 0 {
             ctx.progress.info(&format!(
@@ -7004,8 +7022,12 @@ impl Tool for VectorPolygonsToRasterTool {
 
         let nodata = -32768.0;
         let background = if zero_background { 0.0 } else { nodata };
-        let (use_fid, field_idx, field_name) = resolve_burn_field(&input, field_arg)?;
-        let data_type = if use_fid { DataType::I32 } else { DataType::F32 };
+        let burn_source = resolve_burn_field(&input, field_arg)?;
+        let data_type = if matches!(burn_source, BurnSource::Fid) {
+            DataType::I32
+        } else {
+            DataType::F32
+        };
 
         let mut output = if let Some(base) = base_path {
             let base_raster = read_raster(base, "base")?;
@@ -7056,19 +7078,18 @@ impl Tool for VectorPolygonsToRasterTool {
             let Some(geometry) = &feature.geometry else {
                 continue;
             };
-            let burn = if use_fid {
-                feat_idx as f64 + 1.0
-            } else if let Some(idx) = field_idx {
-                match feature.attributes.get(idx).and_then(field_value_as_f64) {
-                    Some(v) => v,
-                    None => {
-                        skipped_no_value += 1;
-                        coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
-                        continue;
+            let burn = match burn_source {
+                BurnSource::Fid => feat_idx as f64 + 1.0,
+                BurnSource::Field { index, .. } => {
+                    match feature.attributes.get(index).and_then(field_value_as_f64) {
+                        Some(v) => v,
+                        None => {
+                            skipped_no_value += 1;
+                            coalescer.emit_unit_fraction(ctx.progress, (feat_idx + 1) as f64 / total);
+                            continue;
+                        }
                     }
                 }
-            } else {
-                unreachable!("non-FID field must resolve to a schema index")
             };
 
             let polygons: Vec<(Ring, Vec<Ring>)> = match geometry {
@@ -7143,9 +7164,11 @@ impl Tool for VectorPolygonsToRasterTool {
         }
 
         if skipped_no_value > 0 {
-            ctx.progress.info(&format!(
-                "vector_polygons_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{field_name}' values"
-            ));
+            if let BurnSource::Field { name, .. } = burn_source {
+                ctx.progress.info(&format!(
+                    "vector_polygons_to_raster: skipped {skipped_no_value} feature(s) with null or non-numeric '{name}' values"
+                ));
+            }
         }
         if skipped_outside > 0 {
             ctx.progress.info(&format!(
@@ -8392,6 +8415,17 @@ mod raster_to_vector_polygons_tests {
         assert!(pr.is_nodata(pr.get(0, 0, 1)));
         assert_eq!(pr.get(0, 0, 2), 9.0);
         let _ = memory_store::remove_raster_by_path(p_out);
+
+        // assign="num" counts points even when the field value is null.
+        let mut p_num_args = p_args.clone();
+        p_num_args.insert("assign".to_string(), json!("num"));
+        let p_num_res = VectorPointsToRasterTool.run(&p_num_args, &ctx).unwrap();
+        let p_num_out = p_num_res.outputs["path"].as_str().unwrap();
+        let pr_num = read_raster(p_num_out, "output").unwrap();
+        assert_eq!(pr_num.get(0, 0, 0), 1.0);
+        assert_eq!(pr_num.get(0, 0, 1), 1.0);
+        assert_eq!(pr_num.get(0, 0, 2), 1.0);
+        let _ = memory_store::remove_raster_by_path(p_num_out);
 
         p_args.insert("field".to_string(), json!("nn"));
         let p_err = VectorPointsToRasterTool.run(&p_args, &ctx).unwrap_err();
